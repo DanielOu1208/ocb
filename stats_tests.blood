@@ -1,0 +1,110 @@
+namespace ocb
+
+// Statistics against what OpenCode's own code makes of the same numbers.
+
+priv fn recorded_stats() -> std.json.Value needs { std.sys.Fs } { std.json.Value.parse(std.sys.Fs.read_text("testdata/stats.json") ?? "") ?? .Null }
+
+priv fn day_at(v: std.json.Value, key: str) -> i64 { real_at(v, key).to_i64() }
+
+test "the calendar has OpenCode's weeks, months and levels" {
+    provide { std.sys.Host } {
+        let all = recorded_stats().get("calendar")?
+        assert all.len() == 51
+        for i in 0..all.len() {
+            let c = all.at(i)?
+            let out = Stats.read(c, day_at(c, "first"), day_at(c, "last")).calendar(num_at(c, "most"))
+            let weeks = ""
+            for w in out.weeks { for d in w { weeks.push(if d < 0 { "x" } else { "$d" }) } }
+            assert weeks == text_at(c, "weeks")
+            assert std.text.join(["${m.0}${m.1}" for m in out.months], " ") == text_at(c, "months")
+            assert out.cut == flag_at(c, "cut")
+        }
+    }
+}
+
+test "the card and the tables are OpenCode's, in every width and colour" {
+    provide { std.sys.Host } {
+        let all = recorded_stats()
+        let (cases, stats) = (all.get("render")?, all.get("stats")?)
+        assert cases.len() == 39
+        for i in 0..cases.len() {
+            let c = cases.at(i)?
+            let (o, v) = (c.get("options")?, stats.get(text_at(c, "stats"))?)
+            let look = StatsLook {
+                label: text_at(o, "label"), scope: text_at(o, "scope"), models: flag_at(o, "models"), tools: flag_at(o, "tools"), cost: flag_at(o, "cost"),
+                limit: num_at(o, "limit"), color: flag_at(o, "color"), wide: num_at(o, "width"), ground: text_at(o, "ground"),
+            }
+            assert Stats.read(v, day_at(v, "first"), day_at(v, "last")).text(look) == text_at(c, "output")
+        }
+    }
+}
+
+test "large numbers on the page have one digit behind the point below a hundred" {
+    let all: Vec<(u64, str)> = [(0, "0"), (999, "999"), (1_000, "1K"), (1_449, "1.4K"), (1_450, "1.5K"), (99_949, "99.9K"), (123_456, "123.5K"), (999_949, "999.9K"), (999_950, "1M"), (1_368_300, "1.4M"), (2_000_000_000, "2B")]
+    for (n, s) in all { assert stat_compact(n) == s }
+}
+
+const FEW: str = r#"{"data":{"range":{"from":1767254400000,"to":1798531180211},"sessions":2,"subagents":0,"prompts":2,"steps":2,"tokens":{"input":12000,"output":1400,"reasoning":400,"cache":{"read":36000,"write":0}},"cost":0,"tools":{"mode":"none"},"activeDays":1,"streak":1,"activity":[{"date":"2026-12-29","steps":2}],"models":[]}}"#
+
+/// An app with the page open, for the year up to 29 December 2026.
+priv fn with_page(body: str, ok: bool) -> App {
+    let a = ready()
+    let _ = a.run_command("stats.open")
+    if a.access.stats is .Some(p) { let q = StatsPage { asked: true, first: 20_454, last: 20_816 }; a.access.stats = .Some(q) }
+    a.stats_replied(ok, body, "")
+    a
+}
+
+test "the page stands where OpenCode's does" {
+    provide { std.sys.Host } {
+        for part in std.sys.Fs.read_text("testdata/stats_page.txt")?.split("\n===\n") {
+            let at = part.find("\n")?
+            let a = with_page(FEW, true)
+            let s = screen(mut a, std.num.parse_u64(part[..at])?.to_u16(), 40)
+            let rows = [l.trim_end().clone() for l in s.split("\n") if !l.trim().is_empty() && !l.contains("▀") && !l.contains("▄") && !l.contains("b l o o d")]
+            assert std.text.join(rows, "\n") == part[at + 1..].trim_end()
+            assert s.contains("b l o o d")
+        }
+    }
+}
+
+test "the page can be read in a low and in a narrow window, and escape closes it" {
+    let a = with_page(FEW, true)
+    assert a.window_title() == "OC | stats"
+    let s = screen(mut a, 80, 12)
+    assert s.contains("ocb / stats") && !s.contains("sessions")
+    write(mut a, "typed")
+    for _ in 0..30 { let _ = press(mut a, terminal.KEY_DOWN) }
+    assert screen(mut a, 80, 12).contains("best streak              active days              sessions") && a.input.is_empty()
+    for _ in 0..30 { let _ = press(mut a, terminal.KEY_UP) }
+    assert screen(mut a, 80, 12).contains("ocb / stats")
+    for cols in [3u16, 11, 20, 43, 44, 200] { for rows in [1u16, 2, 9, 37, 38, 60] { let _ = screen(mut a, cols, rows) } }
+    assert screen(mut a, 24, 40).contains("49.8K")
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.menu == .None && a.access.stats.is_none() && screen(mut a, 80, 24).contains("Ask anything")
+}
+
+test "the page says when it waits and when there is nothing to show" {
+    let a = ready()
+    let _ = a.run_command("stats.open")
+    assert screen(mut a, 80, 24).contains("Gathering your stats…")
+    a.stats_replied(false, "{}", "")
+    assert screen(mut a, 80, 24).contains("Could not load stats. Reopen /stats to try again.")
+    // An answer after it was closed changes nothing.
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    a.stats_replied(true, FEW, "")
+    assert a.access.stats.is_none()
+}
+
+test "a year begins at midnight where the person is" {
+    provide { std.sys.Host } {
+        for day in [year_day(2026), year_day(2026) + 180, year_day(1999)] {
+            assert engine.day_of(day_start(day), true) == day && engine.day_of(day_start(day) - 1, true) == day - 1
+        }
+        // Years for which there are no clocks yet.
+        assert day_start(year_day(9999)) + year_day(2200).to_u64() * 86_400_000 == day_start(year_day(2200)) + year_day(9999).to_u64() * 86_400_000
+        assert year_day(1970) == 0 && today() > 20_000
+        let zone = zone_name()
+        assert zone == "UTC" || std.sys.Fs.exists("/usr/share/zoneinfo/$zone")?
+    }
+}

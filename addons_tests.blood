@@ -1,0 +1,58 @@
+namespace ocb
+
+priv const PLUGINS: str = r#"{"location":{"directory":"/p"},"data":[
+    {"id":"acme","source":{"type":"local","path":"/h/plugins/acme.ts"},"features":{"server":true},"state":{"status":"active"},"unsupported":["ctx.agent.transform"],"notes":["its hook x failed: y"]},
+    {"source":{"type":"local","path":"/h/plugins/bad.js"},"features":{"server":true},"state":{"status":"failed","error":"it cannot be loaded"},"unsupported":[],"notes":[]},
+    {"id":"pack","source":{"type":"package","target":"pack@1","version":"1.2.3"},"features":{"server":true},"state":{"status":"active"}},
+    {"id":"opencode.agent","source":{"type":"builtin"},"features":{"server":true},"state":{"status":"active"}}]}"#
+
+priv fn plugin_app(own: bool) -> App {
+    let a = App.new("/p", "/h")
+    a.online = true
+    if own { a.own = .Some(Own.new()) }
+    a
+}
+
+test "the plugins are listed with what of them does not work" {
+    let a = plugin_app(true)
+    assert a.run_slash("/plugins").is_some() && a.menu == .Plugins && a.outbox.len() == 1 && a.outbox[0].path.starts_with("/api/plugin?")
+    a.replied(.Plugins, 200, PLUGINS, "")
+    assert a.items == [Item { key: "/h/plugins/acme.ts", label: "acme", end: "in part, local" }, Item { key: "/h/plugins/bad.js", label: "bad.js", end: "failed, local" }, Item { key: "pack@1", label: "pack", end: "1.2.3" }]
+    assert a.plugins_foot() == "Not supported here: ctx.agent.transform. Its hook x failed: y. /h/plugins/acme.ts · ctrl+r load them again"
+    let _ = a.on_key(terminal.KEY_DOWN, 0, 0)
+    assert a.plugins_foot().starts_with("Does not run: it cannot be loaded. /h/plugins/bad.js")
+    // Choosing one does nothing, because all there is to know is there already.
+    let _ = a.on_key(terminal.KEY_ENTER, 0, 0)
+    assert a.menu == .Plugins && a.pick(0) == .Redraw && a.menu == .Plugins
+    a.outbox.clear()
+    let _ = a.on_key('r', terminal.MOD_CTRL, 0)
+    assert a.outbox.len() == 1 && a.outbox[0].path == "/api/plugin/reload"
+}
+
+test "a plugin that does not work is pointed out until someone has looked" {
+    let a = plugin_app(true)
+    let v = std.json.Value.parse(PLUGINS)?
+    let event = "{\"type\":\"plugin.updated\",\"data\":{\"plugins\":${v.get("data")?.encode()},\"news\":[{\"plugin\":\"bad.js\",\"text\":\"does not run: it cannot be loaded\"}]}}"
+    let _ = a.on(.Event { json: event })
+    assert a.told_last() == "Plugin bad.js: does not run: it cannot be loaded"
+    assert a.plugin_note() is .Some(n) && n.text == "/plugins 1 not running" && n.ink == .Warn
+    a.show(.Plugins)
+    a.close_menu()
+    assert a.plugin_note().is_none() && a.addons.list.len() == 4
+}
+
+test "with OpenCode's server its own plugins are listed on request" {
+    let a = plugin_app(false)
+    a.show(.Plugins)
+    a.replied(.Plugins, 200, PLUGINS, "")
+    assert a.items.len() == 3 && a.plugins_foot().ends_with("ctrl+a show internal")
+    let _ = a.on_key('a', terminal.MOD_CTRL, 0)
+    assert a.items.len() == 4 && a.items[3].label == "opencode.agent"
+    // Its server only says that something changed, so it is asked again while the list is open.
+    a.outbox.clear()
+    let _ = a.on(.Event { json: "{\"type\":\"plugin.updated\",\"data\":{}}" })
+    assert a.outbox.len() == 1 && a.addons.list.len() == 4
+    a.close_menu()
+    let _ = a.on(.Event { json: "{\"type\":\"plugin.updated\",\"data\":{}}" })
+    assert a.outbox.len() == 1 && a.plugin_note().is_none()
+}

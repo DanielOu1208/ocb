@@ -1,0 +1,585 @@
+namespace ocb
+
+// The diff viewer: what changed in the project, beside the conversation or on the whole screen. It is made when it
+// opens, and nothing of it is kept once it closes.
+
+/// A row of the list of files: a folder, or a file by its number.
+pub struct ReviewRow { pub depth: u64, pub name: str, pub path: str, pub file: Option<u64> = .None }
+
+pub struct Review {
+    /// Whether it has the whole screen, and whether keys go to it.
+    pub full: bool = false
+    pub near: bool = true
+    /// `branch`, `committed`, `working` or `turn`.
+    pub source: str
+    /// What it is compared with, once that is known, and what a person chose instead.
+    pub base: str = ""
+    pub base_ref: str = ""
+    pub asked_base: bool = false
+    pub loading: bool = true
+    pub failed: bool = false
+    /// Which question the answer on its way belongs to.
+    pub round: u64 = 0
+    pub files: Vec<Patch> = []
+    /// The files in the order of the tree.
+    pub order: Vec<u64> = []
+    pub reviewed: Vec<str> = []
+    /// The rows of all patches for `wide` columns, where each file and each piece of one starts, and which is shown
+    /// first.
+    pub page: Page = Page.new()
+    pub laid: str = ""
+    pub heads: Vec<(u64, u64)> = []
+    pub hunks: Vec<u64> = []
+    pub top: u64 = 0
+    pub room: u64 = 0
+    /// The file that was gone to, and the piece with the row it was gone to at.
+    pub file: Option<u64> = .None
+    pub hunk: Option<(u64, u64)> = .None
+    pub single: bool = false
+    pub tree: bool = true
+    /// Folders that are closed, and the first row of the list on the screen.
+    pub shut: Vec<str> = []
+    pub tree_top: u64 = 0
+    /// Where it is on the screen: its left edge, its width, and that of the list.
+    pub x: u64 = 0
+    pub y: u64 = 0
+    pub cols: u64 = 0
+    pub listed: u64 = 0
+    /// Whether there is room for both sides next to each other.
+    pub wide: bool = false
+    pub first: u64 = 0
+}
+
+/// Fewest columns for both sides next to each other, and for the list of files beside the patches.
+priv const SPLIT_FROM: u64 = 100
+priv const TREE_FROM: u64 = 88
+priv const DIFF_CONTEXT: u64 = 12
+
+priv const SOURCES: [(str, str, str); 4] = [("branch", "All", "Branch + local changes"), ("committed", "Committed", "Branch commits only"), ("working", "Uncommitted", "Local changes only"), ("turn", "Last turn", "Latest session turn")]
+
+priv fn source_name(id: str) -> str { for s in SOURCES { if s.0 == id { return s.1.clone() } }; id.clone() }
+
+/// Opens the viewer, or closes it.
+fn App.open_review(mut a: App) {
+    if a.read.diff.is_some() { a.read.diff = .None; return }
+    a.read.side_open = false
+    let source = if a.options.diff_source == "turn" && a.chat.sid.is_empty() { "branch" } else { a.options.diff_source.clone() }
+    let d = Review { source: if a.read.source.is_empty() { source } else { a.read.source.clone() }, full: a.options.diff_fullscreen, single: a.options.diff_single, tree: a.options.diff_tree }
+    a.read.diff = .Some(d)
+    a.ask_review()
+}
+
+/// Asks for the changes of the source that is chosen.
+fn App.ask_review(mut a: App) {
+    let base = a.read.bases.lookup(a.base_key()) ?? ""
+    let place = a.chat_place()
+    let sid = a.chat.sid.clone()
+    let .Some(d) = a.read.diff else { return }
+    let d = std.mem.take(mut a.read.diff) ?? return
+    d.round += 1
+    d.loading = true
+    d.failed = false
+    if !base.is_empty() { d.base = base.clone(); d.base_ref = base; d.asked_base = true }
+    let (what, path) = if d.source == "turn" { ("diff", "/api/session/$sid/diff?context=$DIFF_CONTEXT") }
+        else if d.source == "working" { ("diff", "/api/vcs/diff?mode=working&context=$DIFF_CONTEXT&$place") }
+        else if !d.asked_base { ("base", "/api/vcs/base?$place") }
+        else { ("diff", "/api/vcs/diff?mode=${d.source}${if d.base_ref.is_empty() { "" } else { "&base=${encoded(d.base_ref)}" }}&context=$DIFF_CONTEXT&$place") }
+    // Without anything to compare with there are no commits of a branch.
+    let nothing = d.source == "committed" && d.asked_base && d.base_ref.is_empty()
+    if nothing { d.loading = false; d.take_files([]) }
+    let round = "${d.round}"
+    a.read.diff = .Some(d)
+    if !nothing { a.ask_part(.Read, .Get, path, "", what, round) }
+}
+
+/// What a chosen branch is remembered for.
+priv fn App.base_key(a: App) -> str { "${a.work_dir()}\n${a.compose.branch}" }
+
+/// The last turn is another one now.
+fn App.review_again(mut a: App) { if a.read.diff is .Some(d) && d.source == "turn" { a.ask_review() } }
+
+fn App.review_replied(mut a: App, what: str, ok: bool, body: str, about: str) {
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    if what == "branches" {
+        if a.menu != .DiffBase { return }
+        a.read.branches = if ok { texts_at(v, "data") } else { [] }
+        a.refill()
+        return
+    }
+    let d = std.mem.take(mut a.read.diff) ?? return
+    if about != "${d.round}" { a.read.diff = .Some(d); return }
+    if what == "base" {
+        d.asked_base = true
+        if ok && v.get_view("data") is .Some(b) { d.base = text_at(b, "name"); d.base_ref = text_at(b, "ref") }
+        a.read.diff = .Some(d)
+        if ok { a.ask_review() } else if a.read.diff is .Some(x) { let y = std.mem.take(mut a.read.diff) ?? return; y.failed = true; y.loading = false; a.read.diff = .Some(y) }
+        return
+    }
+    d.loading = false
+    d.failed = !ok
+    let found: Vec<Patch> = []
+    if ok {
+        let list = if v.is_array() { v.clone() } else if v.get_view("data") is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+        for i in 0..(if list.is_array() { list.len() } else { 0 }) {
+            if list.at_view(i) is .Some(f) { found.push(Patch { file: text_at(f, "file"), patch: text_at(f, "patch"), added: num_at(f, "additions"), removed: num_at(f, "deletions"), status: text_at(f, "status") }) }
+        }
+    }
+    d.take_files(found)
+    a.read.diff = .Some(d)
+}
+
+/// Which of two paths comes first: folders before files, and both by name.
+fn path_before(a: str, b: str) -> std.Ordering {
+    let (x, y) = (a.split("/"), b.split("/"))
+    let i: u64 = 0
+    while i < x.len() && i < y.len() {
+        let (last_x, last_y) = (i + 1 == x.len(), i + 1 == y.len())
+        if last_x != last_y { return if last_x { .Greater } else { .Less } }
+        if x[i] != y[i] { return if x[i] < y[i] { .Less } else { .Greater } }
+        i += 1
+    }
+    .Equal
+}
+
+fn Review.take_files(mut d: Review, move files: Vec<Patch>) {
+    let order = [i for i in 0..files.len()]
+    order.sort_by { x, y => path_before(files[x].file, files[y].file) }
+    d.files = files
+    d.order = order
+    d.laid = ""
+    d.top = 0
+    d.file = .None
+    d.hunk = .None
+    d.reviewed.clear()
+    d.shut.clear()
+    d.tree_top = 0
+}
+
+/// The rows of the list of files. Folders with only a folder in them share a row.
+fn Review.tree_rows(d: Review) -> Vec<ReviewRow> {
+    let out: Vec<ReviewRow> = []
+    d.add_tree(0, d.order.len(), "", 0, mut out)
+    out
+}
+
+priv fn Review.add_tree(d: Review, from: u64, to: u64, under: str, depth: u64, mut out: Vec<ReviewRow>) {
+    let i = from
+    while i < to {
+        let rest = d.files[d.order[i]].file[under.len()..].clone()
+        let cut = rest.find("/") ?? rest.len()
+        if cut == rest.len() {
+            out.push(ReviewRow { depth, name: rest.clone(), path: "$under$rest", file: .Some(d.order[i]) })
+            i += 1
+            continue
+        }
+        let folder = "$under${rest[..cut + 1]}"
+        let end = i
+        while end < to && d.files[d.order[end]].file.starts_with(folder) { end += 1 }
+        // As long as all of them are in the same folder below it, that belongs to its name.
+        while true {
+            let next = d.files[d.order[i]].file[folder.len()..].clone()
+            let c = next.find("/") ?? break
+            let deeper = "$folder${next[..c + 1]}"
+            if d.order.view_of()[i..end].any({ k => !d.files[k].file.starts_with(deeper) }) { break }
+            folder = deeper
+        }
+        out.push(ReviewRow { depth, name: folder[under.len()..folder.len() - 1].clone(), path: folder.clone() })
+        if !d.shut.contains(folder) { d.add_tree(i, end, folder, depth + 1, mut out) }
+        i = end
+    }
+}
+
+// --- Laying out ---
+
+/// The file at the top of what is shown.
+fn Review.here(d: Review) -> Option<u64> {
+    let out: Option<u64> = .None
+    for h in d.heads { if h.0 <= d.top + 1 || out.is_none() { out = .Some(h.1) } }
+    out
+}
+
+fn Review.is_reviewed(d: Review, file: u64) -> bool { d.reviewed.contains(d.files[file].file) }
+
+/// The name of a file, and at the right how much of it changed.
+priv fn Review.head_row(d: Review, file: u64, pad: u64, wide: u64) -> Styled {
+    let c = d.files[file]
+    let seen = d.is_reviewed(file)
+    let counts = Styled {}
+    if seen { counts.push("✓ ", Pen { ink: .Muted }) }
+    counts.push("+${c.added}", Pen { ink: if seen { .Muted } else { .Added } })
+    counts.push(" ", Pen {})
+    counts.push("-${c.removed}", Pen { ink: if seen { .Muted } else { .Removed } })
+    let used = pad + width_of(counts.text) + 2
+    let room = if wide > used { wide - used } else { 1 }
+    let name = ui.tokens.fit_with(tidy(c.file), room, .Left, .Unicode)
+    let cut = if name.contains("/") { (name.rfind("/") ?? 0) + 1 } else { 0 }
+    let s = Styled {}
+    s.push(std.text.repeat(" ", pad), Pen { drawn: true })
+    s.push(name[..cut], Pen { ink: .Muted })
+    s.push(name[cut..name.len()], Pen { ink: if seen { .Muted } else { .Base } })
+    s.push(std.text.repeat(" ", room - std.num.min(room, width_of(name)) + 1), Pen { drawn: true })
+    for r in counts.runs { s.push(counts.text[r.start..r.end], r.pen()) }
+    s
+}
+
+/// Lays all patches out for so many columns, when anything about that changed.
+fn Review.lay_out(mut d: Review, wide: u64, pad: u64, split: bool) {
+    let shown = if d.single { d.file ?? (d.here() ?? if d.order.is_empty() { 0 } else { d.order[0] }) } else { 0 }
+    let key = "$wide $pad $split ${d.single} $shown ${std.text.join(d.reviewed, "\n")}"
+    if d.laid == key { return }
+    d.laid = key
+    let page = Page.new()
+    let (heads, hunks): (Vec<(u64, u64)>, Vec<u64>) = ([], [])
+    let f = Frame { width: wide, ground: .Panel }
+    for i in d.order {
+        if d.single && i != shown { continue }
+        if !heads.is_empty() { let s = Styled {}; s.push(std.text.repeat("▄", wide), Pen { ink: .Back, drawn: true }); page.push_row(s, f) }
+        heads.push((page.len(), i))
+        page.push_row(d.head_row(i, pad, wide), f)
+        page.blank(f)
+        if d.is_reviewed(i) { continue }
+        let c = d.files[i]
+        if !c.patch.contains("@@") { page.push_row(styled("${std.text.repeat(" ", pad)}No patch available for this file.", .Muted), f); page.blank(f); continue }
+        let from = page.len()
+        put_diff(c, DiffLook { width: wide, indent: pad - std.num.min(pad, 1), split: split && c.status == "modified" }, mut page)
+        hunks.push(from)
+        for r in from..page.len() { if page.line(r).text.starts_with(" @@") { hunks.push(r + 1) } }
+    }
+    d.page = page
+    d.heads = heads
+    d.hunks = hunks
+}
+
+// --- Drawing ---
+
+/// Draws the open panel in its `sp.panel` columns.
+fn App.draw_panel(mut a: App, sp: Space, mut v: tui.View<Msg>) {
+    let d = std.mem.take(mut a.read.diff) ?? return
+    let p = a.colors
+    let docked = sp.chat > 0
+    let rows = sp.rows - sp.strip
+    let wide = sp.panel
+    let compact = docked || wide < TREE_FROM
+    let list = if !compact && d.tree && !d.order.is_empty() && !d.loading { std.num.clamp(wide / 4, 30, 40) } else { 0 }
+    let inset: u64 = if compact { 0 } else { 2 }
+    let pane = wide - list - 2 * inset
+    let split = pane >= SPLIT_FROM && (if a.read.view.is_empty() { a.options.diff_view } else { a.read.view }) != "unified"
+    let head: u64 = if list > 0 { 0 } else if docked { 2 } else { 1 }
+    let foot: u64 = if docked { 3 } else if compact { 1 } else { 0 }
+    let room = if rows > head + foot + 1 { rows - head - foot - 1 } else { 1 }
+    let old = (d.laid.clone(), d.here())
+    d.lay_out(pane, if compact { 2 } else { 1 }, split)
+    // The same file stays on the screen when the width or the look changes.
+    if d.laid != old.0 && !old.0.is_empty() { if old.1 is .Some(f) { for h in d.heads { if h.1 == f && !(d.top >= h.0 && d.top < h.0 + 2) { d.top = h.0 } } } }
+    d.room = room
+    d.top = std.num.min(d.top, d.page.len() - std.num.min(d.page.len(), room))
+    d.x = sp.cols - wide
+    d.y = sp.strip
+    d.cols = wide
+    d.listed = list
+    d.wide = pane >= SPLIT_FROM
+    d.first = sp.strip + head + 1
+    let surface = if docked { p.panel } else { p.page }
+    let said = d.state_words()
+    v.row(tui.Box { width: .Fill, height: .Fill, background: surface }) { mut v =>
+        if list > 0 { draw_tree(a, mut d, list, rows, mut v) }
+        v.col(tui.Box { width: .Fill, height: .Fill, background: surface }) { mut v =>
+            if head > 1 { v.spacer(.Hug, .Fixed { cells: 1 }) }
+            if head > 0 { draw_source(a, d, wide, if compact { 1 } else { 2 }, !compact, mut v) }
+            if !said.is_empty() {
+                v.col(tui.Box { width: .Fill, height: cells(room + 1), padding: .xy(2, 1) }) { mut v => v.text(said, .{ foreground: p.ink(if d.failed { .Error } else { .Muted }), wrap: true, width: .Fill }) }
+            } else {
+                v.col(tui.Box { width: .Fill, height: cells(room + 1), padding: .x(inset.to_u8()) }) { mut v =>
+                    v.box(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, background: p.panel }) { mut _ => {} }
+                    // The name of the file stays at the top while its patch goes by.
+                    let top = d.top
+                    let sticks: Option<u64> = .None
+                    for h in d.heads { if h.0 < top { sticks = .Some(h.0) } }
+                    for i in top..std.num.min(top + room, d.page.len()) {
+                        let row = if sticks is .Some(h) && i < top + 2 && !d.heads.any({ x => x.0 > h && x.0 <= i + 1 }) { h + (i - top) } else { i }
+                        draw_line(a, d.page.line(row), pane, mut v)
+                    }
+                }
+            }
+            if foot > 0 { draw_review_foot(a, d, docked, wide, surface, mut v) }
+        }
+    }
+    a.read.diff = .Some(d)
+}
+
+/// Why there are no patches to show, or nothing when there are.
+priv fn Review.state_words(d: Review) -> str {
+    if d.loading { return "Loading diff…" }
+    if d.failed { return if d.base.is_empty() && d.source is "branch" | "committed" { "Could not load diff. Choose a base branch from Diff source, or select Uncommitted." } else { "Could not load diff. Reopen the diff viewer to try again." } }
+    if d.source == "committed" && d.base_ref.is_empty() { return "Committed comparison unavailable without base metadata. Choose a base branch from Diff source." }
+    if d.files.is_empty() { "No changes to show" } else { "" }
+}
+
+/// What the changes are compared with.
+priv fn Review.compared(d: Review) -> str {
+    if d.source == "turn" { return if d.failed { "Diff unavailable" } else { "" } }
+    if d.source == "working" { return "vs HEAD" }
+    if d.failed { return "Base or diff unavailable" }
+    if d.loading { return "Resolving diff…" }
+    if d.base.is_empty() { "Base not reported" } else { "vs ${tidy(d.base)}" }
+}
+
+priv fn draw_source(a: App, d: Review, wide: u64, right: u64, help: bool, mut v: tui.View<Msg>) {
+    let p = a.colors
+    v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, padding: .{ left: 2, right: (if help { 0 } else { right }).to_u8() } }) { mut v =>
+        v.rich(.{ width: .Fill }) { mut v =>
+            v.span(source_name(d.source), .{ foreground: p.ink(.Base), bold: true })
+            if !d.compared().is_empty() { v.span(" · ${d.compared()}", .{ foreground: p.ink(.Muted) }) }
+        }
+        v.text("${d.reviewed.len()}/${d.files.len()}", .{ foreground: p.ink(.Muted) })
+        if help { v.text(" ?", .{ foreground: p.ink(.Base) }) }
+    }
+}
+
+priv fn draw_review_foot(a: App, d: Review, docked: bool, wide: u64, surface: tui.Color, mut v: tui.View<Msg>) {
+    let p = a.colors
+    if docked { v.text(std.text.repeat("▀", wide), .{ foreground: surface, background: p.page }) }
+    v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, background: p.page, padding: .{ left: 2, right: 1 } }) { mut v =>
+        v.rich(.{ width: .Fill }) { mut v =>
+            v.span(if docked { a.shown_keys("pane.focus.left") } else { a.shown_keys("diff.close") }, .{ foreground: p.ink(if d.near { .Primary } else { .Muted }) })
+            v.span(if docked { " focus prompt" } else { " close" }, .{ foreground: p.ink(.Muted) })
+        }
+        draw_key(a.shown_keys("diff.help"), " see all", p, d.near, mut v)
+    }
+    if docked { v.box(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, background: p.page }) { mut _ => {} } }
+}
+
+/// A key and what it does.
+priv fn draw_key(key: str, what: str, p: Palette, near: bool, mut v: tui.View<Msg>) {
+    v.rich(.{}) { mut v =>
+        v.span(key, .{ foreground: p.ink(if near { .Base } else { .Muted }) })
+        v.span(what, .{ foreground: p.ink(.Muted) })
+    }
+}
+
+priv fn draw_tree(a: App, mut d: Review, wide: u64, rows: u64, mut v: tui.View<Msg>) {
+    let p = a.colors
+    let inner = wide - 4
+    let list = d.tree_rows()
+    let room = if rows > 6 { rows - 6 } else { 1 }
+    let now: Option<u64> = if d.file.is_some() || !d.single { d.file } else { d.here() }
+    if now is .Some(f) { if list.find_index({ r => r.file == .Some(f) }) is .Some(i) { if i < d.tree_top { d.tree_top = i } else if i >= d.tree_top + room { d.tree_top = i + 1 - room } } }
+    d.tree_top = std.num.min(d.tree_top, list.len() - std.num.min(list.len(), room))
+    v.col(tui.Box { width: cells(wide), height: .Fill, background: p.panel }) { mut v =>
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        draw_source(a, d, wide, 2, false, mut v)
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        v.col(tui.Box { width: .Fill, height: cells(room), padding: .x(2) }) { mut v =>
+            for r in d.tree_top..std.num.min(d.tree_top + room, list.len()) {
+                let x = list[r]
+                v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 } }) { mut v =>
+                    let rails = std.text.repeat("│ ", std.num.min(x.depth, (inner - 3) / 2))
+                    v.text(rails, .{ foreground: p.ink(.Muted) })
+                    v.text(if x.file.is_some() { "≡ " } else if d.shut.contains(x.path) { "▸ " } else { "▾ " }, .{ foreground: p.ink(.Muted) })
+                    let chosen = x.file.is_some() && x.file == now
+                    v.text(tidy(x.name), .{ foreground: p.ink(if chosen { .Primary } else if x.file.is_none() { .Muted } else { .Base }), bold: chosen, width: .Fill })
+                    if x.file is .Some(f) {
+                        let (sign, ink): (str, Ink) = if d.is_reviewed(f) { ("✓", .Muted) } else { match d.files[f].status { "added" => ("A", .Added), "deleted" => ("D", .Removed), _ => ("M", .Muted) } }
+                        v.text(" $sign", .{ foreground: p.ink(ink) })
+                    }
+                }
+            }
+        }
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        v.row(tui.Box { width: .Fill, padding: .x(2) }) { mut v => draw_key(a.shown_keys("diff.help"), " help", p, true, mut v) }
+    }
+}
+
+// --- Keys and clicks ---
+
+/// Whether the diff viewer has the keyboard.
+pub fn App.reads_diff(a: App) -> bool { if a.read.diff is .Some(d) { a.menu == .None && (d.near || a.chat.sid.is_empty() || a.read.window.cols == 0) } else { false } }
+
+/// The keys go to the prompt again.
+fn App.leave_review(mut a: App) { let d = std.mem.take(mut a.read.diff) ?? return; d.near = false; a.read.diff = .Some(d) }
+
+fn App.review_ready(a: App, id: str) -> bool {
+    let .Some(d) = a.read.diff else { return false }
+    match id { "diff.toggle_file_tree" => d.cols >= TREE_FROM && (d.full || a.read.window.cols == 0), "diff.toggle_fullscreen" => !a.chat.sid.is_empty(), _ => true }
+}
+
+fn App.scroll_review(mut a: App, by: u64, back: bool) {
+    let d = std.mem.take(mut a.read.diff) ?? return
+    d.scroll(by, back)
+    a.read.diff = .Some(d)
+}
+
+priv fn Review.scroll(mut d: Review, by: u64, back: bool) {
+    let most = d.page.len() - std.num.min(d.page.len(), d.room)
+    d.top = if back { d.top - std.num.min(by, d.top) } else { std.num.min(d.top + by, most) }
+    d.hunk = .None
+    if !d.single { d.file = .None }
+}
+
+/// Goes to a file, and shows it in the list.
+priv fn Review.go_to(mut d: Review, file: u64) {
+    d.file = .Some(file)
+    d.hunk = .None
+    let path = d.files[file].file.clone()
+    d.shut.retain { s => !path.starts_with(s) }
+    if d.single { d.top = 0; return }
+    for h in d.heads { if h.1 == file { d.top = std.num.min(h.0, d.page.len() - std.num.min(d.page.len(), d.room)) } }
+}
+
+priv fn Review.step_file(mut d: Review, on: bool) {
+    if d.order.is_empty() { return }
+    let now = d.file ?? (d.here() ?? d.order[0])
+    let at = d.order.find_index({ i => i == now }) ?? 0
+    d.go_to(d.order[if on { std.num.min(at + 1, d.order.len() - 1) } else { at - std.num.min(at, 1) }])
+}
+
+/// Goes to the next piece that changed, or the one before.
+priv fn Review.step_hunk(mut d: Review, on: bool) {
+    let now: Option<u64> = if d.hunk is .Some(h) && h.1 == d.top { .Some(h.0) } else { .None }
+    // The name of the file covers the first two rows.
+    let line = d.top + 2
+    let next: Option<u64> = .None
+    if now is .Some(i) { next = if on { if i + 1 < d.hunks.len() { .Some(i + 1) } else { .None } } else if i > 0 { .Some(i - 1) } else { .None } }
+    else if on { next = d.hunks.find_index({ r => r > line }) } else { for i in 0..d.hunks.len() { if d.hunks[i] < line { next = .Some(i) } } }
+    let .Some(i) = next else { return }
+    let row = d.hunks[i]
+    for h in d.heads { if h.0 <= row { d.file = .Some(h.1) } }
+    d.top = std.num.min(row - std.num.min(row, 2), d.page.len() - std.num.min(d.page.len(), d.room))
+    d.hunk = .Some((i, d.top))
+}
+
+fn App.review_run(mut a: App, id: str) -> Option<tui.Action> {
+    let d = std.mem.take(mut a.read.diff) ?? return .None
+    let page = std.num.max(d.room, 1)
+    let (keep, menu): (bool, Menu) = (true, .None)
+    match id {
+        "diff.close" => { keep = false },
+        "diff.down" => d.scroll(1, false),
+        "diff.up" => d.scroll(1, true),
+        "diff.page.down" => d.scroll(page, false),
+        "diff.page.up" => d.scroll(page, true),
+        "diff.half_page.down" => d.scroll(std.num.max(page / 2, 1), false),
+        "diff.half_page.up" => d.scroll(std.num.max(page / 2, 1), true),
+        "diff.first" => d.scroll(std.u64.MAX / 2, true),
+        "diff.last" => d.scroll(std.u64.MAX / 2, false),
+        "diff.next_hunk" => d.step_hunk(true),
+        "diff.previous_hunk" => d.step_hunk(false),
+        "diff.next_file" => d.step_file(true),
+        "diff.previous_file" => d.step_file(false),
+        "diff.toggle_file_tree" => { d.tree = !d.tree; a.set_option("diffs.tree", .Bool { value: d.tree }) },
+        "diff.single_patch" => {
+            if !d.single && !d.files.is_empty() { d.file = .Some(d.file ?? (d.here() ?? 0)) }
+            d.single = !d.single
+            a.set_option("diffs.single", .Bool { value: d.single })
+        },
+        "diff.toggle_view" => if d.wide {
+            let now = if a.read.view.is_empty() { a.options.diff_view.clone() } else { a.read.view.clone() }
+            a.read.view = if now == "unified" { "split" } else { "unified" }
+            a.set_option("diffs.view", .Str { value: a.read.view.clone() })
+        },
+        "diff.toggle_fullscreen" => { d.full = !d.full; a.set_option("diffs.fullscreen", .Bool { value: d.full }) },
+        "diff.mark_reviewed" => {
+            let file = d.file ?? (d.here() ?? { a.read.diff = .Some(d); return .Some(.Redraw) })
+            let name = d.files[file].file.clone()
+            if d.reviewed.contains(name) { d.reviewed.retain({ x => x != name }) } else { d.reviewed.push(name) }
+            d.file = .Some(file)
+            if d.single && d.is_reviewed(file) { d.step_file(true) }
+        },
+        "diff.switch_source" => { menu = .DiffSource },
+        "diff.help" => { menu = .DiffHelp },
+        _ => {},
+    }
+    if keep { a.read.diff = .Some(d) }
+    if menu != .None { a.show(menu) }
+    .Some(.Redraw)
+}
+
+/// A click in the viewer: on a file or a folder of the list, on the source, or on the keys.
+fn App.review_clicked(mut a: App, col: u64, row: u64) -> tui.Action {
+    let d = std.mem.take(mut a.read.diff) ?? return .Redraw
+    d.near = true
+    let (x, y) = (col - std.num.min(col, d.x), row - std.num.min(row, d.y))
+    let menu: Menu = .None
+    if d.listed > 0 && x < d.listed {
+        if y == 1 { menu = .DiffSource }
+        if y >= 3 {
+            let list = d.tree_rows()
+            if d.tree_top + y - 3 < list.len() {
+                let r = list[d.tree_top + y - 3]
+                if r.file is .Some(f) { d.go_to(f) } else if d.shut.contains(r.path) { let gone = r.path.clone(); d.shut.retain({ s => s != gone }) } else { d.shut.push(r.path.clone()) }
+            }
+        }
+    } else if row + 1 < d.first && x + 8 < d.cols { menu = .DiffSource }
+    a.read.diff = .Some(d)
+    if menu != .None { a.show(menu) }
+    .Redraw
+}
+
+// --- Its boxes ---
+
+fn App.source_look(a: App) -> ListLook { ListLook { title: "Diff source", current: if a.read.diff is .Some(d) { d.source.clone() } else { "" } } }
+
+fn App.source_items(a: App) -> Vec<Item> {
+    let out = [Item { key: s.0.clone(), label: "${s.1}${std.text.repeat(" ", 11 - s.1.len())}", note: s.2.clone() } for s in SOURCES if s.0 != "turn" || !a.chat.sid.is_empty()]
+    out.push(Item { key: "base", label: "Base       ", note: if a.read.diff is .Some(d) && !d.base.is_empty() { d.base.clone() } else { "Choose…" } })
+    out
+}
+
+fn App.source_picked(mut a: App, key: str) {
+    if key == "base" { a.show(.DiffBase); return }
+    let d = std.mem.take(mut a.read.diff) ?? return
+    d.source = key.clone()
+    a.read.diff = .Some(d)
+    a.read.source = key.clone()
+    a.ask_review()
+}
+
+fn App.base_look(a: App) -> ListLook { ListLook { title: "Base branch", hint: "Search local and remote branches", empty: "No branches found", foot: "Remembered until ocb exits", current: if a.read.diff is .Some(d) { d.base.clone() } else { "" } } }
+fn App.base_items(a: App) -> Vec<Item> { [Item { key: b.clone(), label: b.clone() } for b in a.read.branches] }
+
+fn App.ask_branches(mut a: App) { a.ask_part(.Read, .Get, "/api/vcs/branch?search=${encoded(a.filter.text())}&limit=100&${a.chat_place()}", "", "branches") }
+
+fn App.base_picked(mut a: App, key: str) {
+    a.read.bases.insert(a.base_key(), key.clone())
+    a.read.branches = []
+    a.ask_review()
+}
+
+fn App.help_key(mut a: App, code: u32) -> Option<tui.Action> { if code == terminal.KEY_ESCAPE { .None } else { .Some(.Redraw) } }
+
+/// The keys of two commands that belong together.
+priv fn App.both(a: App, one: str, other: str) -> str { "${a.shown_keys(one)} / ${a.shown_keys(other)}" }
+
+/// The keys of the viewer. What does not fit in a low window is left out from the end.
+fn App.draw_help(a: App, cols: u64, rows: u64, mut v: tui.View<Msg>) {
+    let p = a.colors
+    let single = if a.read.diff is .Some(d) { d.single } else { false }
+    let list = if a.read.diff is .Some(d) { d.listed > 0 } else { false }
+    let all: Vec<(str, str)> = [
+        ("", "Review"), (std.text.join(a.keys.shown("diff.next_file"), " / "), "Next file"), (std.text.join(a.keys.shown("diff.previous_file"), " / "), "Previous file"),
+        (a.shown_keys("diff.mark_reviewed"), if single { "Review + next / reopen" } else { "Review + collapse / reopen" }), (a.both("diff.next_hunk", "diff.previous_hunk"), "Next / previous change"),
+        ("", ""), ("", "Scroll"), (a.both("diff.down", "diff.up"), "Down / up"), (a.both("diff.half_page.down", "diff.half_page.up"), "Half page down / up"),
+        (a.both("diff.page.down", "diff.page.up"), "Page down / up"), (a.both("diff.first", "diff.last"), "First / last"),
+        ("", ""), ("", "View"), (a.shown_keys("diff.toggle_view"), "Split / unified"), (a.shown_keys("diff.single_patch"), "All files / single file"),
+    ]
+    if list { all.push((a.shown_keys("diff.toggle_file_tree"), "Show / hide file tree")) }
+    all.push((a.shown_keys("diff.switch_source"), "Switch diff source"))
+    all.push((a.shown_keys("diff.toggle_fullscreen"), "Full screen / split view"))
+    all.push((std.text.join(a.keys.shown("diff.close"), " / "), "Close diff viewer"))
+    let wide = std.num.min(60, if cols > 4 { cols - 4 } else { cols })
+    v.overlay("diffhelp", tui.Overlay { width: cells(wide), background: p.panel, padding: .xy(2, 1), backdrop_alpha: p.veil() }) { mut v =>
+        v.row(tui.Box { width: .Fill }) { mut v =>
+            v.text("Diff shortcuts", .{ foreground: p.ink(.Base), bold: true, width: .Fill })
+            v.text("esc close", .{ foreground: p.ink(.Muted) })
+        }
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        for i in 0..std.num.min(all.len(), if rows > 6 { rows - 6 } else { 1 }) {
+            let (key, what) = all[i]
+            if key.is_empty() { v.text(what, .{ foreground: p.ink(.Base), bold: true, height: .Fixed { cells: 1 } }); continue }
+            v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 2 }) { mut v =>
+                v.text(key, .{ foreground: p.ink(.Base), width: .Fixed { cells: 17 } })
+                v.text(what, .{ foreground: p.ink(.Muted), width: .Fill })
+            }
+        }
+    }
+}

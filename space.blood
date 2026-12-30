@@ -1,0 +1,51 @@
+namespace ocb
+
+// Who gets which part of the screen: the strip of tabs on top, below it the conversation, and beside that the
+// sidebar or a panel.
+
+pub const SIDE_COLS: u64 = 42
+/// The sidebar is only there in windows that are wider than this.
+priv const SIDE_FROM: u64 = 120
+/// From here on a panel stands beside the conversation. In narrower windows it covers it.
+const PANEL_FROM: u64 = 108
+
+@derive(Copy, Eq, Show)
+pub struct Space {
+    pub cols: u64
+    pub rows: u64
+    /// Rows for the tabs.
+    pub strip: u64 = 0
+    /// Columns for the conversation and the prompt, and for what stands beside them. One of the three can be 0.
+    pub chat: u64
+    pub side: u64 = 0
+    pub panel: u64 = 0
+    /// Whether the sidebar lies over the conversation, because there is no room beside it.
+    pub over: bool = false
+}
+
+/// Whether the person wants the sidebar. A subagent has none.
+fn App.wants_side(a: App, cols: u64) -> bool {
+    if a.chat.sid.is_empty() || !a.parent_of(a.chat.sid).is_empty() || a.panel_wants(cols).is_some() { return false }
+    a.read.side_open || (a.options.sidebar == "auto" && cols > SIDE_FROM)
+}
+
+/// Whether a panel is open, and how many columns it wants of those there are.
+fn App.panel_wants(a: App, cols: u64) -> Option<u64> {
+    let .Some(d) = a.read.diff else { return .None }
+    .Some(if d.full { cols } else { cols / 2 })
+}
+
+fn App.space(mut a: App, cols: u64, rows: u64) -> Space {
+    let s = Space { cols, rows, chat: cols, strip: a.tab_rows(cols, rows) }
+    // Without a session there is nothing for a panel to stand beside.
+    if a.chat.sid.is_empty() { if a.read.diff.is_some() { s.panel = cols; s.chat = 0; s.strip = 0 }; return s }
+    if a.panel_wants(cols) is .Some(n) {
+        s.panel = if cols < PANEL_FROM { cols } else { std.num.min(n, cols) }
+        s.chat = cols - s.panel
+        // Tabs make way for a panel that has the whole screen.
+        if s.chat == 0 { s.strip = 0 }
+    } else if a.wants_side(cols) {
+        if cols > SIDE_FROM { s.side = SIDE_COLS; s.chat = cols - SIDE_COLS } else { s.over = true }
+    }
+    s
+}

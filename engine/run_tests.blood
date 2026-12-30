@@ -1,0 +1,246 @@
+namespace engine
+
+priv fn run_ask(prompt: str) -> RunAsk { RunAsk { provider: "acme", model: "m1", prompt: prompt.clone() } }
+
+/// A text without its colours.
+priv fn uncoloured(text: str) -> str {
+    let out = text.clone()
+    for code in ["[0m", "[90m", "[93m", "[91m", "[1m", "[3m"] { out = out.replace("\u{1b}$code", "") }
+    out
+}
+
+test "a model is named as OpenCode does it" {
+    for (text, provider, model, variant) in [("openrouter/z-ai/glm-5", "openrouter", "z-ai/glm-5", ""), ("a/b#high", "a", "b", "high"), ("a/b#", "a", "b", "")] {
+        let ask = RunAsk {}
+        ask.read_model(text)?
+        assert ask == RunAsk { provider: provider.clone(), model: model.clone(), variant: variant.clone() }
+    }
+    for bad in ["none", "/x", "a/", "a/#x"] {
+        let said = ""
+        let ask = RunAsk {}
+        try { ask.read_model(bad)? } catch { RunFault { text, .. } => { said = text } }
+        assert said == "Invalid model reference: $bad"
+    }
+}
+
+test "files are put into the prompt or go along with it" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("run")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all("${t.path()}/docs")?
+        std.sys.write_text("${t.path()}/docs/note.md", "# A note\n")?
+        std.sys.write_text("${t.path()}/pic.PNG", "no picture")?
+        std.sys.write_text("${t.path()}/blob", "a\u{0}b")?
+        let ask = RunAsk { files: ["docs/note.md", "pic.PNG", "./docs/../blob"], ..run_ask("see it") }
+        ask.take_files(t.path())?
+        assert ask.prompt == "see it\n\n<file name=\"note.md\">\n# A note\n\n</file>" && ask.pictures == ["${t.path()}/pic.PNG", "${t.path()}/blob"]
+        for (named, says) in [("docs", "Cannot attach a directory, special file, or file larger than 10 MiB: docs"), ("none.txt", "File not found: none.txt")] {
+            let said = ""
+            let bad = RunAsk { files: [named.clone()], ..run_ask("x") }
+            try { bad.take_files(t.path())? } catch { RunFault { text, .. } => { said = text } }
+            assert said == says
+        }
+    }
+}
+
+test "calls of tools are shown in OpenCode's words" {
+    for (name, input, metadata, text, says) in [
+        ("read", "{\"path\":\"a.txt\"}", "{}", "x", "→ Read a.txt||-"), ("read", "{\"path\":\"/w/a.txt\",\"offset\":3}", "{}", "x", "→ Read a.txt|[offset=3]|-"), ("grep", "{\"pattern\":\"hello\"}", "{\"matches\":1}", "", "✱ Grep \"hello\"|1 match|-"),
+        ("glob", "{\"pattern\":\"*\",\"path\":\"/x\"}", "{\"count\":2}", "", "✱ Glob \"*\"|in /x · 2 matches|-"), ("shell", "{\"command\":\"ls\"}", "{}", "\n  \u{1b}[31ma\u{1b}[0m\rb\r\n\n", "$ ls||a\nb"), ("write", "{\"path\":\"n\"}", "{}", "Done", "← Write n||Done"),
+        ("edit", "{\"path\":\"a\"}", "{\"files\":[{\"file\":\"a\",\"patch\":\"@@\"}]}", "Edited", "← Edit a||@@"), ("subagent", "{\"agent\":\"explore\",\"description\":\"Look around\"}", "{}", "", "✓ Look around|Explore Agent|-"),
+        ("question", "{\"questions\":[{}]}", "{}", "", "→ Asked 1 question||-"), ("websearch", "{\"query\":\"tea\"}", "{}", "", "◈ Web Search \"tea\"||-"), ("srv_go", "{\"a\":1}", "{}", "", "⚙ srv_go {\"a\":1}||-"), ("srv_go", "{}", "{}", "", "⚙ srv_go Unknown||-"),
+    ] {
+        let l = tool_line(name, json_of(input), json_of(metadata), text, "/w")
+        assert "${l.icon} ${l.title}|${l.about}|${l.body ?? "-"}" == says.replace("$ ", "$$ ").replace("$$$$", "$$")
+    }
+}
+
+test "a pipe is written to only while that cannot wait for its reader" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("run")?
+        defer std.test.TempDir.close_quiet(move t)
+        let _ = std.sys.Process.run(command_of("mkfifo", ["${t.path()}/pipe"]))?
+        let fd = std.sys.Fs.open("${t.path()}/pipe", .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        let piece: Vec<u8> = Vec.filled(PIPE_PIECE, 'x')
+        let pieces: u64 = 0
+        // A write that had to wait would never end: nobody reads.
+        while pieces < 1_000 && is_ready(fd.borrow().raw_fd(), 0) {
+            std.sys.Fs.write_all(fd, piece)?
+            pieces += 1
+        }
+        assert pieces > 8 && pieces < 1_000
+        assert !is_ready(fd.borrow().raw_fd(), 20)
+        assert is_ready(9_999, 0)
+    }
+}
+
+// That a plain pipe tells of a reader that left is tried by bench/engine_test.sh: a named one, as here, does not on macOS.
+test "neither a file nor a pipe that is read seems left by its reader" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("run")?
+        defer std.test.TempDir.close_quiet(move t)
+        let _ = std.sys.Process.run(command_of("mkfifo", ["${t.path()}/pipe"]))?
+        std.sys.Fs.write("${t.path()}/file", b"x")?
+        for name in ["pipe", "file"] {
+            let fd = std.sys.Fs.open("${t.path()}/$name", .ReadWrite)?
+            defer std.sys.close_quiet(move fd)
+            assert !is_left(fd.borrow().raw_fd())
+        }
+        assert !is_left(9_999)
+    }
+}
+
+/// What a run printed, and how it ended: `""` when it went well.
+pub struct RunSeen { out: str, err: str, end: str }
+
+/// Runs `ask` with the engine on the stage. The first signal comes once the model was asked, when `stop`.
+@inline
+fn run_on_stage(dir: str, ask: RunAsk, stop: bool) -> RunSeen needs { Io, Parts, Curtain, std.os.Libc } {
+    let end = ""
+    provide { std.sys.Stdio.Capture, std.sys.Signals.Test } {
+        let watcher = std.sys.Signals.open([.Int]) ?? return RunSeen { out: "", err: "", end: "no signals" }
+        let calls = std.sync.Channel.new<Call>(16)
+        defer std.sync.Channel.release(move calls)
+        let out = std.sync.Channel.new<Out>(256)
+        defer std.sync.Channel.release(move out)
+        let setup = stage_setup(dir, ask.auto)
+        scope {
+            let engine = fork { serve(setup, Pace { first_ms: 10, most_ms: 40 }, calls, out) }
+            let hand = fork { if stop { interrupt_when_asked() } }
+            let r = Runner { calls, out, watcher, json: ask.json, thinking: ask.thinking, root: dir.clone() }
+            try { r.go(ask)? } catch { RunFault { text, .. } => { end = text } }
+            std.sync.Channel.close(calls)
+            std.tasks.Task.join_ok(move hand)
+            std.tasks.Task.join_ok(move engine)
+        }
+        std.sys.Signals.close(move watcher) ?? ()
+        RunSeen { out: std.sys.Stdio.Capture.stdout_text() ?? "?", err: std.sys.Stdio.Capture.stderr_text() ?? "?", end }
+    }
+}
+
+priv fn interrupt_when_asked() needs { std.sys.Clock, Curtain, std.sys.Signals.TestControl } {
+    let asked = false
+    while !asked {
+        std.sys.Clock.sleep(std.time.millis(5))
+        Curtain.open { mut s => { asked = !s.asked.is_empty() } }
+    }
+    std.sys.Signals.Test.inject(.Int)
+}
+
+test "a run prints the reply on one side and what was done on the other" {
+    let act = calling([("read", "{\"path\":\"a.txt\"}")])
+    act.insert(0, say("Looking"))?
+    let first = Stage { replies: [act, [say("It says "), say("hello."), done(.Stop)]], tools: [StageTool { name: "read", text: "broken", failed: true }] }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("run")?
+        defer std.test.TempDir.close_quiet(move t)
+        let got = run_on_stage(t.path(), run_ask("what is\n in  a.txt?"), false)
+        assert got.end == "" && got.out == "Looking\nIt says hello.\n"
+        assert uncoloured(got.err) == "\n> build · m1\n✗ Read a.txt failed\nError: broken\n> build · m1\n"
+        // The run waits for the title that a model gives the session.
+        Curtain.open { mut s => assert_run_title(s) }
+    }
+}
+
+test "a run in JSON has everything on one side, an object on each line" {
+    let act = calling([("read", "{\"path\":\"a.txt\"}")])
+    act.insert(0, .Say { delta: .Thought { text: "Hm." } })?
+    act.insert(0, .Say { delta: .ThoughtName { name: "reasoning_content" } })?
+    let first = Stage { replies: [act, [say("Done."), done(.Stop)]], tools: [StageTool { name: "read", text: "hello" }] }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("run")?
+        defer std.test.TempDir.close_quiet(move t)
+        let got = run_on_stage(t.path(), RunAsk { json: true, thinking: true, session: "ses_mine", ..run_ask("go") }, false)
+        assert got.end == "" && got.err == ""
+        let rows = [json_of(l) for l in got.out.trim().split("\n")]
+        assert [ocb.text_at(r, "type") for r in rows] == ["step_start", "reasoning", "tool_use", "step_finish", "step_start", "text", "step_finish"]
+        assert rows.all({ r => ocb.text_at(r, "sessionID") == "ses_mine" && ocb.num_at(r, "timestamp") > 0 })
+        let call = rows[2].get("part")?
+        assert ocb.text_at(call, "tool") == "read" && ocb.text_at(call.get("state")?, "output") == "hello" && ocb.text_at(call.get("state")?, "status") == "completed" && ocb.text_at(call, "partID").starts_with("prt_")
+        assert rows[1].get("part")?.get("metadata")?.encode() == "{\"reasoningField\":\"reasoning_content\"}"
+        assert ocb.text_at(rows[5].get("part")?, "text") == "Done." && ocb.text_at(rows[6].get("part")?, "reason") == "stop"
+        // The same ID goes on with that session.
+        assert run_on_stage(t.path(), RunAsk { session: "ses_mine", ..run_ask("more") }, false).end == ""
+        Curtain.open { mut s => assert_one_session(s) }
+    }
+}
+
+priv fn assert_one_session(s: Stage) { assert s.sessions.len() == 1 && s.sessions[0].info.id == "ses_mine" }
+
+priv fn assert_run_title(s: Stage) {
+    assert s.titled.len() == 1 && !s.sessions[0].info.title.is_empty() && s.sessions[0].info.title != "what is in a.txt?"
+}
+
+test "a run refuses what needs permission, says so, and lets the model go on" {
+    let first = Stage { replies: [calling([("shell", "{\"command\":\"rm -rf build\"}")]), [say("Not done."), done(.Stop)]], tools: [StageTool { name: "shell" }] }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("run")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all("${t.path()}/home/.config/opencode")?
+        std.sys.write_text("${t.path()}/home/.config/opencode/opencode.json", "{\"permission\":{\"bash\":{\"rm *\":\"ask\"}}}")?
+        let got = run_on_stage(t.path(), run_ask("clean up"), false)
+        assert got.end == "" && got.out == "Not done.\n"
+        assert uncoloured(got.err).contains("! permission requested: shell (rm -rf build); auto-rejecting\n$$ rm -rf build failed\n".replace("$$ rm", "✗ rm"))
+        let heard = ""
+        Curtain.open { mut s => { heard = if s.log.is_empty() { s.asked[1].turns[2].blocks[0].show_result() } else { "it ran" } } }
+        assert heard == NOBODY_ALLOWS
+    }
+}
+
+priv fn Block.show_result(b: Block) -> str { if b is .Result { text, .. } { text.clone() } else { "no result" } }
+
+test "with --auto a run asks nobody" {
+    let first = Stage { replies: [calling([("shell", "{\"command\":\"rm -rf build\"}")]), [say("Done."), done(.Stop)]], tools: [StageTool { name: "shell" }] }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("run")?
+        defer std.test.TempDir.close_quiet(move t)
+        let got = run_on_stage(t.path(), RunAsk { auto: true, ..run_ask("clean up") }, false)
+        assert got.end == "" && got.out == "Done.\n" && !got.err.contains("rejecting")
+    }
+}
+
+test "a question in a run is dismissed with a reason" {
+    let first = Stage { replies: [calling([("question", TWO_QUESTIONS)]), [say("I chose red."), done(.Stop)]] }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("run")?
+        defer std.test.TempDir.close_quiet(move t)
+        let got = run_on_stage(t.path(), run_ask("choose"), false)
+        assert got.end == "" && got.out == "I chose red.\n"
+        let heard = ""
+        Curtain.open { mut s => { heard = s.asked[1].turns[2].blocks[0].show_result() } }
+        assert heard == NOBODY_ANSWERS
+    }
+}
+
+test "a run that fails says why, and what it retried" {
+    let busy: StageAct = .Break { error: ModelError { status: 429, message: "Slow down", again: true } }
+    let refused: StageAct = .Break { error: ModelError { status: 401, message: "Bad key" } }
+    let first = Stage { replies: [[busy], [refused]] }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("run")?
+        defer std.test.TempDir.close_quiet(move t)
+        let got = run_on_stage(t.path(), run_ask("hi"), false)
+        assert got.end == "Bad key" && got.out == ""
+        assert uncoloured(got.err).contains("! retrying (attempt 2): Slow down\n")
+        assert run_on_stage(t.path(), RunAsk { provider: "nobody", ..run_ask("hi") }, false).end == "Model unavailable: nobody/m1"
+        assert run_on_stage(t.path(), RunAsk { session: "ses_none", fork_it: true, ..run_ask("hi") }, false).end == "Session not found: ses_none"
+    }
+}
+
+priv fn assert_cut_short(kept: Vec<Saved>) {
+    assert kept.len() == 2
+    assert kept[1].pieces == [Piece.Text { text: "Wait for" }]
+    assert kept[1].error == "Step interrupted"
+}
+
+test "Ctrl-C ends a run, and keeps what was said" {
+    let first = Stage { replies: [[say("Wait for"), .Hang]] }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("run")?
+        defer std.test.TempDir.close_quiet(move t)
+        let got = run_on_stage(t.path(), run_ask("hi"), true)
+        assert got.end == "Interrupted" && got.out == "Wait for\n"
+        Curtain.open { mut s => assert_cut_short(s.sessions[0].messages) }
+    }
+}

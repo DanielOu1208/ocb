@@ -1,0 +1,227 @@
+namespace ocb
+
+// Tabs down the left side of a wide window, with `"tabs": {"layout": "vertical"}`. In narrower windows they are in a row
+// at the top as always. The rest of the screen is laid out and hears of the mouse as if its first column were the one
+// behind the tabs: `App.shift` is what lies between.
+
+/// How wide they are at first, the least and the most, and from where on there is only a sign for each.
+pub const RAIL_COLS: u64 = 42
+const RAIL_LEAST: u64 = 5
+const RAIL_MOST: u64 = 72
+priv const RAIL_SLIM: u64 = 12
+/// Columns that the conversation keeps beside them: when they come, and while they are pulled wider.
+priv const CHAT_LIKES: u64 = 64
+priv const CHAT_LEAST: u64 = 44
+
+/// What the tabs down the side keep.
+pub struct Rail {
+    /// Columns and rows on the screen now, or 0.
+    pub cols: u64 = 0
+    pub rows: u64 = 0
+    /// Rows that are scrolled away, and the tab and the height for which that was looked at last.
+    pub up: u64 = 0
+    seen: str = ""
+    seen_tabs: u64 = 0
+    seen_rows: u64 = 0
+    /// Where the mouse is on it.
+    over: Option<(u64, u64)> = .None
+    /// Whether their edge is being pulled, and how wide they are until it is let go.
+    sizing: bool = false
+    wide: u64 = 0
+}
+
+/// Columns for the tabs down the side of a window. A panel that has the whole screen leaves no room for them.
+fn App.rail_cols(a: App, cols: u64) -> u64 {
+    if !a.tabs.on || a.options.tabs_layout != "vertical" || a.tabs.list.is_empty() { return 0 }
+    let wide = if a.tabs.rail.sizing { a.tabs.rail.wide } else { a.options.tabs_width }
+    if cols < wide + (if a.tabs.rail.sizing { CHAT_LEAST } else { CHAT_LIKES }) { return 0 }
+    if a.read.diff is .Some(d) { if d.full || a.chat.sid.is_empty() || cols - wide < PANEL_FROM { return 0 } }
+    wide
+}
+
+/// Columns between the edge of the screen and what the mouse is told of. A box in the middle has the whole screen.
+fn App.shift(a: App) -> u64 { if a.menu == .None || a.menu.is_inline() { a.tabs.rail.cols } else { 0 } }
+
+/// What stands in a row of them.
+@derive(Copy, Eq, Show)
+priv enum RailRow { Search, Gap { after: u64 }, Tab { at: u64 }, About { at: u64 }, New }
+
+/// The row, counted from the first one without scrolling. A gap says how many tabs are above it.
+priv fn rail_row(slim: bool, n: u64, row: u64) -> RailRow {
+    if slim { return if row % 2 == 0 { .Gap { after: row / 2 } } else if row / 2 < n { .Tab { at: row / 2 } } else if row / 2 == n { .New } else { .Gap { after: n + 2 } } }
+    if row / 3 > n || (row / 3 == n && row % 3 > 0) { return .Gap { after: n + 1 } }
+    if row / 3 == n { return .New }
+    match row % 3 { 0 => .Tab { at: row / 3 }, 1 => .About { at: row / 3 }, _ => .Gap { after: row / 3 + 1 } }
+}
+
+/// What stands in a row of the screen. The first one is empty, or has the way to all sessions when there is no room for
+/// titles.
+priv fn App.rail_at(a: App, row: u64) -> RailRow {
+    let slim = a.tabs.rail.cols < RAIL_SLIM
+    if row == 0 { return .Gap { after: a.tabs.list.len() + 2 } }
+    if slim && row == 1 { return .Search }
+    rail_row(slim, a.tabs.list.len(), row - (if slim { 2 } else { 1 }) + a.tabs.rail.up)
+}
+
+/// The tab that a row belongs to: its place, or the number of tabs for the new session.
+priv fn App.rail_tab(a: App, row: u64) -> Option<u64> { match a.rail_at(row) { .Tab { at } | .About { at } => .Some(at), .New => .Some(a.tabs.list.len()), _ => .None } }
+
+/// Scrolls so that the open tab is in sight when another one was opened, and never further than there is something.
+priv fn App.settle_rail(mut a: App) {
+    let slim = a.tabs.rail.cols < RAIL_SLIM
+    let (n, room) = (a.tabs.list.len(), a.tabs.rail.rows - std.num.min(a.tabs.rail.rows, if slim { 2 } else { 1 }))
+    let whole = if slim { 2 * n + 3 } else { 3 * n + 1 }
+    if a.tabs.now != a.tabs.rail.seen || n != a.tabs.rail.seen_tabs || room != a.tabs.rail.seen_rows {
+        a.tabs.rail.seen = a.tabs.now.clone()
+        a.tabs.rail.seen_tabs = n
+        a.tabs.rail.seen_rows = room
+        let at = a.tabs.list.find_index({ s => s == a.tabs.now }) ?? n
+        let top = if slim { 2 * at } else { 3 * at }
+        let end = top + (if slim { 3 } else if at == n { 1 } else { 2 })
+        if top < a.tabs.rail.up { a.tabs.rail.up = top } else if end > a.tabs.rail.up + room { a.tabs.rail.up = end - room }
+    }
+    a.tabs.rail.up = std.num.min(a.tabs.rail.up, whole - std.num.min(whole, room))
+}
+
+// --- Drawing ---
+
+/// Draws them, `rows` high.
+fn App.draw_rail(mut a: App, rows: u64, mut v: tui.View<Msg>) {
+    a.tabs.rail.rows = rows
+    a.settle_rail()
+    let slim = a.tabs.rail.cols < RAIL_SLIM
+    v.col(tui.Box { width: cells(a.tabs.rail.cols), height: cells(rows), background: a.colors.panel, clip: true }) { mut v => for row in 0..rows { a.draw_rail_row(slim, a.rail_at(row), mut v) } }
+    if slim && a.tabs.held.is_empty() { a.draw_rail_tip(mut v) }
+}
+
+/// Whether a tab, or the new session behind them, stands out: it is open, or the mouse is on it.
+priv fn App.rail_lit(a: App, at: u64) -> bool {
+    let sid = if at < a.tabs.list.len() { a.tabs.list[at].clone() } else { "" }
+    if at > a.tabs.list.len() { return false }
+    sid == a.tabs.now || a.rail_near(at)
+}
+
+/// Whether the mouse is on it or has hold of it.
+priv fn App.rail_near(a: App, at: u64) -> bool { (at < a.tabs.list.len() && a.tabs.list[at] == a.tabs.held) || (a.tabs.rail.over is .Some((_, row)) && a.rail_tab(row) == .Some(at)) }
+
+priv fn App.draw_rail_row(a: App, slim: bool, r: RailRow, mut v: tui.View<Msg>) {
+    let p = a.colors
+    let wide = a.tabs.rail.cols
+    match r {
+        .Search => v.text("${std.text.repeat(" ", (wide - 1) / 2)}⌕", .{ foreground: p.ink(.Muted), background: p.panel, width: cells(wide) }),
+        // Without titles each one is half a row taller above and below.
+        .Gap { after } => {
+            let (above, below) = (slim && after > 0 && a.rail_lit(after - 1), slim && a.rail_lit(after))
+            if above && below { v.text("", .{ background: p.raised, width: cells(wide) }) } else {
+                v.text(std.text.repeat(if above { "▀" } else if below { "▄" } else { " " }, wide), .{ foreground: p.raised, background: p.panel, width: cells(wide) })
+            }
+        },
+        .New => {
+            let on = a.tabs.now.is_empty()
+            let lit = a.rail_lit(a.tabs.list.len())
+            v.text(if slim { "${std.text.repeat(" ", (wide - 1) / 2)}+" } else { " + $NEW_TAB" }, .{ foreground: p.ink(if lit { .Base } else { .Muted }), background: if a.rail_near(a.tabs.list.len()) || (slim && lit) { p.raised } else { p.panel }, bold: on, width: cells(wide) })
+        },
+        .Tab { at } => {
+            let sid = a.tabs.list[at].clone()
+            let (on, lit) = (sid == a.tabs.now, a.rail_lit(at))
+            let (mark, ink) = a.tab_mark(sid, at)
+            let title = a.tab_title(sid)
+            let ground = if a.rail_near(at) || (slim && lit) { p.raised } else { p.panel }
+            v.rich(.{ width: cells(wide), height: .Fixed { cells: 1 }, background: ground }) { mut v =>
+                if slim {
+                    let sign = if mark.is_empty() { title[..std.text.next_grapheme(title, 0)].clone() } else { mark }
+                    v.span("${std.text.repeat(" ", (wide - std.num.min(wide, width_of(sign))) / 2)}$sign", .{ foreground: p.ink(if on { .Base } else { ink }), bold: on })
+                    return
+                }
+                let digits = std.num.max("${a.tabs.list.len()}".len(), 2)
+                let near = a.tabs.rail.over is .Some((_, row)) && a.rail_tab(row) == .Some(at)
+                let room = wide - digits - (if near { 3 } else { 2 })
+                let text = fit(title, room)
+                v.span("${std.text.repeat(" ", digits - std.num.min(digits, width_of(mark)))}$mark ", .{ foreground: p.ink(ink), bold: on })
+                v.span(text, .{ foreground: p.ink(if lit { .Base } else { .Muted }), bold: on })
+                if near { v.span("${std.text.repeat(" ", room - std.num.min(room, width_of(text)))}✕", .{ foreground: p.ink(if a.tabs.rail.over is .Some((col, _)) && col + 2 == wide { .Base } else { .Muted }) }) }
+            }
+        },
+        .About { at } => {
+            let digits = std.num.max("${a.tabs.list.len()}".len(), 2)
+            let about = if a.book.get(a.tabs.list[at]) is .Some(k) { k.about.clone() } else { "" }
+            v.text("${std.text.repeat(" ", digits + 1)}${fit(tidy(about), wide - digits - 3)}", .{ foreground: p.ink(.Muted), background: if a.rail_near(at) { p.raised } else { p.panel }, width: cells(wide) })
+        },
+    }
+}
+
+/// Without room for titles, that of the tab under the mouse stands beside it.
+priv fn App.draw_rail_tip(a: App, mut v: tui.View<Msg>) {
+    let .Some((_, row)) = a.tabs.rail.over else { return }
+    let .Some(at) = a.rail_tab(row) else { return }
+    if at >= a.tabs.list.len() { return }
+    let sid = a.tabs.list[at].clone()
+    let (title, about) = (a.tab_title(sid), if a.book.get(sid) is .Some(k) { tidy(k.about) } else { "" })
+    let wide = std.num.min(54, std.num.max(width_of(title), width_of(about)) + 4)
+    v.overlay("tab-tip", tui.Overlay { anchor: .Absolute, offset_x: a.tabs.rail.cols.to_i16(), offset_y: std.num.min(row - std.num.min(row, 1), a.tabs.rail.rows - std.num.min(a.tabs.rail.rows, 4)).to_i16(), width: cells(wide), height: .Fixed { cells: 4 }, background: a.colors.raised, padding: .xy(2, 1), backdrop: false, trap_focus: false }) { mut v =>
+        v.text(fit(title, wide - 4), .{ foreground: a.colors.ink(.Base) })
+        v.text(fit(about, wide - 4), .{ foreground: a.colors.ink(.Muted) })
+    }
+}
+
+// --- The mouse ---
+
+/// The mouse on the tabs down the side, or while one of them or their edge is held. `None` leaves it to the rest.
+fn App.on_rail_mouse(mut a: App, kind: u8, button: u8, col: u64, row: u64) -> Option<tui.Action> {
+    let wide = a.tabs.rail.cols
+    if wide == 0 || a.shift() == 0 { return .None }
+    if a.tabs.rail.sizing {
+        if kind == terminal.MOUSE_DRAG { a.tabs.rail.wide = std.num.clamp(col + 1, RAIL_LEAST, std.num.max(RAIL_LEAST, std.num.min(RAIL_MOST, a.read.cols + wide - std.num.min(a.read.cols + wide, CHAT_LEAST)))) }
+        if kind == terminal.MOUSE_RELEASE { a.tabs.rail.sizing = false; a.set_option("tabs.width", std.json.Value.from_u64(a.tabs.rail.wide)) }
+        return .Some(.Redraw)
+    }
+    if !a.tabs.held.is_empty() && kind is terminal.MOUSE_DRAG | terminal.MOUSE_RELEASE {
+        if kind == terminal.MOUSE_RELEASE { let sid = std.mem.take(mut a.tabs.held); if sid != a.tabs.now { a.go_tab(sid) } }
+        else if a.rail_tab(std.num.max(row, 1)) is .Some(at) { a.move_tab(a.tabs.held.clone(), at) }
+        return .Some(.Redraw)
+    }
+    // Selecting goes on over them.
+    if col >= wide || a.read.select.held || a.compose.pulls {
+        if a.tabs.rail.over.is_none() { return .None }
+        a.tabs.rail.over = .None
+        return if kind == terminal.MOUSE_MOVE { .Some(.Redraw) } else { .None }
+    }
+    let at = a.rail_tab(row)
+    match kind {
+        terminal.MOUSE_MOVE => {
+            let was = if a.tabs.rail.over is .Some((x, y)) { (a.rail_tab(y), x + 2 == wide) } else { (Option<u64>.None, false) }
+            a.tabs.rail.over = .Some((col, row))
+            return .Some(if was == (at, col + 2 == wide) { .None } else { .Redraw })
+        },
+        terminal.MOUSE_SCROLL_UP => { let by = a.wheel_rows(true); a.tabs.rail.up -= std.num.min(by, a.tabs.rail.up) },
+        terminal.MOUSE_SCROLL_DOWN => { a.tabs.rail.up += a.wheel_rows(false) },
+        terminal.MOUSE_PRESS => {
+            a.tabs.rail.over = .Some((col, row))
+            if button == 0 && col + 1 == wide { a.tabs.rail.sizing = true; a.tabs.rail.wide = wide; return .Some(.Redraw) }
+            if button == 0 && a.rail_at(row) == .Search { return .Some(a.run_command("session.list")) }
+            let .Some(i) = at else { return .Some(.None) }
+            if i == a.tabs.list.len() { if button == 0 && !a.tabs.now.is_empty() { a.go_tab("") }; return .Some(.Redraw) }
+            let sid = a.tabs.list[i].clone()
+            if button == 1 || (button == 0 && wide >= RAIL_SLIM && col + 2 == wide && a.rail_at(row) == .Tab { at: i }) { a.close_tab(sid) } else if button == 0 { a.tabs.held = sid }
+        },
+        _ => {},
+    }
+    .Some(.Redraw)
+}
+
+// --- Where the sessions are ---
+
+/// What stands under the title of a tab: the project of its folder, and the branch in a worktree of it.
+priv fn about_folder(dir: str) -> str needs { std.sys.Fs } {
+    let p = engine.project_of(dir)
+    let name = engine.leaf_of(p.id)
+    let branch = if p.top == p.id { "" } else { engine.branch_of(p) }
+    if branch.is_empty() { name } else if name.is_empty() { branch } else { "$name ⎇ $branch" }
+}
+
+/// Looks up what stands under the titles, once for each folder.
+fn App.tend_rail(mut a: App) needs { std.sys.Fs } {
+    if a.tabs.rail.cols == 0 { return }
+    if a.chat.sid == a.tabs.now && a.book.find(a.tabs.now) is .Some(i) { let dir = a.work_dir(); if a.book.list[i].dir != dir { a.book.list[i].dir = dir; a.book.list[i].about = "" } }
+    for k in mut a.book.list { if k.kept && k.about.is_empty() && !k.dir.is_empty() { k.about = about_folder(k.dir) } }
+}

@@ -1,0 +1,269 @@
+namespace ocb
+
+// `/cd`: the folders that are offered while its path is typed, those used lately, and going there.
+
+/// What is known for the list of folders.
+pub struct Folders {
+    /// Those found, as typed and as whole paths, for which words, and whether looking for them failed.
+    found: Vec<(str, str)> = []
+    recent: Vec<str> = []
+    for_text: str = ""
+    waiting: bool = false
+    again: bool = false
+    failed: bool = false
+    /// The one that the next Ctrl+D takes out of those used lately.
+    doomed: str = ""
+    /// A session whose ID was typed in Ctrl+P, as its entry.
+    pub session: Option<Item> = .None
+    asked: str = ""
+}
+
+/// What is typed behind `/cd ` as far as the caret, and where it starts.
+priv fn App.folder_typed(a: App) -> Option<(u64, str)> {
+    if a.compose.shell { return .None }
+    let text = a.input.text()
+    if !text.starts_with("/cd ") || a.input.caret() < 4 { return .None }
+    .Some((4, text[4..a.input.caret()].clone()))
+}
+
+/// Opens or closes the list to match what is typed. True while it is open.
+fn App.folders_edited(mut a: App) -> bool {
+    let .Some((_, typed)) = a.folder_typed() else {
+        if a.menu == .Folders { a.menu = .None }
+        return false
+    }
+    // Choosing one closes the list until something else is typed.
+    if a.menu != .Folders && a.compose.folders.for_text == "=$typed" { return true }
+    a.menu = .Folders
+    a.at = 0
+    a.compose.folders.doomed = ""
+    a.look_for_folders(typed)
+    a.fill()
+    true
+}
+
+priv fn App.look_for_folders(mut a: App, typed: str) {
+    if a.compose.folders.waiting { a.compose.folders.again = true; return }
+    a.compose.folders.waiting = true
+    a.compose.folders.again = false
+    a.ask(.Area, .Get, LOOK.clone(), "{\"folders\":${quote(typed)},\"dir\":${quote(a.work_dir())},\"now\":${a.compose.now},\"home\":${quote(a.home)},\"data\":${quote(a.mentions.data)}}", "Area.Compose\nfolders\n$typed")
+}
+
+/// The folder that the open session or the next one works in.
+fn App.work_dir(a: App) -> str { if a.chat.sid.is_empty() || a.chat.dir.is_empty() { a.cwd.clone() } else { a.chat.dir.clone() } }
+
+fn App.folders_found(mut a: App, ok: bool, body: str, about: str) {
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    a.compose.folders.waiting = false
+    a.compose.folders.failed = !ok || flag_at(v, "failed")
+    a.compose.folders.for_text = about.clone()
+    a.compose.folders.recent = texts_at(v, "recent")
+    a.compose.folders.found.clear()
+    let (names, whole) = (texts_at(v, "names"), texts_at(v, "paths"))
+    for i in 0..std.num.min(names.len(), whole.len()) { a.compose.folders.found.push((names[i].clone(), whole[i].clone())) }
+    if a.menu != .Folders { return }
+    if a.compose.folders.again && a.folder_typed() is .Some((_, typed)) { a.look_for_folders(typed) }
+    a.refill()
+}
+
+fn App.folder_items(a: App) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let .Some((_, typed)) = a.folder_typed() else { return out }
+    let f = a.compose.folders
+    if typed.is_empty() && f.for_text.is_empty() {
+        for r in f.recent { out.push(Item { key: r.clone(), label: if f.doomed == r { "Press ctrl+d to confirm" } else { tidy(r) }, note: if f.doomed == r { "" } else { "recent" }, danger: f.doomed == r }) }
+    }
+    for (name, _) in f.found { if !out.any({ i => i.key == name }) { out.push(Item { key: name.clone(), label: ui.tokens.fit_with(tidy(name), a.room, .Middle, .Unicode) }) } }
+    if out.is_empty() { out.push(Item { key: "", label: if f.waiting { "Searching…" } else if f.failed { "Could not search directories. Keep typing to try again." } else { "No matching directories" } }) }
+    out
+}
+
+/// Puts a folder into the prompt. The list stays closed until something else is typed.
+fn App.folder_picked(mut a: App, key: str) {
+    let .Some((from, _)) = a.folder_typed() else { return }
+    if key.is_empty() { return }
+    a.compose.folders.for_text = "=$key"
+    if a.input.replace_range(from, a.input.caret(), key) { a.after_edit() }
+    a.menu = .None
+}
+
+/// Goes on into the highlighted folder. False when there is none.
+fn App.enter_folder(mut a: App) -> bool {
+    let .Some((from, _)) = a.folder_typed() else { return false }
+    if a.at >= a.items.len() || a.items[a.at].key.is_empty() { return false }
+    let key = a.items[a.at].key.clone()
+    if !key.ends_with("/") { key.push("/") }
+    if a.input.replace_range(from, a.input.caret(), key) { a.after_edit() }
+    true
+}
+
+/// Takes the highlighted folder out of those used lately, with the second press. False when it is none of them.
+fn App.forget_folder(mut a: App) -> bool {
+    if a.at >= a.items.len() || a.items[a.at].note != "recent" && !a.items[a.at].danger { return false }
+    let key = a.items[a.at].key.clone()
+    if a.compose.folders.doomed != key { a.compose.folders.doomed = key } else {
+        a.compose.folders.doomed = ""
+        a.compose.folders.recent.retain { r => r != key }
+        a.ask(.Area, .Get, LOOK.clone(), "{\"folders\":\"\",\"forget\":${quote(key)},\"dir\":${quote(a.work_dir())},\"now\":${a.compose.now},\"home\":${quote(a.home)},\"data\":${quote(a.mentions.data)}}", "Area.Compose\nfolders\n")
+    }
+    a.refill()
+    true
+}
+
+/// Goes to another folder: the open session does, or else the next one starts there.
+fn App.change_folder(mut a: App, text: str) {
+    if text.trim().is_empty() { a.tell(.Error, "Directory is required"); return }
+    if !a.chat.sid.is_empty() {
+        a.ask_part(.Compose, .Post, "/api/session/${a.chat.sid}/move", "{\"directory\":${quote(text.trim().clone())}}", "moved", "session")
+        return
+    }
+    a.ask(.Area, .Get, LOOK.clone(), "{\"go\":${quote(text.trim().clone())},\"dir\":${quote(a.cwd)},\"now\":${a.compose.now},\"home\":${quote(a.home)},\"data\":${quote(a.mentions.data)}}", "Area.Compose\nmoved\n")
+}
+
+fn App.folder_changed(mut a: App, ok: bool, body: str, about: str) {
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    let why = if !ok { why_of(body) } else { text_at(v, "why") }
+    if !why.is_empty() { a.tell(.Error, why, title: "Failed to change directory"); return }
+    if about == "session" { a.load_state(); return }
+    let dir = text_at(v, "directory")
+    if !dir.is_empty() && a.chat.sid.is_empty() { a.work_in(dir) }
+}
+
+/// Looks for a session whose ID is typed in Ctrl+P.
+fn App.look_for_session(mut a: App) {
+    let id = a.filter.text().trim().clone()
+    if a.menu != .Commands || !id.starts_with("ses_") || id.len() < 8 || id.contains("/") || id == a.compose.folders.asked { return }
+    a.compose.folders.asked = id.clone()
+    a.ask_part(.Compose, .Get, "/api/session/${path_part(id)}", "", "session", id)
+}
+
+fn App.session_found(mut a: App, ok: bool, body: str, about: str) {
+    let v = std.json.Value.parse(body) ?? return
+    let .Some(d) = v.get_view("data") else { return }
+    if !ok || text_at(d, "id") != about { return }
+    let title = text_at(d, "title")
+    let place = if d.get_view("location") is .Some(l) { engine.leaf_of(text_at(l, "directory")) } else { "" }
+    let kind = if d.get_view("time") is .Some(t) { if num_at(t, "archived") > 0 { "Archived session" } else { "Session" } } else { "Session" }
+    a.compose.folders.session = .Some(Item { key: "session:$about", label: if title.is_empty() { "New session" } else { title }, group: "Session", end: if place.is_empty() { kind } else { "$kind · $place" } })
+    if a.menu == .Commands { a.refill() }
+}
+
+// --- Beside the screen ---
+
+/// How many folders are kept for a project.
+priv const MOST_USED: u64 = 10
+
+/// Answers a request with `LOOK` that is about folders.
+pub fn look_at_folders(r: Req, v: std.json.Value) -> Msg needs { std.sys.Fs } {
+    let (dir, data, home) = (text_at(v, "dir"), text_at(v, "data"), text_at(v, "home"))
+    if v.get_view("go") is .Some(g) {
+        let typed = g.as_str() ?? ""
+        let to = std.path.normalize(std.path.join(dir, if typed == "~" { home.clone() } else if typed.starts_with("~/") { "$home/${typed[2..]}" } else { typed }))
+        let real = std.sys.Fs.resolve(to) ?? ""
+        if real.is_empty() || !is_folder(real) { return folders_say(r, "{\"why\":${quote("Directory not found: $to")}}") }
+        change_recent(data, dir, real, num_at(v, "now"))
+        return folders_say(r, "{\"directory\":${quote(real)}}")
+    }
+    if v.get_view("forget") is .Some(f) { change_recent(data, dir, whole_path(f.as_str() ?? "", home), 0) }
+    let typed = text_at(v, "folders")
+    let (root, prefix, word) = folder_search(typed, dir, home)
+    let (names, paths): (Vec<str>, Vec<str>) = ([], [])
+    if !typed.is_empty() && !prefix.is_empty() && word.is_empty() { names.push(typed.clone()); paths.push(root.clone()) }
+    let there: Option<Vec<std.sys.DirEntry>> = (try std.sys.Fs.list(root)).ok()
+    let failed = there.is_none()
+    let all = there ?? []
+    all.sort_by { x, y => std.text.cmp(x.name, y.name) }
+    for e in all {
+        if (word.is_empty() && e.name.starts_with(".")) || !lower(e.name).starts_with(lower(word)) || names.len() >= 200 { continue }
+        let full = std.path.join(root, e.name)
+        let is_dir = e.kind is .Dir || (e.kind is .Symlink && is_folder(full))
+        if is_dir { names.push("$prefix${e.name}/"); paths.push(full) }
+    }
+    let recent = [short_path(p, home) for p in recent_folders(data, dir)]
+    folders_say(r, "{\"names\":${texts_json(names)},\"paths\":${texts_json(paths)},\"recent\":${texts_json(recent)},\"failed\":$failed}")
+}
+
+/// Whether a path leads to a folder, also through a link.
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? path.clone()) ?? return false
+    st.kind is .Dir
+}
+
+priv fn folders_say(r: Req, move body: str) -> Msg { .Reply { tag: r.tag, status: 200, body, about: r.about.clone() } }
+
+priv fn texts_json(list: Vec<str>) -> str { "[${std.text.join([quote(x) for x in list], ",")}]" }
+
+/// Where to look for what is typed: the folder, what stands before the names in it, and how these begin.
+fn folder_search(typed: str, dir: str, home: str) -> (str, str, str) {
+    if typed == "~" { return (home.clone(), "~/", "") }
+    // `..`, `../..` and so on are folders by themselves.
+    if typed == ".." || typed.ends_with("/..") && [p.clone() for p in typed.split("/")].all({ p => p == ".." }) { return (std.path.normalize(std.path.join(dir, typed)), "$typed/", "") }
+    let (root, start, rest) = if typed.starts_with("~/") { (home.clone(), "~/", typed[2..].clone()) } else if typed.starts_with("/") { ("/", "/", typed[1..].clone()) } else { (dir.clone(), "", typed.clone()) }
+    let i = rest.rfind("/") ?? return (root, start, rest)
+    let above = rest[..i + 1].clone()
+    (std.path.normalize(std.path.join(root, above)), "$start$above", rest[i + 1..].clone())
+}
+
+/// A path as people write it, with `~` for the home folder.
+/// A path with `~` for the person's own folder. `/home/me` is not the home of `/home/meg/work`.
+fn short_path(path: str, home: str) -> str { if home.is_empty() { path.clone() } else if path == home { "~" } else if path.starts_with("$home/") { "~${path[home.len()..]}" } else { path.clone() } }
+
+/// A path as a call is shown with it: from the folder of the conversation on when it is in there, and otherwise whole
+/// or from the person's own folder on.
+fn path_from(path: str, dir: str, home: str) -> str {
+    if path.is_empty() || dir.is_empty() { return path.clone() }
+    let (whole, base) = (straight(if path.starts_with("/") { path.clone() } else { "$dir/$path" }), straight(dir))
+    if whole == base { return "." }
+    let inside = if base == "/" { base.clone() } else { "$base/" }
+    if whole.starts_with(inside) { whole[inside.len()..].clone() } else { short_path(whole, home) }
+}
+
+/// A whole path without `.`, `..` and what is written twice.
+priv fn straight(path: str) -> str {
+    let out: Vec<str> = []
+    for part in path.split("/") { if part == ".." { let _ = out.pop() ?? "" } else if !part.is_empty() && part != "." { out.push(part.clone()) } }
+    "/${std.text.join(out, "/")}"
+}
+
+/// Goes on in another folder: the next session starts there.
+fn App.work_in(mut a: App, dir: str) {
+    if dir == a.cwd { return }
+    a.cwd = dir.clone()
+    a.chat.touched = 0
+    a.chat.rev += 1
+    a.place = tidy(short_path(dir, a.home))
+    a.lists.clear()
+    a.refresh()
+}
+priv fn whole_path(path: str, home: str) -> str { if path == "~" { home.clone() } else if path.starts_with("~/") { "$home${path[1..]}" } else { path.clone() } }
+
+priv fn recent_file(data: str) -> str { "$data/directory-recents.json" }
+
+/// The folders used lately in the project of `dir`, the newest first.
+priv fn recent_folders(data: str, dir: str) -> Vec<str> needs { std.sys.Fs } {
+    if data.is_empty() { return [] }
+    let v = std.json.Value.parse(engine.read_small(recent_file(data)) ?? "") ?? return []
+    let all = v.get("projects") ?? return []
+    let list = all.get(engine.project_of(dir).id) ?? return []
+    [text_at(list.at(i) ?? std.json.Value.Null, "directory") for i in 0..(if list.is_array() { list.len() } else { 0 })]
+}
+
+/// Notes that a folder was used at a time, or forgets it when that is 0.
+priv fn change_recent(data: str, dir: str, folder: str, used: u64) needs { std.sys.Fs } {
+    if data.is_empty() { return }
+    let old = std.json.Value.parse(engine.read_small(recent_file(data)) ?? "") ?? std.json.Value.Null
+    let root = engine.project_of(dir).id
+    let entries: Vec<str> = if used > 0 { ["{\"directory\":${quote(folder)},\"usedAt\":$used}"] } else { [] }
+    let projects: Vec<str> = []
+    if old.get_view("projects") is .Some(p) { if p is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != root { projects.push("${quote(keys[i])}:${values[i].encode()}"); continue }
+            for k in 0..(if values[i].is_array() { values[i].len() } else { 0 }) {
+                if values[i].at_view(k) is .Some(x) { if text_at(x, "directory") != folder { entries.push(x.encode()) } }
+            }
+        }
+    } }
+    entries.truncate(MOST_USED)
+    projects.push("${quote(root)}:[${std.text.join(entries, ",")}]")
+    let _ = engine.write_private(recent_file(data), std.bytes.of_str("{\"projects\":{${std.text.join(projects, ",")}}}\n")) ?? ()
+}

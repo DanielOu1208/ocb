@@ -1,0 +1,159 @@
+namespace ocb
+
+/// The app in a session with two prompts and their answers.
+priv fn talked() -> App {
+    let a = opened()
+    a.chat.messages = [
+        Message { id: "msg_1", role: .User, text: "change it", created: 1_000 }, Message { id: "msg_2", role: .Assistant, parts: [Part { kind: .Text, key: "0", text: "Changed" }], completed: 1 },
+        Message { id: "msg_3", role: .User, text: "and\nthat", created: 2_000 }, Message { id: "msg_4", role: .Assistant, parts: [Part { kind: .Text, key: "0", text: "Done" }], completed: 1 },
+    ]
+    a.outbox.clear()
+    a
+}
+
+/// Answers the last thing that this part asked.
+priv fn told_back(mut a: App, status: u16, body: str) {
+    let last = a.outbox[a.outbox.len() - 1].about.clone()
+    let _ = a.on(.Reply { tag: .Area, status, body: body.clone(), about: last })
+}
+
+priv fn last_call(a: App) -> str { if a.outbox.is_empty() { "" } else { let r = a.outbox[a.outbox.len() - 1]; "${"${r.method}"[7..]} ${r.path} ${r.body}" } }
+
+test "an undo stops the work, waits, and puts the prompt back" {
+    let a = talked()
+    assert !a.ready("session.redo") && a.ready("session.undo")
+    write(mut a, "typed")
+    let _ = a.run_command("session.undo")
+    assert last_call(a) == "Post /api/session/ses_1/interrupt "
+    // Pressed once more before that is through.
+    let _ = a.run_command("session.undo")
+    told_back(mut a, 200, "{}")
+    assert last_call(a) == "Post /api/experimental/session/ses_1/wait "
+    told_back(mut a, 204, "")
+    assert last_call(a) == "Post /api/session/ses_1/revert/stage {\"messageID\":\"msg_3\"}"
+    told_back(mut a, 200, "{\"data\":{\"messageID\":\"msg_3\",\"files\":[{\"file\":\"a.txt\",\"patch\":\"\",\"additions\":1,\"deletions\":2}],\"left\":\"x.log is ignored\"}}")
+    assert a.input.text() == "typed\n\nand\nthat" && a.told_last().contains("x.log is ignored")
+    assert a.chat.revert is .Some(r) && r.message == "msg_3" && r.files.len() == 1 && a.chat.end_of_shown() == 2
+    // The second press goes on by itself, one prompt further.
+    assert last_call(a) == "Post /api/session/ses_1/interrupt "
+    told_back(mut a, 200, "{}")
+    told_back(mut a, 204, "")
+    assert last_call(a).ends_with("{\"messageID\":\"msg_1\"}")
+    told_back(mut a, 200, "{\"data\":{\"messageID\":\"msg_1\",\"files\":[]}}")
+    let n = a.outbox.len()
+    let _ = a.run_command("session.undo")
+    assert a.outbox.len() == n && a.told_last() == "Nothing to undo" && a.ready("session.redo")
+    let _ = a.run_command("session.redo")
+    assert last_call(a) == "Delete /api/session/ses_1/revert "
+    told_back(mut a, 409, "{\"message\":\"Nothing was undone: a.txt was changed since\"}")
+    assert a.told_last().contains("a.txt was changed since") && a.input.text().ends_with("change it")
+}
+
+test "files that somebody else changed are a question" {
+    let a = talked()
+    let _ = a.run_command("session.undo")
+    told_back(mut a, 200, "{}")
+    told_back(mut a, 204, "")
+    told_back(mut a, 409, "{\"message\":\"Nothing was undone: a.txt was changed since\",\"files\":[\"a.txt\",\"b.txt\"]}")
+    assert a.menu == .Sure && a.input.is_empty() && a.chat.revert.is_none()
+    let seen = screen(mut a, 80, 24)
+    assert seen.contains("Undo without the files?") && seen.contains("b.txt") && seen.contains("undo messages only m")
+    // Leaving it forgets it: the next undo asks for the files again.
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    let _ = a.run_command("session.undo")
+    told_back(mut a, 200, "{}")
+    told_back(mut a, 204, "")
+    assert last_call(a).ends_with("{\"messageID\":\"msg_3\"}")
+    told_back(mut a, 409, "{\"message\":\"Nothing was undone: a.txt was changed since\",\"files\":[\"a.txt\"]}")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .Sure
+    let _ = press(mut a, 'm')
+    told_back(mut a, 200, "{}")
+    told_back(mut a, 204, "")
+    assert a.menu == .None && last_call(a).ends_with("{\"messageID\":\"msg_3\",\"files\":false}")
+}
+
+test "copies and names" {
+    let a = talked()
+    a.chat.title = "Tidy"
+    let _ = a.run_command("session.fork")
+    assert a.menu == .Fork && [i.label.clone() for i in a.items] == ["Full session", "and that", "change it"]
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert last_call(a) == "Post /api/session/ses_1/fork {\"before\":\"msg_3\"}"
+    told_back(mut a, 200, "{\"data\":{\"id\":\"ses_2\"}}")
+    assert a.chat.sid == "ses_2" && a.input.text() == "and\nthat" && a.told_last() == "Forked session"
+    let b = talked()
+    b.chat.title = "Tidy"
+    let _ = b.run_command("session.rename")
+    assert b.menu == .Rename && b.filter.text() == "Tidy"
+    write(mut b, " up")
+    let _ = press(mut b, terminal.KEY_ENTER)
+    assert last_call(b) == "Patch /api/session/ses_1 {\"title\":\"Tidy up\"}"
+    // Without a name a model finds one.
+    assert b.run_slash("/rename").is_some() && last_call(b) == "Patch /api/session/ses_1 {\"title\":\"\"}"
+    assert b.run_slash("/rename  A name ").is_some() && last_call(b) == "Patch /api/session/ses_1 {\"title\":\"A name\"}"
+}
+
+test "what a session is exported as" {
+    let a = talked()
+    let _ = a.run_command("session.export")
+    let seen = screen(mut a, 80, 24)
+    assert seen.contains("‹ markdown ›") && seen.contains("project") && seen.contains("Thinking") && seen.contains("copy c   save to file enter")
+    let _ = press(mut a, terminal.KEY_RIGHT)
+    let _ = press(mut a, terminal.KEY_UP)
+    let _ = press(mut a, ' ')
+    assert screen(mut a, 80, 24).contains("‹ on ›") && !screen(mut a, 80, 24).contains("Thinking")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .None && last_call(a) == "Get /api/experimental/session/ses_1/export?sanitize=true "
+    let v = std.json.Value.parse(r#"{"info":{"id":"ses_1","title":"Tidy","time":{"created":0,"updated":0}},"messages":[
+        {"type":"user","text":"change it"},{"type":"idle"},
+        {"type":"assistant","content":[{"type":"reasoning","text":"Hm"},{"type":"text","text":"Yes"},{"type":"tool","name":"read","state":{"status":"completed","input":{"path":"a"},"content":[{"type":"text","text":"one"},{"type":"file","uri":"media:1","name":"dot.png"}]}},{"type":"tool","name":"shell","state":{"status":"error","input":"{\"co","error":{"message":"no"}}}]},
+        {"type":"shell","command":"ls","output":{"output":"a.txt"}},{"type":"assistant","content":[]}]}"#)?
+    provide { std.sys.Host } {
+        let whole = transcript_of(v, ExportState {})
+        assert whole.starts_with("# Tidy\n\n**Session ID:** ses_1\n**Created:** ") && whole.contains("AM\n") || whole.contains("PM\n")
+        assert whole.ends_with("---\n\n## User\n\nchange it\n\n---\n\n## Assistant\n\n_Thinking:_\n\nHm\n\nYes\n\n**Tool: read**\n\n**Input:**\n```json\n{\n  \"path\": \"a\"\n}\n```\n\none\ndot.png\n\n**Tool: shell**\n\n**Input:**\n```json\n{\"co\n```\n\nno\n\n---\n\n## Shell\n\n```\n$$ ls\na.txt\n```\n")
+        let short = transcript_of(v, ExportState { thinking: false, tools: false })
+        assert short.contains("## Assistant\n\nYes\n\n---") && !short.contains("Hm")
+    }
+    assert half_day(std.time.utc(std.time.Timestamp { ns: 307_000_000_000 }), true) == "12:05:07 AM"
+}
+
+test "worktrees to go to, make and delete" {
+    let a = talked()
+    a.past.trees.project = "/r"
+    a.past.trees.here = "/Users/me/demo"
+    a.chat.dir = "/Users/me/demo/src"
+    let _ = a.run_command("session.move")
+    a.past.trees.project = "/r"
+    a.load_trees()
+    assert last_call(a) == "Get /api/worktree?projectID=/r "
+    told_back(mut a, 200, "[{\"directory\":\"/r\"},{\"directory\":\"/r-1\",\"strategy\":\"git\"},{\"directory\":\"/Users/me/demo\",\"strategy\":\"git\"}]")
+    assert [i.key.clone() for i in a.items] == ["/Users/me/demo", "/r", "/r-1"] && a.items[0].group == "Current" && a.items[2].group == "Other"
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = a.run_command("dialog.move_session.delete")
+    // The main one stays.
+    assert a.past.trees.doomed.is_empty()
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = a.run_command("dialog.move_session.delete")
+    assert a.items[2].label.contains("again to confirm") && a.outbox[a.outbox.len() - 1].method != .Delete
+    let _ = press(mut a, terminal.KEY_UP)
+    assert !a.items[2].label.contains("again")
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = a.run_command("dialog.move_session.delete")
+    let _ = a.run_command("dialog.move_session.delete")
+    assert last_call(a) == "Delete /api/worktree {\"projectID\":\"/r\",\"directory\":\"/r-1\",\"force\":false}"
+    told_back(mut a, 400, "{\"message\":\"contains modified files\",\"data\":{\"forceRequired\":true}}")
+    told_back(mut a, 200, "{\"data\":[{\"file\":\"new.txt\",\"status\":\"added\"}]}")
+    assert a.menu == .Sure && screen(mut a, 90, 24).contains("A new.txt")
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.menu == .Worktrees && a.past.trees.removing.is_empty()
+    let _ = a.run_command("dialog.move_session.new")
+    write(mut a, "My Tree!")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert last_call(a) == "Post /api/worktree {\"projectID\":\"/r\",\"name\":\"my-tree\"}" && !a.past_notes().is_empty()
+    told_back(mut a, 200, "{\"directory\":\"/data/my-tree\"}")
+    assert a.cwd == "/data/my-tree" && a.chat.sid.is_empty() && a.past_notes().is_empty()
+    assert slug_of("  Über--x ") == "ber-x" && new_slug(0) == "brave-cabin"
+}

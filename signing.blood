@@ -1,0 +1,98 @@
+namespace ocb
+
+// Signing in with an account, on screen: a box that waits for the browser, with the address to copy
+// when that did not open, and a place to paste the one it ended at. Providers and MCP servers use it.
+
+/// The sign-in under way.
+pub struct Signing {
+    /// What is signed in to, as the engine names it, and as a person does.
+    pub to: str = ""
+    pub who: str = ""
+    pub attempt: str = ""
+    pub url: str = ""
+    pub problem: str = ""
+}
+
+/// Starts a sign-in and opens its box. `to` is a provider's ID, or `mcp:` and a server's name.
+pub fn App.start_login(mut a: App, to: str, who: str) {
+    a.signing = Signing { to: to.clone(), who: who.clone() }
+    a.menu = .Login
+    a.ask(.Login, .Post, "/api/integration/${path_part(to)}/connect/oauth", "{}", "start")
+}
+
+fn App.login_replied(mut a: App, ok: bool, body: str, about: str) {
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    if !ok { a.signing.problem = text_at(v, "message"); a.forget_told(); return }
+    if about == "start" && v.get_view("data") is .Some(d) && text_at(d, "integrationID") == a.signing.to { a.signing.attempt = text_at(d, "attemptID") }
+}
+
+/// Follows the attempt the box is for.
+fn App.login_event(mut a: App, kind: str, d: std.json.Value) {
+    if kind != "integration.attempt.updated" || text_at(d, "integrationID") != a.signing.to || a.signing.to.is_empty() { return }
+    if !a.signing.attempt.is_empty() && text_at(d, "attemptID") != a.signing.attempt { return }
+    a.signing.attempt = text_at(d, "attemptID")
+    a.signing.url = text_at(d, "url")
+    match text_at(d, "status") {
+        "complete" => {
+            a.tell(.Success, "${a.signing.who} is connected")
+            a.signing = Signing {}
+            if a.menu == .Login { a.menu = .None }
+        },
+        "failed" | "expired" => { a.signing.problem = text_at(d, "message") },
+        _ => {},
+    }
+}
+
+fn App.on_login_key(mut a: App, code: u32, mods: u8, kind: u8) -> tui.Action {
+    if code == terminal.KEY_ESCAPE { a.close_menu(); return .Redraw }
+    if code == 'c' && mods == 0 && !a.signing.url.is_empty() {
+        a.copy_text(a.signing.url, "Copied to clipboard")
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER && !a.signing.problem.is_empty() {
+        let (to, who) = (a.signing.to.clone(), a.signing.who.clone())
+        a.start_login(to, who)
+        return .Redraw
+    }
+    .None
+}
+
+/// The address the browser ended at, for when it runs on another computer.
+fn App.login_paste(mut a: App, text: str, over: bool) {
+    if a.signing.attempt.is_empty() || !a.signing.problem.is_empty() || over || text.len() > MAX_KEY { return }
+    a.ask(.Login, .Post, "/api/integration/${path_part(a.signing.to)}/connect/oauth/${a.signing.attempt}/complete", "{\"code\":${quote(text.trim())}}", "paste")
+}
+
+/// The box was closed. The sign-in must not go on without anyone knowing.
+fn App.login_left(mut a: App) {
+    let s = std.mem.replace(mut a.signing, Signing {})
+    if !s.attempt.is_empty() && s.problem.is_empty() { a.ask(.Login, .Delete, "/api/integration/${path_part(s.to)}/connect/oauth/${s.attempt}", "", "stop") }
+}
+
+fn App.draw_login(a: App, cols: u64, rows: u64, mut v: tui.View<Msg>) {
+    let s = a.signing
+    let wide = std.num.min(76, if cols > 4 { cols - 4 } else { cols })
+    v.overlay("login", tui.Overlay { width: cells(wide), background: a.colors.panel, padding: .xy(2, 1), backdrop_alpha: a.colors.veil() }) { mut v =>
+        v.row(tui.Box { width: .Fill }) { mut v =>
+            v.text("Sign in to ${tidy(s.who)}", .{ foreground: a.colors.ink(.Base), bold: true })
+            v.spacer(.Fill, .Hug)
+            v.text("esc", .{ foreground: a.colors.ink(.Muted) })
+        }
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        if !s.problem.is_empty() {
+            v.text(tidy(s.problem), .{ foreground: a.colors.ink(.Error), wrap: true, width: .Fill })
+            v.spacer(.Hug, .Fixed { cells: 1 })
+            draw_hint(a.colors, "enter", "try again", mut v)
+            return
+        }
+        v.text(if s.url.is_empty() { "Getting ready" } else { "Go on in your browser. This closes by itself once you are done." }, .{ foreground: a.colors.ink(.Body), wrap: true, width: .Fill })
+        if s.url.is_empty() { return }
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        // Addresses are long. All of it can be copied, and what it starts with says where it leads.
+        v.text(fit(tidy(s.url), if wide > 4 { wide - 4 } else { 1 }), .{ foreground: a.colors.ink(.Link) })
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        v.text("When the browser is on another computer, open the address there, and paste the one it ends at here.", .{ foreground: a.colors.ink(.Muted), wrap: true, width: .Fill })
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        draw_hint(a.colors, "c", "copy the address", mut v)
+    }
+}

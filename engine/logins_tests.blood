@@ -1,0 +1,263 @@
+namespace engine
+
+// These sign in at bench/fake_account.py on this machine, never at a real place.
+
+/// Runs the stand-in for accounts while `f` works, with its address.
+@inline
+priv fn with_accounts(f: (str) -> () fails E) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, E } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = ["python3", "-I", "bench/fake_account.py", "--watch-stdin"]
+    let server = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move server)
+    let out = std.bytes.Bytes.new()
+    while std.bytes.find_byte_opt(out.view_of(), '\n').is_none() { if server.read_stdout_within(mut out, 20_000_000_000)? == 0 { break } }
+    let url = out.to_str()?
+    f(url.trim().clone())?
+}
+
+/// Changes how the stand-in behaves.
+priv fn set_mode(url: str, json: str) needs { Io } { let _ = http_fetch(HttpAsk { url: "$url/set", body: std.bytes.Bytes.from_vec(std.bytes.of_str(json)) }, 100_000, never_stop()) }
+
+/// What the stand-in was asked for: the requests of one kind.
+priv fn seen(url: str, what: str) -> Vec<std.json.Value> needs { Io } {
+    let (_, body) = http_fetch(HttpAsk { url: "$url/seen" }, 1_000_000, never_stop())
+    let v = std.json.Value.parse_bytes(body.view_of()) ?? std.json.Value.Null
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { if ocb.text_at(x, "what") == what { out.push(x.to_owned()) } } }
+    out
+}
+
+priv fn account_setup(dir: str, url: str) -> Setup {
+    let env = std.sys.EnvMap.from([(STAND_IN_URL, "$url/v1"), (STAND_IN_KEY, "made-up"), (STAND_IN_LOGIN, url.clone())]) ?? std.sys.EnvMap.empty()
+    Setup { env, auth_file: "$dir/data/auth.json", ..stage_setup(dir, false) }
+}
+
+/// Goes where a page sends the browser, and once more from there.
+priv fn browse(url: str) -> str needs { Io } {
+    let to = ""
+    let _ = http_run(HttpAsk { url: url.clone() }, never_stop(), { head, _ => to = head.get("location"); true })
+    if to.is_empty() { return "" }
+    let (_, page) = http_fetch(HttpAsk { url: to }, 100_000, never_stop())
+    page.into_str_lossy()
+}
+
+/// Waits until an attempt has an address or has ended.
+fn Hub.opened(h: Hub, id: str) -> Attempt needs { std.sys.Clock } {
+    for _ in 0..1_000 {
+        let a = h.attempt(id) ?? Attempt { id: "", of: "", who: "" }
+        if !a.url.is_empty() || a.end != .Pending { return a }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    Attempt { id: "", of: "", who: "" }
+}
+
+/// Signs in, or out, with someone at the browser who agrees. Returns how that ended.
+fn Hub.does(h: Hub, of: str) -> Attempt needs { Io, Parts } {
+    let a = h.new_attempt(of, h.account_login(of) ?? "")
+    scope {
+        let work = fork { h.run_login(a.id) }
+        let open = h.opened(a.id)
+        if !open.url.is_empty() { let _ = browse(open.url) }
+        std.tasks.Task.join_ok(move work)
+    }
+    h.attempt(a.id) ?? a
+}
+
+fn Hub.openai(h: Hub) -> Provider { h.provider("openai") ?? Provider { id: "", name: "", base: "", wire: .OpenAi, env: [] } }
+
+test "a first sign-in registers this program under its own name, and later ones use that" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("logins")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_accounts { url =>
+            let setup = account_setup(t.path(), url)
+            provide { Parts.Live } {
+                with_hub(setup) { h =>
+                    assert h.account_login("openai") == .Some("ChatGPT") && h.account_login("test").is_none() && h.account_login("nobody").is_none()
+                    assert !h.openai().account.is_on() && h.openai().key.is_empty()
+                    // A code that is refused costs no second registration.
+                    set_mode(url, "{\"bad_code\":true}")
+                    assert h.does("openai").end == .Failed && !h.openai().account.is_on()
+                    set_mode(url, "{\"bad_code\":false}")
+                    let a = h.does("openai")
+                    assert a.end == .Complete && a.message == ""
+                    let asked = seen(url, "authorize")
+                    assert asked.len() == 2 && ocb.text_at(asked[1], "client_id") == "oaiapp_1" && asked[1].get_view("agent_name_hint").is_none()
+                    assert ocb.text_at(asked[0], "client_id") == "dynamic_agent_client" && ocb.text_at(asked[0], "agent_name_hint") == "ocb"
+                    let host = ocb.text_at(asked[0], "ext_agent_host_id")
+                    assert host.starts_with("urn:uuid:") && host.len() == 45 && host.byte(23) == '4' && ocb.text_at(asked[0], "login_hint") == ""
+                    let p = h.openai()
+                    assert p.account.is_on() && p.account.client == "oaiapp_1" && p.account.email == "me@example.com" && p.account.first && p.key == "access-token-1-secret" && p.name == "Using ChatGPT plan"
+                    // What is kept is for this user only.
+                    let file = login_file("${t.path()}/data", plan_login())
+                    assert (mode_bits(file) ?? 0) == 0o600
+                    // The same program again: known by the same name, for the same computer.
+                    let b = h.does("openai")
+                    assert b.end == .Complete
+                    let again = seen(url, "authorize")[2].clone()
+                    assert ocb.text_at(again, "client_id") == "oaiapp_1" && again.get_view("agent_name_hint").is_none() && ocb.text_at(again, "login_hint") == "me@example.com" && !ocb.text_at(again, "id_token_hint").is_empty()
+                    assert ocb.text_at(again, "ext_agent_host_id") == host && ocb.text_at(again, "state") != ocb.text_at(asked[0], "state") && ocb.text_at(again, "nonce") != ocb.text_at(asked[0], "nonce")
+                    assert !h.openai().account.first
+                }
+            }
+        }?
+    }
+}
+
+test "a sign-in that is not right leaves nothing behind that could be used" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("logins")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_accounts { url =>
+            let setup = account_setup(t.path(), url)
+            provide { Parts.Live } {
+                with_hub(setup) { h =>
+                    let same = "\"deny\":\"\",\"nonce\":\"\",\"aud\":\"\",\"iss\":\"\",\"other_key\":false,\"client\":\"\",\"scope\":\"$SCOPES\",\"alg\":\"RS256\""
+                    for (mode, said) in [
+                        ("\"deny\":\"access_denied\"", "declined"), ("\"nonce\":\"guess\"", "who you are"), ("\"aud\":\"someone-else\"", "who you are"), ("\"iss\":\"https://evil.example\"", "who you are"),
+                        ("\"other_key\":true", "who you are"), ("\"alg\":\"none\"", "who you are"), ("\"client\":\"dynamic_agent_client\"", "registration"), ("\"scope\":\"openid profile email\"", "without leave"),
+                    ] {
+                        set_mode(url, "{$same}")
+                        set_mode(url, "{$mode}")
+                        let a = h.does("openai:another")
+                        assert a.end == .Failed && a.message.contains(said) && !a.message.contains("secret")
+                        assert !h.openai().account.is_on() && h.openai().key.is_empty()
+                    }
+                    // Leave can be given later, for the same registration.
+                    set_mode(url, "{$same}")
+                    h.account_changed()
+                    let known = h.openai().account.known.clone()
+                    assert known.len() == 1
+                    assert h.does("openai:${known[0].0}").end == .Complete
+                    let all = seen(url, "authorize")
+                    assert ocb.text_at(all[all.len() - 1], "prompt") == "consent" && ocb.text_at(all[all.len() - 1], "client_id") == known[0].0
+                    // Another client than the one asked for, and another person, take nothing over.
+                    set_mode(url, "{\"client\":\"oaiapp_evil\"}")
+                    assert h.does("openai").message.contains("another registration") && h.openai().account.client == known[0].0
+                    set_mode(url, "{$same,\"sub\":\"user-2\"}")
+                    assert h.does("openai").message.contains("another account") && h.openai().account.client == known[0].0
+                }
+            }
+        }?
+    }
+}
+
+test "another account takes the place of the first, and signing out ends it on both sides" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("logins")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_accounts { url =>
+            let setup = account_setup(t.path(), url)
+            provide { Parts.Live } {
+                with_hub(setup) { h =>
+                    assert h.does("openai").end == .Complete
+                    set_mode(url, "{\"sub\":\"user-2\",\"email\":\"two@example.com\"}")
+                    assert h.does("openai:another").end == .Complete
+                    let p = h.openai()
+                    assert p.account.client == "oaiapp_2" && p.account.email == "two@example.com" && p.account.known == [("oaiapp_1", "me@example.com")] && !p.account.first
+                    let left = seen(url, "revoke")
+                    assert left.len() == 1 && ocb.text_at(left[0], "client_id") == "oaiapp_1" && ocb.text_at(left[0], "token") == "refresh-token-1-secret" && ocb.text_at(left[0], "token_type_hint") == "refresh_token"
+                    assert h.does("openai:out").end == .Complete
+                    let q = h.openai()
+                    assert !q.account.is_on() && q.key.is_empty() && q.name == "OpenAI" && q.account.said == "Signed out of ChatGPT" && q.account.known.len() == 2 && seen(url, "revoke").len() == 2
+                    let kept = read_small(login_file("${t.path()}/data", plan_login())) ?? ""
+                    assert !kept.contains("secret") && !kept.contains("eyJ") && kept.contains("oaiapp_2")
+                    // The first one again, by name.
+                    set_mode(url, "{\"sub\":\"user-1\",\"email\":\"me@example.com\"}")
+                    assert h.does("openai:oaiapp_1").end == .Complete && h.openai().account.client == "oaiapp_1"
+                    // Without an answer the tokens here go all the same, and the person is told.
+                    set_mode(url, "{\"revoke\":503}")
+                    assert h.does("openai:out").end == .Complete && h.openai().account.said.contains("did not confirm") && !h.openai().account.is_on()
+                    assert seen(url, "revoke").len() == 5
+                }
+            }
+        }?
+    }
+}
+
+test "a token is renewed before it ends and when it is refused, and goes nowhere but to OpenAI" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("logins")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_accounts { url =>
+            let setup = account_setup(t.path(), url)
+            provide { Parts.Live } {
+                with_hub(setup) { h =>
+                    let stop = never_stop()
+                    set_mode(url, "{\"lasts\":30}")
+                    assert h.does("openai").end == .Complete
+                    // Half a minute is too little to start with.
+                    set_mode(url, "{\"lasts\":3600}")
+                    let p = try h.with_login(h.openai(), stop)
+                    assert p is .Ok(q) && q.key == "access-token-2-secret"
+                    let sent = seen(url, "token")
+                    assert sent.len() == 2 && ocb.text_at(sent[1], "grant_type") == "refresh_token" && ocb.text_at(sent[1], "client_id") == "oaiapp_1" && sent[1].get_view("scope").is_none()
+                    assert h.state.with { mut s => s.logins.secrets.contains("access-token-2-secret") && s.logins.secrets.contains("refresh-token-2-secret") }
+                    // The provider as it was read a while ago still works, also for a title, which nobody prepares.
+                    let stale = Provider { key: "access-token-1-secret", ..h.openai() }
+                    assert (replied_with(stale, "text") ?? "") == "text: Hello, wörld 🌍! Two\nlines. | usage: 40/18/12/60/0 | finish: Stop"
+                    assert seen(url, "token").len() == 2
+                    // One that the server refuses although it should be good is renewed once.
+                    set_mode(url, "{\"lasts\":-1,\"says\":3600}")
+                    assert h.does("openai").end == .Complete
+                    set_mode(url, "{\"lasts\":3600}")
+                    let count = seen(url, "token").len()
+                    assert (replied_with(h.openai(), "text") ?? "").starts_with("text: Hello") && seen(url, "token").len() == count + 1
+                    let l = load_login(p_data(t.path()), plan_login()) ?? Login {}
+                    // An address of the settings gets a key, never the token.
+                    let away = ProviderDef { id: "openai", config: std.json.Value.parse(r#"{"settings":{"baseURL":"http://127.0.0.1:1/v1"}}"#) ?? .Null }
+                    let moved = with_custom(all_providers(setup.env, setup.auth_file), Settings { providers: [away] }, setup.env)
+                    let o = moved[moved.find_index({ x => x.id == "openai" }) ?? 0].clone()
+                    assert o.base == "http://127.0.0.1:1/v1" && !o.account.is_on() && !o.key.contains("token")
+                    // When it cannot be renewed any more, nothing else is used in its place.
+                    save_login(p_data(t.path()), plan_login(), Login { access: "access-token-1-secret", refresh: "used-up", until: 5, ..l.clone() }) ?? ()
+                    let r = try h.with_login(h.openai(), stop)
+                    assert r is .Err(e) && e.message.contains("/connect") && !e.again
+                    let after = all_providers(setup.env, setup.auth_file)
+                    let ended = after[after.find_index({ x => x.id == "openai" }) ?? 0].clone()
+                    assert ended.account.is_on() && ended.account.ended && ended.key == NO_TOKEN
+                }
+            }
+        }?
+    }
+}
+
+priv fn p_data(dir: str) -> str { "$dir/data" }
+
+test "the models of a plan are the account's own" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("logins")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_accounts { url =>
+            let setup = account_setup(t.path(), url)
+            provide { Parts.Live } {
+                with_hub(setup) { h =>
+                    assert h.does("openai").end == .Complete
+                    let got = list_models_from("$url/api.json", h.openai(), p_data(t.path()), never_stop())
+                    assert got == [
+                        ModelInfo { id: "plan-big", provider: "openai", name: "Plan Big", context: 400_000, sees: true }, ModelInfo { id: "plan-small", provider: "openai", name: "Plan Small", context: 100_000 },
+                    ]
+                    // A renewed token is no other account: the list is not asked for again.
+                    let asked = seen(url, "models").len()
+                    assert list_models_from("$url/api.json", Provider { key: "another", ..h.openai() }, p_data(t.path()), never_stop()) == got && seen(url, "models").len() == asked
+                    // Too much for a plan is told in megabytes.
+                    set_mode(url, "{\"max_body\":100}")
+                    let e = refused_reply(h.openai(), "text")
+                    assert e.status == 413 && e.message.contains("MB") && is_too_long(e)
+                    set_mode(url, "{\"max_body\":1000000,\"refuse\":429,\"code\":\"subscription_sharing_usage_limit_exceeded\"}")
+                    assert refused_reply(h.openai(), "text").message.contains(PLAN_USAGE)
+                }
+            }
+        }?
+    }
+}
+
+test "the stand-in for accounts counts only in tests, and only on this computer" {
+    let real = std.sys.EnvMap.from([(STAND_IN_LOGIN, "http://127.0.0.1:9")])?
+    assert stand_in_login(real) == "" && account_place(real).tokens == "https://auth.openai.com/api/accounts/oauth/token" && account_place(real).authorize == "https://auth.openai.com/api/accounts/authorize"
+    let far = std.sys.EnvMap.from([(STAND_IN_URL, "http://127.0.0.1:9/v1"), (STAND_IN_LOGIN, "https://evil.example")])?
+    assert stand_in_login(far) == "" && account_place(far).issuer == "http://127.0.0.1:1"
+    let good = std.sys.EnvMap.from([(STAND_IN_URL, "http://127.0.0.1:9/v1"), (STAND_IN_LOGIN, "http://127.0.0.1:8")])?
+    assert account_place(good).keys == "http://127.0.0.1:8/.well-known/jwks.json"
+    assert uuid_of(std.bytes.of_str("0123456789abcdef")) == "30313233-3435-4637-b839-616263646566"
+}

@@ -1,0 +1,303 @@
+namespace ocb
+
+// What the `input.*` commands do in the prompt: moving, selecting and deleting by letters, words, lines and
+// rows, as OpenCode's text box does it. A chip is one piece in all of this. The text box of the library knows
+// neither selecting nor most of the moves, so a selection is two places in the text, kept here.
+
+/// Where selecting began. It counts as long as the caret is where it was left and the text is the same.
+@derive(Copy, Eq, Show)
+pub struct Marked { pub from: u64, pub caret: u64, pub rev: u64 }
+
+/// What is selected in the prompt.
+pub fn App.selected(a: App) -> Option<(u64, u64)> {
+    let m = a.compose.marked?
+    if m.caret != a.input.caret() || m.rev != a.input.rev() || m.from == m.caret { return .None }
+    .Some((std.num.min(m.from, m.caret), std.num.max(m.from, m.caret)))
+}
+
+/// Selects nothing any more. False when nothing was.
+fn App.unselect(mut a: App) -> bool {
+    let was = a.selected().is_some()
+    a.compose.marked = .None
+    was
+}
+
+/// Moves the caret, and selects what it passes on top of what is selected.
+priv fn App.select_to(mut a: App, to: u64) {
+    let from = a.input.caret()
+    if a.selected().is_some() && a.compose.marked is .Some(m) { from = m.from }
+    go_to(mut a.input, to)
+    a.compose.marked = .Some(Marked { from, caret: a.input.caret(), rev: a.input.rev() })
+}
+
+/// Takes a piece of the text out.
+priv fn App.cut_out(mut a: App, from: u64, to: u64) {
+    if from >= to || !a.input.replace_range(from, to, "") { return }
+    a.compose.marked = .None
+    a.after_edit()
+}
+
+/// Takes out what is selected. False when nothing is.
+fn App.cut_selected(mut a: App) -> bool {
+    let .Some((from, to)) = a.selected() else { return false }
+    a.cut_out(from, to)
+    true
+}
+
+// --- Words ---
+
+/// Whether a word ends behind this letter. These are the places where OpenCode's text box wraps, too.
+priv fn ends_word(c: u32) -> bool {
+    c is ' ' | '\t' | '-' | '/' | '\\' | '.' | ',' | ';' | ':' | '!' | '?' | '(' | ')' | '[' | ']' | '{' | '}'
+        | 0xA0 | 0xAD | 0x1680 | 0x2010 | 0x200B | 0x202F | 0x205F | 0x3000 | 0x3001 | 0x3002 | 0xFF01 | 0xFF0C | 0xFF0E | 0xFF1A | 0xFF1B | 0xFF1F
+        || (c >= 0x2000 && c <= 0x200A)
+}
+
+/// 1 for a letter or number of ASCII, 2 for one of Chinese, Japanese or Korean, otherwise 0. Between 1 and 2 a
+/// word ends without a sign.
+priv fn script_of(c: u32) -> u8 {
+    if c < 128 { return if std.text.is_ascii_alnum(c.to_u8()) || c == '_' { 1 } else { 0 } }
+    let cjk = (c >= 0x3041 && c <= 0x30FF && c != 0x30FB) || (c >= 0x3105 && c <= 0x318E) || (c >= 0x31F0 && c <= 0x31FF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF)
+        || (c >= 0x1100 && c <= 0x11FF) || (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x20000 && c <= 0x3FFFF)
+    if cjk { 2 } else { 0 }
+}
+
+/// Whether a word ends at a place inside a line.
+priv fn is_word_end(text: str, at: u64) -> bool {
+    let before = text.scalar_at(std.text.prev_grapheme(text, at))
+    if ends_word(before) { return true }
+    let (one, two) = (script_of(before), if at < text.len() { script_of(text.scalar_at(at)) } else { 0 })
+    one != 0 && two != 0 && one != two
+}
+
+/// Where the word after a place ends. Behind the last one of a line that is the start of the next line. A sign
+/// right at the place belongs to the word before it.
+fn word_after(text: str, at: u64) -> u64 {
+    let to = at
+    while to < text.len() {
+        if text.byte(to) == '\n' { return to + 1 }
+        let sign = to == at && ends_word(text.scalar_at(at))
+        to = std.text.next_grapheme(text, to)
+        if !sign && is_word_end(text, to) { return to }
+    }
+    to
+}
+
+/// Where the word before a place starts. Before the first one of a line that is the end of the line above.
+fn word_before(text: str, at: u64) -> u64 {
+    let to = at
+    while to > 0 {
+        if text.byte(to - 1) == '\n' { return to - 1 }
+        to = std.text.prev_grapheme(text, to)
+        if to > 0 && text.byte(to - 1) != '\n' && is_word_end(text, to) { return to }
+    }
+    to
+}
+
+// --- Places ---
+
+/// The line that a place is in: where it starts, and where it ends before its line break.
+priv fn line_at(text: str, at: u64) -> (u64, u64) {
+    let b: [u8] = text
+    (if std.bytes.rfind_byte(b[0..at], '\n') is .Some(i) { i + 1 } else { 0 }, std.bytes.find_byte(b, at, b.len(), '\n'))
+}
+
+/// Where a move of the caret goes from `at`. `what` is what an `input.*` command has behind `move.` or `select.`.
+priv fn place_after(text: str, what: str, at: u64, room: u64) -> u64 {
+    let (start, end) = line_at(text, at)
+    match what {
+        "left" => if at == 0 { 0 } else { std.text.prev_grapheme(text, at) },
+        "right" => if at == text.len() { at } else { std.text.next_grapheme(text, at) },
+        // At the edge of a line already, it goes on to the next one.
+        "line.home" => if at == start && start > 0 { start - 1 } else { start },
+        "line.end" => if at == end && end < text.len() { end + 1 } else { end },
+        "visual.line.home" => row_edge(text, at, room, false),
+        "visual.line.end" => row_edge(text, at, room, true),
+        "buffer.home" => 0,
+        "buffer.end" => text.len(),
+        "word.forward" => word_after(text, at),
+        "word.backward" => word_before(text, at),
+        _ => at,
+    }
+}
+
+/// Whether a move goes towards the start of the text.
+priv fn goes_back(what: str) -> bool { what is "left" | "up" | "line.home" | "visual.line.home" | "buffer.home" | "word.backward" }
+
+/// A place that is not inside a chip: the end of the chip in the direction of the move.
+priv fn App.beside_chip(a: App, at: u64, back: bool) -> u64 {
+    if a.chip_where({ m => m.at < at && at < m.end() }) is .Some(m) { if back { m.at } else { m.end() } } else { at }
+}
+
+// --- The commands ---
+
+/// Does what an `input.*` command says. False when there is no such command.
+fn App.edit_run(mut a: App, id: str) -> bool {
+    let what = if id.starts_with("input.") { id[6..].clone() } else { return false }
+    let selects = what.starts_with("select.")
+    if selects { what = what[7..].clone() } else if what.starts_with("move.") { what = what[5..].clone() }
+    let at = a.input.caret()
+    a.compose.caret_was = at
+    match what {
+        "undo" | "redo" => {
+            a.compose.marked = .None
+            if a.input.handle_key(tui.KeyEvent { code: if what == "undo" { 'z' } else { 'y' }, mods: terminal.MOD_CTRL }) == .Changed { a.after_edit() }
+        },
+        "newline" => {
+            a.compose.marked = .None
+            if a.input.insert("\n") { a.after_edit() }
+        },
+        "all" => {
+            go_to(mut a.input, 0)
+            a.compose.marked = .None
+            a.select_to(a.input.text().len())
+        },
+        "up" | "down" => {
+            let text = a.input.text()
+            let goal: Option<u64> = .None
+            if a.aim is .Some(m) && m.at == at && m.moved { goal = .Some(m.col) }
+            if row_step(text, at, a.room, what == "up", goal) is .Some((to, col)) {
+                let place = a.beside_chip(to, what == "up")
+                if selects { a.select_to(place) } else { a.compose.marked = .None; go_to(mut a.input, place) }
+                a.aim = .Some(Aim { at: a.input.caret(), col })
+            } else { a.aim = .Some(Aim { at, col: 0, moved: false }) }
+            a.caret_moved()
+            return true
+        },
+        "backspace" | "delete" | "delete.word.backward" | "delete.word.forward" => {
+            if a.cut_selected() { a.aim = .None; return true }
+            let text = a.input.text()
+            let to = place_after(text, match what { "backspace" => "left", "delete" => "right", "delete.word.backward" => "word.backward", _ => "word.forward" }, at, a.room)
+            to = a.beside_chip(to, to < at)
+            a.cut_out(std.num.min(at, to), std.num.max(at, to))
+        },
+        "delete.line" => {
+            let text = a.input.text()
+            let (start, end) = line_at(text, at)
+            if end < text.len() { a.cut_out(start, end + 1) } else { a.cut_out(start - std.num.min(start, 1), end) }
+        },
+        "delete.to.line.end" => { let (_, end) = line_at(a.input.text(), at); a.cut_out(at, end) },
+        "delete.to.line.start" => {
+            let (start, _) = line_at(a.input.text(), at)
+            a.cut_out(if start == at { start - std.num.min(start, 1) } else { start }, at)
+        },
+        "left" | "right" | "line.home" | "line.end" | "visual.line.home" | "visual.line.end" | "buffer.home" | "buffer.end" | "word.forward" | "word.backward" => {
+            let back = goes_back(what)
+            if !selects && a.selected() is .Some((from, to)) {
+                // Moving away from what is selected only goes to its edge.
+                a.compose.marked = .None
+                go_to(mut a.input, if back { from } else { to })
+            } else {
+                let to = a.beside_chip(place_after(a.input.text(), what, at, a.room), back)
+                if selects { a.select_to(to) } else { a.compose.marked = .None; go_to(mut a.input, to) }
+            }
+            a.caret_moved()
+        },
+        _ => return false,
+    }
+    a.aim = .None
+    true
+}
+
+/// Whether this is a command of the text box.
+fn is_edit(id: str) -> bool { id.starts_with("input.") && id != "input.submit" }
+
+/// The caret may have left the word that the list above the prompt is about.
+priv fn App.caret_moved(mut a: App) { if a.menu.is_inline() { a.after_edit() } }
+
+/// Types a letter, in the place of what is selected.
+fn App.type_key(mut a: App, key: tui.KeyEvent) {
+    a.aim = .None
+    a.compose.caret_was = a.input.caret()
+    let at = if key.code == terminal.KEY_HOME { "input.buffer.home" } else if key.code == terminal.KEY_END { "input.buffer.end" } else { "" }
+    if !at.is_empty() { let _ = a.edit_run(at); return }
+    let cut = a.cut_selected()
+    if a.input.handle_key(key) == .Changed { a.after_edit() } else if cut { a.caret_moved() }
+}
+
+/// Puts a text in at the caret, in the place of what is selected.
+fn App.type_text(mut a: App, text: str) {
+    a.compose.caret_was = a.input.caret()
+    let _ = a.cut_selected()
+    if a.input.insert(text) { a.after_edit() }
+}
+
+/// What is selected, as it is copied: with the texts that chips stand for.
+fn App.selected_text(a: App) -> str {
+    let .Some((from, to)) = a.selected() else { return "" }
+    let chips = [Chip { at: m.at - from, ..m.clone() } for m in a.mentions.chips.list if m.at >= from && m.end() <= to]
+    Draft { text: a.input.text()[from..to].clone(), chips }.whole().text
+}
+
+/// A key as the text box of a list takes it, which has fewer than the prompt.
+fn plain_key(code: u32, mods: u8) -> (u32, u8) {
+    let s = stroke_of(code, mods)
+    for (name, to, with) in [("ctrl+b", terminal.KEY_LEFT, 0u8), ("ctrl+f", terminal.KEY_RIGHT, 0), ("alt+b", terminal.KEY_LEFT, terminal.MOD_ALT), ("alt+f", terminal.KEY_RIGHT, terminal.MOD_ALT),
+        ("ctrl+backspace", 'w', terminal.MOD_CTRL), ("alt+backspace", 'w', terminal.MOD_CTRL), ("shift+backspace", terminal.KEY_BACKSPACE, 0), ("ctrl+d", terminal.KEY_DELETE, 0), ("shift+delete", terminal.KEY_DELETE, 0), ("ctrl+-", 'z', terminal.MOD_CTRL), ("ctrl+.", 'y', terminal.MOD_CTRL)] {
+        if stroke_named(name) == .Some(s) { return (to, with) }
+    }
+    (code, mods)
+}
+
+/// Notes where the caret was before an edit, for undo, which goes back there.
+fn App.follow_caret(mut a: App, kind: tui.EditKind) {
+    let (n, had) = (a.input.undo_len(), a.compose.carets.len())
+    if kind == .Undo {
+        if had == n + 1 { go_to(mut a.input, std.num.min(a.compose.carets[n], a.input.text().len())) }
+        a.compose.carets.truncate(n)
+    } else {
+        a.compose.carets.push(a.compose.caret_was)
+        // The oldest edits are forgotten at some time.
+        if had + 1 > n { a.compose.carets = a.compose.carets.slice(had + 1 - n, had + 1) }
+    }
+    a.compose.caret_was = a.input.caret()
+}
+
+// --- The mouse ---
+
+/// Notes where the text of the prompt is on the screen, for the mouse.
+fn App.prompt_lies(mut a: App, col: u64, row: u64) { a.compose.lies = .Some((col, row)) }
+
+/// A press, a pull or a release of the mouse in the prompt. False when it is somewhere else.
+fn App.on_prompt_mouse(mut a: App, kind: u8, button: u8, col: u64, row: u64) -> bool {
+    let pulls = kind == terminal.MOUSE_DRAG && a.compose.pulls
+    let ends = kind == terminal.MOUSE_RELEASE && a.compose.pulls
+    if ends {
+        a.compose.pulls = false
+        if a.selected().is_some() && a.options.copy != "manual" { a.copy_marked(a.selected_text()) }
+        return true
+    }
+    if button != 0 || (kind != terminal.MOUSE_PRESS && !pulls) || a.front() != .Prompt || (a.menu != .None && !a.menu.is_inline()) { return false }
+    let (left, top) = a.compose.lies ?? return false
+    // Something can lie over it.
+    if !pulls && (row < top || row >= top + a.typed.rows || col + 2 < left || col > left + a.room + 1 || a.over_side(col) || a.read.toast.has(col, row)) { return false }
+    let r = if row < top { 0 } else { std.num.min(row - top, a.typed.rows - 1) }
+    let at = place_shown(a.input, a.room, a.typed, r, if col > left { col - left } else { 0 })
+    if !pulls {
+        // Only one thing is selected at a time, and the keys go to where the press was.
+        a.select_nothing()
+        a.leave_review()
+        a.compose.pulls = true
+        a.compose.marked = .None
+        if a.chip_where({ m => m.at <= at && at < m.end() && m.what is .Text { .. } }) is .Some(m) { a.open_chip(m); a.compose.pulls = false; return true }
+        let presses = a.count_press(col, row, false)
+        let text = a.input.text()
+        let (from, to) = match presses {
+            2 => word_around(text, at),
+            3 => (match (try text[..at].rfind("\n")).ok() { .Some(i) => i + 1, .None => 0 }, text.find_from("\n", at) ?? text.len()),
+            _ => (at, at),
+        }
+        go_to(mut a.input, a.beside_chip(from, true))
+        if to > from { a.select_to(a.beside_chip(to, false)) }
+    } else { a.select_to(a.beside_chip(at, at < a.input.caret())) }
+    a.aim = .None
+    a.caret_moved()
+    true
+}
+
+/// Puts the whole text in the place of a chip that stands for one.
+fn App.open_chip(mut a: App, m: Chip) {
+    let .Text { text } = m.what else { return }
+    a.compose.caret_was = a.input.caret()
+    if a.input.replace_range(m.at, m.end(), text) { a.after_edit() }
+}

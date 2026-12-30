@@ -1,0 +1,57 @@
+namespace ocb
+
+// Money. It is counted in trillionths of a dollar, so that sums stay exact: a token costs a few millionths of
+// a dollar at most, and prices have at most six digits behind the point.
+
+pub const DOLLAR: u64 = 1_000_000_000_000
+
+/// Reads a JSON number of dollars, such as `0.0123` or `1.5e-05`. Anything else, and less than nothing, is 0.
+pub fn money_of(text: str) -> u64 {
+    // Digits without the point, and how many of them stand behind it.
+    let (digits, behind, point): (u64, i64, bool) = (0, 0, false)
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '.' && !point { point = true }
+        else if b >= '0' && b <= '9' {
+            // 17 digits are more than such a number has, and those behind would not change the sum.
+            if digits < DOLLAR * 100_000 { digits = digits * 10 + (b - '0').to_u64(); if point { behind += 1 } } else if !point { behind -= 1 }
+        }
+        else if b == 'e' || b == 'E' {
+            let minus = text[i + 1..].starts_with("-")
+            if minus || text[i + 1..].starts_with("+") { i += 1 }
+            let power = std.num.min(std.num.parse_u64(text[i + 1..]) ?? 0, 40).to_i64()
+            behind -= if minus { 0 - power } else { power }
+            break
+        }
+        else { return 0 }
+        i += 1
+    }
+    let out = digits
+    while behind < 12 { if out > std.u64.MAX / 10 { return std.u64.MAX }; out *= 10; behind += 1 }
+    while behind > 13 { out /= 10; behind -= 1 }
+    if behind == 13 { (out + 5) / 10 } else { out }
+}
+
+/// The amount under `key`, or 0.
+pub fn money_at(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(n) && n is .Number { value } { money_of(value.text) } else { 0 } }
+
+/// An amount as a JSON number of dollars.
+pub fn money_json(m: u64) -> str {
+    let rest = "${DOLLAR + m % DOLLAR}"
+    let cut = rest.len()
+    while cut > 1 && rest.byte(cut - 1) == '0' { cut -= 1 }
+    if cut == 1 { "${m / DOLLAR}" } else { "${m / DOLLAR}.${rest[1..cut]}" }
+}
+
+/// An amount as a person reads it: `$0.42`, `$1,234.50`.
+pub fn dollars(m: u64) -> str {
+    let cents = m / (DOLLAR / 100) + (if m % (DOLLAR / 100) >= DOLLAR / 200 { 1 } else { 0 })
+    let whole = "${cents / 100}"
+    let out = "$$"
+    for i in 0..whole.len() {
+        if i > 0 && (whole.len() - i) % 3 == 0 { out.push(",") }
+        out.push(whole[i..i + 1])
+    }
+    "$out.${cents % 100 / 10}${cents % 10}"
+}

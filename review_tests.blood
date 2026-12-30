@@ -1,0 +1,614 @@
+namespace ocb
+
+// Things a review of the finished app turned up, each with the test that was missing.
+
+priv const LONG: str = "Please look at the login page and tell me why the button does not respond on small screens THE-END"
+
+/// Pastes text the way the terminal reports it.
+priv fn paste(mut a: App, text: str) { let _ = a.on_input(.Paste { span: std.bytes.Span { off: 6, len: text.len().to_u32() } }, "\u{1b}[200~$text\u{1b}[201~") }
+
+/// What is typed as it would be drawn, with `|` for the caret.
+priv fn boxed(text: str, back: u64, room: u64) -> str {
+    let i = tui.TextInputState.multiline()
+    let _ = i.insert(text)
+    for _ in 0..back { let _ = i.handle_key(tui.KeyEvent { code: terminal.KEY_LEFT, mods: 0, kind: terminal.KEY_PRESS }) }
+    let t = wrapped(i, room)
+    let rows = t.text.split("\n")
+    assert rows.len() == t.rows
+    assert t.row < t.rows
+    let out: Vec<str> = []
+    for n in 0..rows.len() {
+        if n != t.row { out.push(rows[n].clone()); continue }
+        let at: u64 = 0
+        let row = rows[n].clone()
+        while at < row.len() && width_of(row[0..at]) < t.col { at += std.text.decode_char(row, at).len }
+        let gap = t.col - width_of(row[0..at])
+        out.push("${row[0..at]}${std.text.repeat(" ", gap)}|${row[at..row.len()]}")
+    }
+    std.text.join(out, "\n")
+}
+
+test "typed text wraps and the caret follows it" {
+    assert boxed("one two three", 0, 8) == "one two\nthree|"
+    assert boxed("one two three", 5, 8) == "one two\n|three"
+    assert boxed("one two three", 6, 8) == "one two|\nthree"
+    assert boxed("abcdefgh", 0, 8) == "abcdefgh|"
+    assert boxed("abcdefghi", 0, 8) == "abcdefgh\ni|"
+    assert boxed("a\n\nb", 1, 8) == "a\n\n|b"
+    assert boxed("a\n", 0, 8) == "a\n|"
+    assert boxed("漢字漢字漢", 0, 8) == "漢字漢字\n漢|"
+    assert boxed("\tx", 1, 8) == "    |x"
+    assert boxed("", 0, 8) == "|"
+}
+
+/// Whether a screen has a row that ends in just `word`.
+priv fn has_row(s: str, word: str) -> bool { s.split("\n").any({ r => r.trim_end().ends_with(" $word") }) }
+
+test "a long prompt stays in sight while it is typed" {
+    for chat in [false, true] {
+        for cols in [60u16, 80, 100] {
+            let a = if chat { opened() } else { ready() }
+            write(mut a, LONG)
+            let s = screen(mut a, cols, 24)
+            assert s.contains("Please look")
+            assert s.contains("THE-END")
+        }
+        // More lines than fit: the last ones show, and going up shows the first.
+        let b = if chat { opened() } else { ready() }
+        b.options.paste = "full"
+        paste(mut b, "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12")
+        assert has_row(screen(mut b, 80, 24), "l12")
+        assert !has_row(screen(mut b, 80, 24), "l1")
+        for _ in 0..11 { let _ = press(mut b, terminal.KEY_UP) }
+        assert has_row(screen(mut b, 80, 24), "l1")
+        assert !has_row(screen(mut b, 80, 24), "l12")
+    }
+    // The same for an answer to a question, and for what a menu is searched for.
+    let f = asked(r#"{"key":"why","type":"string","title":"Why"}"#)
+    write(mut f, LONG)
+    let s = screen(mut f, 80, 24)
+    assert s.contains("Please look")
+    assert s.contains("THE-END")
+    let m = ready()
+    m.show(.Models)
+    write(mut m, LONG)
+    assert screen(mut m, 80, 24).contains("THE-END")
+}
+
+test "pasted lines and tabs arrive as they were copied" {
+    for text in ["line one\rline two\r\tindented\ta\rend", "line one\r\nline two\r\n\tindented\ta\r\nend", "line one\nline two\n\tindented\ta\nend"] {
+        let a = opened()
+        a.options.paste = "full"
+        paste(mut a, text)
+        assert screen(mut a, 80, 24).contains("    indented    a")
+        let _ = press(mut a, terminal.KEY_ENTER)
+        assert a.outbox[0].body == "{\"text\":\"line one\\nline two\\n\\tindented\\ta\\nend\"}"
+    }
+    let b = opened()
+    paste(mut b, "a\u{1b}[31mb\u{202e}\u{7}c")
+    assert b.input.text() == "abc"
+}
+
+/// One event of `size` bytes and a small one after it, as the server streams them.
+priv fn big_event(size: u64) -> str {
+    let picture = std.text.repeat("A", size)
+    "data: {\"type\":\"session.tool.success\",\"data\":{\"x\":\"$picture\"}}\n\ndata: {\"type\":\"session.idle\",\"data\":{}}\n\n"
+}
+
+test "an event too big to read is skipped, and what it said is asked for" {
+    let parser = http.SseParser.new()
+    let text = big_event(1_100_000)
+    let bytes: [u8] = text
+    let got: Vec<str> = []
+    let from: u64 = 0
+    while from < bytes.len() {
+        let piece = bytes[from..std.num.min(from + 65536, bytes.len())]
+        let at: u64 = 0
+        while true {
+            let .Some(m) = next_event(mut parser, piece, mut at) else { break }
+            got.push(match m { .Missed => "missed", .Event { json } => json.clone(), _ => "other" })
+        }
+        from += piece.len()
+    }
+    assert got == ["missed", "{\"type\":\"session.idle\",\"data\":{}}"]
+    let a = running()
+    a.outbox.clear()
+    let _ = a.on(.Missed)
+    assert sent(a, .History) == "/api/session/ses_1/message?order=desc&limit=200"
+    assert sent(a, .Session) == "/api/session/ses_1"
+    assert !sent(a, .Asks).is_empty()
+    // Without a chat there is nothing to ask for.
+    let b = ready()
+    let _ = b.on(.Missed)
+    let _ = b.on(.Tick)
+    assert b.outbox.is_empty()
+}
+
+test "settled turns are drawn again after a reload and when model names arrive" {
+    let a = ready()
+    a.open_session("ses_1")
+    let _ = a.on(listed(.History, page(1, 200, "abc"), "ses_1"))
+    let _ = screen(mut a, 80, 30)
+    // One more turn was added while the connection was gone. The window of 200 slides along.
+    a.chat.messages.clear()
+    let _ = a.on(listed(.History, page(3, 200, "abc"), "ses_1"))
+    let s = screen(mut a, 80, 30)
+    assert s.contains("Number 201.")
+    assert s.contains("Number 202.")
+    let b = opened()
+    let _ = b.on(listed(.Models, r#"{"data":[]}"#))
+    b.names = Map.new()
+    let _ = event(mut b, "session.inbox.enqueued", r#"{"sessionID":"ses_1","inboxID":"u1","item":{"type":"user","payload":{"text":"Next"}}}"#)
+    assert screen(mut b, 80, 30).contains("Build · glm")
+    let _ = b.on(listed(.Models, r#"{"data":[{"id":"glm","providerID":"zai","name":"GLM 5","enabled":true}]}"#))
+    // The footer of the turn, not only the name under the prompt.
+    assert screen(mut b, 80, 30).split("Build · GLM 5").len() == 3
+}
+
+priv const TWO_ASKS: str = r#"{"data":[{"id":"per_1","sessionID":"ses_1","action":"shell","resources":["ls"],"save":["ls *"]},{"id":"per_2","sessionID":"ses_1","action":"shell","resources":["rm -rf /tmp/x"]}]}"#
+
+test "an answer chosen for one request is not given to the next" {
+    for steps in [1u64, 2] {
+        let a = opened()
+        let _ = a.on(listed(.Asks, TWO_ASKS, "ses_1"))
+        let _ = screen(mut a, 100, 30)
+        for _ in 0..steps { let _ = press(mut a, terminal.KEY_RIGHT) }
+        assert a.answer == steps
+        // Someone else answers the first one.
+        let _ = event(mut a, "permission.replied", r#"{"sessionID":"ses_1","requestID":"per_1"}"#)
+        assert a.answer == 0
+        // A click on the box that was on screen before does nothing either.
+        let _ = a.on(.Answer { id: "per_1", at: 1 })
+        assert a.outbox.is_empty()
+        let _ = press(mut a, terminal.KEY_ENTER)
+        assert a.outbox[0].path == "/api/session/ses_1/permission/per_2/reply"
+        assert a.outbox[0].body == "{\"decision\":\"once\"}"
+    }
+}
+
+test "a permission answer that does not arrive can be given again" {
+    let a = opened()
+    let _ = a.on(listed(.Asks, TWO_ASKS, "ses_1"))
+    a_moment(mut a)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.chat.asks.len() == 1
+    a.outbox.clear()
+    let _ = a.on(.Reply { tag: .Answered, status: 500, about: "per_1", body: r#"{"message":"boom"}"# })
+    assert a.told_last() == "boom"
+    assert sent(a, .Asks) == "/api/permission/request?location%5Bdirectory%5D=/Users/me/demo"
+    let _ = a.on(listed(.Asks, TWO_ASKS, "ses_1"))
+    assert screen(mut a, 80, 30).contains("$$ ls")
+}
+
+test "the buttons of a box stay on the screen however short it is" {
+    let long = std.text.join(["rm *", "git push --force-with-lease origin main", "docker compose down --volumes --remove-orphans", "npm install *", "make clean *"], "\",\"")
+    let patch = "@@ -1,20 +1,20 @@${std.text.repeat("\\n-old\\n+new", 20)}"
+    for rows in 9u16..40 {
+        let a = opened()
+        let _ = event(mut a, "permission.asked", "{\"id\":\"per_1\",\"sessionID\":\"ses_1\",\"action\":\"edit\",\"resources\":[\"src/map.ts\"],\"save\":[\"$long\"],\"metadata\":{\"files\":[{\"file\":\"src/map.ts\",\"patch\":\"$patch\",\"additions\":20,\"deletions\":20}]}}")
+        let s = screen(mut a, 80, rows)
+        assert s.contains("Allow once")
+        assert s.contains("Permission required")
+        assert s.contains("Rows 1 to")
+        let b = asked(r#"{"key":"c","type":"string","title":"Which one","description":"It matters\nquite\na\nlot","required":true,"custom":true,"options":[{"value":"1","label":"One"},{"value":"2","label":"Two"},{"value":"3","label":"Three"},{"value":"4","label":"Four"}]}"#)
+        let t = screen(mut b, 80, rows)
+        assert t.contains("A few things")
+        assert t.contains("esc dismiss")
+        assert rows < 12 || t.contains("1. One")
+        let c = asked(r#"{"key":"why","type":"string","title":"Why"}"#)
+        paste(mut c, "l1\nl2\nl3\nl4\nl5\nl6")
+        let u = screen(mut c, 80, rows)
+        assert u.contains("esc dismiss")
+        assert has_row(u, "l6")
+    }
+}
+
+test "pasting updates the slash menu, so enter sends what is in the box" {
+    let a = opened()
+    write(mut a, "/")
+    assert a.menu == .Slash
+    paste(mut a, "usr/bin/env fails on my machine, please help")
+    assert a.menu == .None
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert sent(a, .Sent) == "/api/session/ses_1/prompt"
+    let b = opened()
+    write(mut b, "/co")
+    paste(mut b, "mpare")
+    // Nothing is called that, so there is nothing to pick, and as in OpenCode it is not sent either.
+    assert screen(mut b, 80, 24).contains("No matching commands")
+    let _ = press(mut b, terminal.KEY_ENTER)
+    assert b.menu == .Slash && b.input.text() == "/compare" && sent(b, .Sent) == ""
+    let c = opened()
+    paste(mut c, "/comp")
+    assert c.menu == .Slash
+    assert c.items.len() == 1
+}
+
+test "a prompt delivered without being announced is read from the server" {
+    let a = running()
+    let _ = event(mut a, "session.inbox.enqueued", r#"{"sessionID":"ses_1","inboxID":"syn_1","item":{"type":"synthetic","payload":{}}}"#)
+    let _ = event(mut a, "session.inbox.delivered", r#"{"sessionID":"ses_1","inboxID":"syn_1"}"#)
+    // That was never meant to be shown.
+    assert sent(a, .History).is_empty()
+    let _ = event(mut a, "session.inbox.delivered", r#"{"sessionID":"ses_1","inboxID":"u2"}"#)
+    assert sent(a, .History) == "/api/session/ses_1/message?order=desc&limit=200"
+    a.outbox.clear()
+    let _ = a.on(listed(.Inbox, r#"{"data":[]}"#, "ses_1"))
+    let _ = a.on(listed(.History, r#"{"data":[{"id":"u2","type":"user","text":"The missing one","time":{"created":9}}]}"#, "ses_1"))
+    assert screen(mut a, 80, 30).contains("The missing one")
+    // It is here now, so there is no need to look again.
+    assert sent(a, .History).is_empty()
+}
+
+test "a refused prompt or switch asks what the session is really doing" {
+    let a = opened()
+    let _ = press(mut a, terminal.KEY_TAB, terminal.MOD_SHIFT)
+    assert a.chat.agent == "plan" && a.outbox.is_empty()
+    write(mut a, "go on")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.outbox[0].path == "/api/session/ses_1/agent" && a.outbox[1].path == "/api/session/ses_1/prompt"
+    a.outbox.clear()
+    let _ = a.on(.Reply { tag: .Switched, status: 500, about: "ses_1", body: "no" })
+    assert sent(a, .Session) == "/api/session/ses_1"
+    let _ = a.on(.Reply { tag: .Session, status: 200, about: "ses_1", body: r#"{"data":{"id":"ses_1","title":"T","agent":"build","time":{"busy":1,"idle":2}}}"# })
+    assert a.chat.agent == "build"
+    // A run that goes on is still shown as running after a second prompt was refused.
+    let b = running()
+    write(mut b, "more")
+    let _ = press(mut b, terminal.KEY_ENTER)
+    b.outbox.clear()
+    let _ = b.on(.Reply { tag: .Sent, status: 400, about: "more", body: r#"{"message":"Model not found: x"}"# })
+    assert b.chat.running
+    assert sent(b, .Session) == "/api/session/ses_1"
+}
+
+test "the agent and model of the session win over those of its last answer" {
+    for session_first in [true, false] {
+        let a = ready()
+        let _ = press(mut a, terminal.KEY_TAB)
+        a.open_session("ses_1")
+        let session: Msg = .Reply { tag: .Session, status: 200, about: "ses_1", body: r#"{"data":{"id":"ses_1","title":"T","agent":"plan","model":{"id":"kimi","providerID":"ms"}}}"# }
+        let history = listed(.History, r#"{"data":[{"id":"a0","type":"assistant","agent":"build","model":{"id":"glm","providerID":"zai"},"content":[],"time":{"created":2,"completed":3}}]}"#, "ses_1")
+        if session_first {
+            let _ = a.on(move session)
+            let _ = a.on(move history)
+        } else {
+            let _ = a.on(move history)
+            let _ = a.on(move session)
+        }
+        assert screen(mut a, 100, 30).contains("Plan · Kimi Moonshot")
+    }
+    // A session that says only its agent leaves the model to its last answer.
+    let b = ready()
+    let _ = press(mut b, terminal.KEY_TAB)
+    b.open_session("ses_1")
+    let _ = b.on(.Reply { tag: .Session, status: 200, about: "ses_1", body: r#"{"data":{"id":"ses_1","title":"T","agent":"build"}}"# })
+    assert b.chat.agent == "build"
+}
+
+/// The rows of one message as plain text.
+priv fn shown(m: Message) -> str {
+    let c = Chat { sid: "s" }
+    c.messages.push(m.clone())
+    plain(all_rows(c, Look { detail: .High, ..look() }))
+}
+
+test "tabs keep their indentation" {
+    let code = shown(Message { id: "a", role: .Assistant, parts: [Part { kind: .Text, key: "0", text: "```go\nif ok {\n\tgo()\n\t\tdeeper()\n}\n```\n\n- one\n\t- nested\n\t\t- deeper\n" }] })
+    assert code.contains("       go()\n           deeper()")
+    assert code.contains("   - one\n     - nested\n       - deeper")
+    let edit = shown(Message { id: "a", role: .Assistant, parts: [Part { kind: .Tool, key: "0", tool: "edit", patches: [Patch { file: "m.go", patch: "@@ -1 +1 @@\n-\tone()\n+\t\ttwo()", added: 1, removed: 1 }] }] })
+    assert edit.contains("1 -     one()")
+    assert edit.contains("1 +         two()")
+    assert shown(Message { id: "u", role: .User, text: "x\n\ty" }).contains("       y")
+    assert shown(Message { id: "n", role: .Note, parts: [Part { kind: .Tool, key: "0", tool: "shell", subject: "cat", output: "a\tb" }] }).contains("a    b")
+}
+
+test "a list item keeps its number whatever it starts with" {
+    assert plain(drawn("1. ```sh\n   npm i\n   ```\n2. ```sh\n   npm start\n   ```\n\nThen open the docs.", 80, 0)) == "1. npm i\n2. npm start\n\nThen open the docs.\n"
+    assert plain(drawn("1. # Title\n2. x", 80, 0)) == "1. Title\n2. x\n"
+    assert plain(drawn("- \n- b\n\nLast", 80, 0)) == "- \n- b\n\nLast\n"
+    assert plain(drawn("1. - a\n   - b\n2. c", 80, 0)) == "1. - a\n   - b\n2. c\n"
+}
+
+test "a line feed starts a new line and a carriage return sends" {
+    let a = opened()
+    write(mut a, "half a thought")
+    let _ = a.on_input(key(terminal.KEY_ENTER), b"\n")
+    assert a.outbox.is_empty()
+    write(mut a, "the rest")
+    let _ = a.on_input(key(terminal.KEY_ENTER), b"\r")
+    assert a.outbox[0].body == "{\"text\":\"half a thought\\nthe rest\"}"
+    // Text typed by a program arrives in one piece, with the line feed inside.
+    a.outbox.clear()
+    let _ = a.on_input(key(terminal.KEY_ENTER), b"x\ny")
+    assert a.outbox.is_empty()
+    let f = asked(r#"{"key":"why","type":"string","title":"Why"}"#)
+    write(mut f, "a")
+    let _ = f.on_input(key(terminal.KEY_ENTER), b"\n")
+    write(mut f, "b")
+    assert f.box.text() == "a\nb"
+}
+
+test "a short window keeps the prompt under the slash menu" {
+    for chat in [false, true] {
+        for rows in 14u16..24 {
+            let a = if chat { opened() } else { ready() }
+            let _ = a.on(listed(.Commands, "{\"data\":[${std.text.join(["{\"name\":\"cmd$i\",\"description\":\"d\"}" for i in 0u64..9], ",")}]}"))
+            write(mut a, "/")
+            let s = screen(mut a, 80, rows)
+            assert has_row(s, "/")
+            assert s.contains("Build · GLM 5")
+            assert s.contains("ctrl+p commands")
+            assert s.contains("/agents")
+        }
+    }
+}
+
+/// The answer to what the list of sessions asked for.
+fn sessions_reply(body: str) -> Msg { reply_to(.Area, "Area.Choose\nsessions\n", 200, body) }
+
+test "archived sessions are left out" {
+    let a = ready()
+    a.show(.Sessions)
+    assert sent(a, .Area).contains("&archived=false&")
+}
+
+test "a failed request says what went wrong, not where" {
+    let gone = http.ClientError.Request { method: .Get, url: "http://127.0.0.1:5/${events_path()}", kind: .Connect { detail: "connection refused" } }
+    assert reason(gone).contains("connection refused")
+    assert !reason(gone).contains("127.0.0.1")
+}
+
+test "a long directory gives way to the rest of the row under the prompt" {
+    let place = "/home/code/company/some-project/packages/with-a-long-name"
+    for sid in ["", "ses_1"] {
+        for cols in [40u16, 60, 80, 100] {
+            let a = App.new(place, "")
+            a.online = true
+            a.chat = Chat { sid: sid.clone(), context: 120, prompted: 100, cached: 90 }
+            let s = screen(mut a, cols, 24)
+            // As in OpenCode, a window under 44 columns has no hints.
+            assert s.contains("  ctrl+p commands") == (cols >= 44)
+            if cols >= 80 { assert s.contains("  120 · 90% cache  ctrl+p commands") }
+            // The end of the path is what tells directories apart.
+            if cols >= 60 { assert s.contains("long-name  ") }
+        }
+    }
+}
+
+test "a slash command can go on below its name" {
+    let a = opened()
+    a.input.set_text("/review\nplease look at auth")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.outbox[0].path == "/api/session/ses_1/command"
+    assert a.outbox[0].body == "{\"name\":\"review\",\"text\":\"please look at auth\"}"
+}
+
+test "every failed turn keeps its reason after a reload" {
+    let a = ready()
+    a.open_session("ses_1")
+    let _ = a.on(listed(.History, r#"{"data":[{"id":"a2","type":"assistant","agent":"build","model":{"id":"glm","providerID":"zai"},"content":[{"type":"text","text":"Fine"}],"time":{"created":6,"completed":7}},{"id":"u2","type":"user","text":"Again","time":{"created":5}},{"id":"i1","type":"idle","outcome":"failed","error":{"type":"provider","message":"API key is invalid"},"time":{"created":2}},{"id":"g1","type":"agent-switched","agent":"build","time":{"created":2}},{"id":"u1","type":"user","text":"Hi","time":{"created":1}}]}"#, "ses_1"))
+    let s = screen(mut a, 100, 40)
+    assert s.contains("Error: API key is invalid")
+    assert !s.contains("   · ")
+    assert a.chat.messages[1].role == .Assistant
+    // Somebody went to another agent.
+    assert a.chat.messages[2].id == "g1" && s.contains("     Switched agent to Build") && a.chat.messages[3].id == "u2"
+}
+
+test "a compaction says how it went" {
+    let p = Past {}
+    for m in [r#"{"id":"3","type":"compaction","status":"running"}"#, r#"{"id":"2","type":"compaction","status":"failed","error":{"message":"Context too large"}}"#, r#"{"id":"1","type":"compaction","status":"completed"}"#] { p.add(std.json.Value.parse(m)?) }
+    let c = Chat { sid: "s" }
+    c.load(mut p)
+    let said = plain(all_rows(c, look()))
+    assert said.contains("── Compaction ──") && said.contains("── ✗ Compaction ──") && said.contains("   Context too large\n") && said.contains("   Compaction ─")
+}
+
+test "a link shows where it leads" {
+    assert plain(drawn("Then open [the docs](https://example.com/docs/setup).", 80, 0)) == "Then open the docs (https://example.com/docs/setup).\n"
+    assert plain(drawn("[https://a.b](https://a.b) <https://c.d> [![pic](p.png) x](/y)", 80, 0)) == "https://a.b https://c.d pic x (/y)\n"
+    let l = drawn("[**a** b](/c) d", 80, 0).line(0)
+    assert l.runs[l.runs.len() - 1].ink == .Body
+}
+
+priv fn up(mut a: App) { let _ = press(mut a, terminal.KEY_UP) }
+
+test "earlier prompts come back newest first, and lines are moved through before them" {
+    let a = opened()
+    for text in ["p1", "p2", "p3"] {
+        write(mut a, text)
+        let _ = press(mut a, terminal.KEY_ENTER)
+    }
+    up(mut a)
+    up(mut a)
+    assert a.input.text() == "p2"
+    let _ = press(mut a, 'c', terminal.MOD_CTRL)
+    up(mut a)
+    assert a.input.text() == "p3"
+    let _ = press(mut a, 'c', terminal.MOD_CTRL)
+    a.input.set_text("first\nsecond")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    up(mut a)
+    assert a.input.text() == "first\nsecond" && a.input.caret() == 0
+    // One that was changed stays, whichever way the keys go.
+    write(mut a, "!")
+    for _ in 0..3 { up(mut a) }
+    assert a.input.text() == "!first\nsecond"
+    let _ = press(mut a, 'c', terminal.MOD_CTRL)
+    up(mut a)
+    up(mut a)
+    assert a.input.text() == "p3"
+}
+
+test "a session deleted elsewhere is left" {
+    let a = opened()
+    let _ = event(mut a, "session.deleted", r#"{"sessionID":"ses_2"}"#)
+    assert a.chat.sid == "ses_1"
+    let _ = event(mut a, "session.deleted", r#"{"sessionID":"ses_1"}"#)
+    assert a.chat.sid.is_empty()
+    assert screen(mut a, 100, 30).contains("This session was deleted")
+}
+
+test "a menu keeps its place when its list is refreshed" {
+    let a = ready()
+    a.show(.Sessions)
+    let _ = a.on(sessions_reply(r#"{"data":[{"id":"ses_a","title":"A"},{"id":"ses_b","title":"B"}]}"#))
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = a.on(sessions_reply(r#"{"data":[{"id":"ses_n","title":"N"},{"id":"ses_a","title":"A"},{"id":"ses_b","title":"B"}]}"#))
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.chat.sid == "ses_b"
+    // A click carries the entry too, wherever it has moved since.
+    a.show(.Sessions)
+    let _ = a.on(listed(.Sessions, r#"{"data":[{"id":"ses_b","title":"B"},{"id":"ses_a","title":"A"}]}"#))
+    let _ = a.on(.Pick { key: "ses_a" })
+    assert a.chat.sid == "ses_a"
+    // A menu opened before its list was there fills up.
+    let b = App.new("/w", "")
+    b.show(.Agents)
+    assert b.items.is_empty()
+    let _ = b.on(listed(.Agents, r#"{"data":[{"id":"build","name":"Build"}]}"#))
+    assert b.items.len() == 1
+    // Typing goes back to the best match.
+    b.at = 0
+    write(mut b, "b")
+    assert b.at == 0
+}
+
+test "only the home directory itself becomes a tilde" {
+    assert App.new("/home/me/work", "/home/me").place == "~/work"
+    assert App.new("/home/me", "/home/me").place == "~"
+    assert App.new("/home/meg/work", "/home/me").place == "/home/meg/work"
+}
+
+test "a burst of changes to a list asks for it twice at most" {
+    let a = ready()
+    for _ in 0..300 { let _ = a.on(.Event { json: r#"{"type":"model.updated","data":{}}"# }) }
+    assert a.outbox.len() == 1
+    a.outbox.clear()
+    let _ = a.on(listed(.Models, r#"{"data":[]}"#))
+    assert a.outbox.len() == 1
+    a.outbox.clear()
+    let _ = a.on(.Reply { tag: .Models, status: 0, body: "connection refused" })
+    assert a.outbox.is_empty()
+    let _ = a.on(.Event { json: r#"{"type":"model.updated","data":{}}"# })
+    assert a.outbox.len() == 1
+}
+
+test "any number of requests can wait without holding up the screen" {
+    let reads = std.sync.Channel.unbounded<Req>()
+    let writes = std.sync.Channel.unbounded<Req>()
+    let a = opened()
+    for _ in 0..2000 { a.send_model() }
+    post(mut a.outbox, true, reads, writes)
+    assert std.sync.Channel.into_vec(move writes).len() == 2000
+    assert std.sync.Channel.into_vec(move reads).is_empty()
+}
+
+test "a patch with odd lines in it is still drawn" {
+    let rows = Page.new()
+    diff_lines(Patch { file: "a.ts", patch: "@@ -1 +1 @@\n-a\n+b\n… 40 more lines\né\nok", added: 1, removed: 1 }, 80, 0, mut rows)
+    let got = plain(rows)
+    assert got.contains("1 + b")
+    assert got.contains("… 40 more lines")
+    assert got.contains("     é\n     ok")
+}
+
+test "an answer that makes no sense is reported, not waited for" {
+    for body in ["", "<html>", r#"{"ok":true}"#, r#"{"data":{}}"#] {
+        let a = ready()
+        write(mut a, "precious")
+        let _ = press(mut a, terminal.KEY_ENTER)
+        a.outbox.clear()
+        let _ = a.on(.Reply { tag: .Created, status: 200, body: body.clone() })
+        assert !a.busy()
+        assert a.input.text() == "precious"
+        assert !a.told_last().is_empty()
+        assert a.outbox.is_empty()
+    }
+    let b = opened()
+    let _ = b.on(.Reply { tag: .Done, status: 200, body: "" })
+    let _ = b.on(.Reply { tag: .Switched, status: 204, body: "" })
+    assert b.told_last().is_empty()
+}
+
+test "a prompt whose session could not be created goes before what was typed since" {
+    let a = ready()
+    write(mut a, "first")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    write(mut a, "a long second thought")
+    let _ = a.on(.Reply { tag: .Created, status: 500, body: "no" })
+    assert a.input.text() == "first\n\na long second thought"
+}
+
+test "quitting right after enter still sends the prompt" {
+    provide { std.sys.Host } {
+        let reads = std.sync.Channel.unbounded<Req>()
+        let writes = std.sync.Channel.unbounded<Req>()
+        let inbox = std.sync.Channel.unbounded<Msg>()
+        let a = ready()
+        write(mut a, "last words")
+        let _ = press(mut a, terminal.KEY_ENTER)
+        post(mut a.outbox, true, reads, writes)
+        let _ = inbox.send(.Reply { tag: .Created, status: 200, body: r#"{"data":{"id":"ses_1"}}"# })
+        let _ = inbox.send(.Reply { tag: .Sent, status: 200, body: "{}", about: "last words" })
+        assert finish(mut a, inbox, { mut x => post(mut x, true, reads, writes) }, 50_000_000).is_empty()
+        // Nobody answers this time.
+        write(mut a, "unheard")
+        let _ = press(mut a, terminal.KEY_ENTER)
+        post(mut a.outbox, true, reads, writes)
+        assert finish(mut a, inbox, { mut x => post(mut x, true, reads, writes) }, 50_000_000) == ["unheard"]
+        // And here the server refuses.
+        let b = opened()
+        write(mut b, "refused")
+        let _ = press(mut b, terminal.KEY_ENTER)
+        let _ = inbox.send(.Reply { tag: .Sent, status: 400, body: r#"{"message":"No credit"}"#, about: "refused" })
+        assert finish(mut b, inbox, { mut x => post(mut x, true, reads, writes) }, 50_000_000) == ["refused"]
+        assert b.told_last() == "No credit"
+        let out = std.sync.Channel.into_vec(move writes)
+        assert out.len() == 4
+        assert out[1].body == "{\"text\":\"last words\"}"
+        std.sync.Channel.release(move inbox)
+        std.sync.Channel.release(move reads)
+    }
+}
+
+test "what works goes on with its agent and model, and the next prompt takes those chosen meanwhile" {
+    let a = running()
+    a.models = [Model { id: "m1", provider: "p", name: "One", limit: 0 }, Model { id: "m2", provider: "p", name: "Two", limit: 0 }]
+    let _ = press(mut a, terminal.KEY_TAB, terminal.MOD_SHIFT)
+    a.go_to_model("p", "m2")
+    assert a.outbox.is_empty() && a.chat.agent == "plan" && a.chat.model == "m2"
+    // The next step says what it uses, and that is what stands under its answer.
+    let _ = event(mut a, "session.step.started", r#"{"sessionID":"ses_1","assistantMessageID":"a7","agent":"build","model":{"id":"m1","providerID":"p"}}"#)
+    let last = a.chat.messages[a.chat.find("a7") ?? 0]
+    assert last.agent == "build" && last.model == "m1" && a.chat.agent == "plan" && a.chat.model == "m2"
+    // It is still chosen after a look at another session.
+    a.visit("ses_9")
+    assert a.outbox.all({ r => r.method == .Get })
+    a.visit("ses_1")
+    let _ = a.on(.Reply { tag: .Session, status: 200, about: "ses_1", body: r#"{"data":{"id":"ses_1","title":"T","agent":"build","model":{"id":"m1","providerID":"p"},"time":{"busy":1,"idle":2}}}"# })
+    assert a.chat.agent == "plan" && a.chat.model == "m2"
+    a.outbox.clear()
+    write(mut a, "next")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert [r.path.clone() for r in a.outbox] == ["/api/session/ses_1/agent", "/api/session/ses_1/model", "/api/session/ses_1/prompt"]
+    a.outbox.clear()
+    write(mut a, "and on")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert [r.path.clone() for r in a.outbox] == ["/api/session/ses_1/prompt"]
+}
+
+test "the conversation says when it goes on with another agent, model or folder" {
+    let a = opened()
+    a.models = [Model { id: "m2", provider: "p", name: "Model Two", limit: 0 }]
+    let _ = a.on(.Event { json: r#"{"id":"evt_1","type":"session.agent.selected","created":5,"data":{"sessionID":"ses_1","agent":"plan","previous":"build"}}"# })
+    let _ = a.on(.Event { json: r#"{"id":"evt_2","type":"session.model.selected","created":5,"data":{"sessionID":"ses_1","model":{"id":"m2","providerID":"p","variant":"high"},"previous":{"id":"m1","providerID":"p"}}}"# })
+    let _ = a.on(.Event { json: r#"{"id":"evt_3","type":"session.model.selected","created":5,"data":{"sessionID":"ses_1","model":{"id":"m2","providerID":"p"},"previous":{"id":"m2","providerID":"p","variant":"high"}}}"# })
+    let _ = a.on(.Event { json: r#"{"id":"evt_4","type":"session.agent.selected","created":5,"data":{"sessionID":"ses_1","agent":"plan","previous":"plan"}}"# })
+    let _ = a.on(.Event { json: r#"{"id":"evt_5","type":"session.moved","created":5,"data":{"sessionID":"ses_1","location":{"directory":"/p/sub"}}}"# })
+    let s = screen(mut a, 100, 50)
+    for said in ["     Switched agent from Build to Plan", "     Switched model to Model Two (high)", "     Switched variant to default", "     ↳ Moved to /p/sub"] { assert s.contains(said) }
+    assert s.count("Switched agent") == 1 && a.chat.agent == "plan" && a.chat.variant == ""
+}

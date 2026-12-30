@@ -1,0 +1,23 @@
+# The built program, and what a release is made of
+/ocb
+/release/
+
+# Blood's own files
+.blood/
+*.o
+*.obj
+*.lib
+*.exp
+*.exe
+*.dll
+*.pdb
+*.dSYM/
+
+# Temporary files
+__pycache__/
+*.pyc
+*.log
+*.tmp
+*.swp
+*~
+.DS_Store

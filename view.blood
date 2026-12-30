@@ -1,0 +1,323 @@
+namespace ocb
+
+const SPINNER: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+// OpenCode's wordmark. `_`, `^` and `~` stand for its shaded cells.
+const LOGO_LEFT: [str; 4] = ["                   ", "█▀▀█ █▀▀█ █▀▀█ █▀▀▄", "█__█ █__█ █^^^ █__█", "▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀~~▀"]
+const LOGO_RIGHT: [str; 4] = ["             ▄     ", "█▀▀▀ █▀▀█ █▀▀█ █▀▀█", "█___ █__█ █__█ █^^^", "▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀"]
+
+fn cells(n: u64) -> tui.Sizing { .Fixed { cells: std.num.min(n, 65535).to_u16() } }
+
+fn spinner(a: App) -> str { SPINNER[a.spin % 10] }
+
+/// Draws the whole screen.
+pub fn draw(mut a: App, mut v: tui.View<Msg>) {
+    let (whole, rows) = (v.width().to_u64(), v.height().to_u64())
+    a.tabs.rail.cols = a.rail_cols(whole)
+    if a.tabs.rail.cols == 0 { draw_beside(mut a, whole, rows, mut v) } else {
+        v.row(tui.Box { width: .Fill, height: .Fill, background: a.colors.page }) { mut v =>
+            a.draw_rail(rows, mut v)
+            draw_beside(mut a, whole - a.tabs.rail.cols, rows, mut v)
+        }
+    }
+    // A list covers what is told, as in OpenCode. Over a box that waits for a yes or a key it says what went wrong.
+    let sp = Space { cols: whole - a.tabs.rail.cols, rows, chat: 0 }
+    if a.menu.is_list() { a.draw_toasts(sp, mut v); draw_dialog(mut a, whole, rows, mut v) } else { a.part_page(whole, rows, mut v); a.draw_toasts(sp, mut v) }
+}
+
+/// Draws everything but the tabs down the side, and boxes.
+priv fn draw_beside(mut a: App, cols: u64, rows: u64, mut v: tui.View<Msg>) {
+    let sp = a.space(cols, rows)
+    a.read.cols = cols
+    // Only a conversation that is drawn has a place.
+    a.read.window = Window {}
+    a.board.up = false
+    a.read.dock = 0
+    a.read.links.clear()
+    a.compose.lies = .None
+    if a.menu == .Stats { a.draw_stats(cols, rows, mut v); a.draw_toasts(sp, mut v); return }
+    v.col(tui.Box { width: .Fill, height: .Fill, background: a.colors.page }) { mut v =>
+        if a.chat.sid.is_empty() && sp.panel > 0 { a.draw_panel(sp, mut v) } else if a.chat.sid.is_empty() && !a.starting() { draw_home(mut a, sp, mut v) } else {
+            if sp.strip > 0 { v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 } }) { mut v => a.draw_tabs(cols, mut v) } }
+            if sp.chat == cols { draw_chat(mut a, sp, mut v) } else {
+                v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+                    if sp.chat > 0 { v.col(tui.Box { width: cells(sp.chat), height: .Fill }) { mut v => draw_chat(mut a, sp, mut v) } }
+                    if sp.panel > 0 { v.col(tui.Box { width: cells(sp.panel), height: .Fill }) { mut v => a.draw_panel(sp, mut v) } }
+                    if sp.side > 0 { v.col(tui.Box { width: cells(sp.side), height: .Fill }) { mut v => a.draw_side(sp, mut v) } }
+                }
+            }
+        }
+    }
+    if sp.over { a.draw_side_over(sp, mut v) }
+}
+
+fn draw_logo_half(line: str, fg: tui.Color, bg: tui.Color, bold: bool, mut v: tui.View<Msg>) {
+    for c in line.chars() {
+        if c == '_' { v.span(" ", .{ background: bg }) }
+        else if c == '^' { v.span("▀", .{ foreground: fg, background: bg, bold }) }
+        else if c == '~' { v.span("▀", .{ foreground: bg, bold }) }
+        else { v.span(std.text.from_scalar(c), .{ foreground: fg, bold }) }
+    }
+}
+
+/// The word under the wordmark, flush with its right edge and filling with colour as it goes.
+fn draw_blood(p: Palette, mut v: tui.View<Msg>) {
+    let word = "blood"
+    // As wide as the wordmark, with a space between the letters.
+    let lead = width_of(LOGO_LEFT[0]) + 1 + width_of(LOGO_RIGHT[0]) - (2 * word.len() - 1)
+    v.rich(.{}) { mut v =>
+        v.span(std.text.repeat(" ", lead), .{})
+        for i in 0..word.len() {
+            if i > 0 { v.span(" ", .{}) }
+            v.span(word[i..i + 1], .{ foreground: p.blood[i], bold: true })
+        }
+    }
+}
+
+fn draw_home(mut a: App, sp: Space, mut v: tui.View<Msg>) {
+    let (cols, rows, strip) = (sp.cols, sp.rows, sp.strip)
+    let wide = std.num.min(75, if cols > 4 { cols - 4 } else { cols })
+    a.room = text_room(wide)
+    let input_rows = prompt_rows(mut a, wide, rows)
+    let menu_rows = menu_height(a, rows, input_rows + 6 + strip)
+    let logo = cols >= 44 && rows >= 14
+    let head: u64 = if logo { 6 } else { 0 }
+    // The prompt stays put when the slash menu opens above it.
+    let top = if rows > head + input_rows + 5 { (rows - head - input_rows - 5) * 2 / 5 } else { 0 }
+    let above = top + head
+    a.prompt_lies((cols - wide) / 2 + 3, std.num.max(above, if menu_rows > 0 { menu_rows + strip } else { 0 }) + 1)
+    v.col(tui.Box { width: .Fill, height: .Fill, align: .Center }) { mut v =>
+        if strip > 0 { v.row(tui.Box { width: .Fill }) { mut v => a.draw_tabs(cols, mut v) } }
+        if menu_rows > 0 {
+            v.spacer(.Hug, cells(if above > menu_rows + strip { above - menu_rows - strip } else { 0 }))
+            draw_slash(a, wide, menu_rows, mut v)
+        } else {
+            v.spacer(.Hug, cells(top - std.num.min(top, strip)))
+            if logo {
+                for i in 0u64..4 {
+                    v.rich(.{}) { mut v =>
+                        draw_logo_half(LOGO_LEFT[i], a.colors.logo_dim, a.colors.logo_dim_shade, false, mut v)
+                        v.span(" ", .{})
+                        draw_logo_half(LOGO_RIGHT[i], a.colors.logo_bright, a.colors.logo_bright_shade, true, mut v)
+                    }
+                }
+                draw_blood(a.colors, mut v)
+                v.spacer(.Hug, .Fixed { cells: 1 })
+            }
+        }
+        draw_prompt(a, wide, input_rows, "Ask anything… \"What is the tech stack of this project?\"", mut v)
+        draw_status(a, wide, mut v)
+        v.spacer(.Hug, .Fill)
+        v.row(tui.Box { width: .Fill, padding: .x(2) }) { mut v =>
+            v.text(a.notice, .{ foreground: a.colors.ink(.Warn) })
+        }
+    }
+}
+
+/// What stands behind a stretch of a row.
+priv fn App.shade(a: App, s: Shade, behind: tui.Color) -> tui.Color {
+    match s { .Row => behind, .Added => a.colors.added_ground, .Removed => a.colors.removed_ground, .Badge => a.colors.ink(.Accent), .Deep => a.colors.raised }
+}
+
+/// What stands at the left of a row: a sign, its colour, what the row stands on, and in which column.
+fn App.margin(a: App, l: Line) -> (str, tui.Color, tui.Color, u64) {
+    let p = a.colors
+    match l.edge {
+        .None => ("", p.muted, p.ground(l.ground), l.indent),
+        .Said => ("┃", p.ink(.Primary), p.panel, 0),
+        .Waits => ("┃", p.muted, p.panel, 0),
+        .Undone => ("┃", p.panel, p.panel, 0),
+        // In the colour of the page, unless only the terminal knows that.
+        .Block => (if p.page.is_default() { " " } else { "┃" }, p.page, p.panel, 0),
+        .Thought => ("┃", p.raised, p.page, LEFT),
+    }
+}
+
+/// Draws a row with something beside or behind it.
+fn draw_line(a: App, l: Line, width: u64, mut v: tui.View<Msg>) {
+    let p = a.colors
+    let (sign, ink, behind, at) = a.margin(l)
+    v.row(tui.Box { width: cells(width), height: .Fixed { cells: 1 } }) { mut v =>
+        if at > 0 { v.spacer(cells(at), .Hug) }
+        if !sign.is_empty() { v.text(sign, .{ foreground: ink, background: if l.edge is .Undone { p.page } else { behind } }) }
+        v.rich(.{ width: .Fill, height: .Fixed { cells: 1 }, background: behind }) { mut v =>
+            draw_runs_on(a, l, l.indent - std.num.min(l.indent, at + (if sign.is_empty() { 0 } else { 1 })), behind, mut v)
+        }
+    }
+}
+
+/// Adds a line's text to the open rich text.
+fn draw_runs_on(a: App, l: Line, pad: u64, behind: tui.Color, mut v: tui.View<Msg>) { a.each_span(l, pad, behind) { text, from, to, style => v.span(text[from..to], style) } }
+
+/// What stands before each row of a quote.
+const QUOTE_BAR: str = "│"
+
+/// Hands on a line's text piece by piece, each as a stretch of a text, and how it looks.
+fn App.each_span(a: App, l: Line, pad: u64, behind: tui.Color, put: (str, u64, u64, tui.Style) -> ()) {
+    if pad > 0 {
+        let blanks = std.text.repeat(" ", pad)
+        let at = l.indent - std.num.min(pad, l.indent)
+        if l.bars != 0 {
+            for x in at..std.num.min(l.indent, MOST_BARS) {
+                if l.bars >> x.to_u32() & 1 == 0 { continue }
+                if x > at { put(blanks, 0, x - at, .{}) }
+                put(QUOTE_BAR, 0, QUOTE_BAR.len(), .{ foreground: a.colors.ink(.Muted) })
+                at = x + 1
+            }
+        }
+        if l.indent > at { put(blanks, 0, l.indent - at, .{}) }
+    }
+    let near = !l.toggles.is_empty() && l.toggles == a.read.over
+    let turns = l.spin
+    let done: u64 = 0
+    for r in l.runs {
+        let from = std.num.max(r.start, done)
+        done = whole_until(l.text, r.end)
+        if turns && !r.drawn {
+            let sign = spinner(a)
+            put(sign, 0, sign.len(), .{ foreground: a.colors.ink(if near { .Base } else { r.ink }) })
+            // The spinner stands in for the one-column sign that the row starts with.
+            from += std.text.decode_char(l.text, from).len
+            turns = false
+        }
+        if from >= done { continue }
+        let ink = if r.shade == .Badge { a.colors.panel } else { a.colors.ink(if near && r.ink == .Muted && l.edge == .None { .Base } else { r.ink }) }
+        put(l.text, from, done, .{ foreground: ink, background: if r.shade == .Row { tui.Color {} } else { a.shade(r.shade, behind) }, bold: r.bold, italic: r.italic, strike: r.strike, underline: r.link > 0 })
+    }
+}
+
+/// Where a stretch that ends at `at` has to end so that no letter is taken apart: an accent can have a style of its own.
+priv fn whole_until(s: str, at: u64) -> u64 {
+    if at == 0 || at >= s.len() || s.byte(at) < 0x80 || (s.byte(at) == 0xe2 && s.byte(at + 1) >= 0x90) { return at }
+    std.num.max(at, std.text.cluster_bounded(s, s.floor_char_boundary(at - 1), s.len()).end)
+}
+
+/// Adds a line's text to the open rich text of a box.
+fn draw_runs(a: App, l: Line, pad: u64, mut v: tui.View<Msg>) { draw_runs_on(a, l, pad, a.colors.panel, mut v) }
+
+/// Draws rows `from..end` of the conversation, and notes where links are on the screen.
+fn draw_rows(mut a: App, from: u64, end: u64, wide: u64, mut v: tui.View<Msg>) {
+    let i = from
+    a.read.links.clear()
+    // One line for all of them, so that its list of runs is made only once.
+    let l = Line {}
+    while i < end {
+        // One piece of text for a run of plain rows is much less work than a box for each.
+        let n = a.rows.plain(i, end)
+        if n > 0 {
+            v.rich(.{ width: .Fill, height: cells(n), background: a.colors.page }) { mut v =>
+                for k in i..i + n {
+                    a.rows.read(k, mut l)
+                    if k > i { v.span("\n", .{}) }
+                    a.note_links(l, k)
+                    draw_runs_on(a, l, l.indent, a.colors.page, mut v)
+                }
+            }
+            i += n
+            continue
+        }
+        a.rows.read(i, mut l)
+        a.note_links(l, i)
+        draw_line(a, l, wide, mut v)
+        i += 1
+    }
+}
+
+/// Notes the links on row `i`.
+fn App.note_links(mut a: App, l: Line, i: u64) {
+    for r in l.runs {
+        if r.link == 0 { continue }
+        let w = a.read.window
+        let x = w.x + l.indent + width_of(l.text[..r.start])
+        a.read.links.push(LinkSpot { x, y: w.y + i - w.from, cols: width_of(l.text[r.start..r.end]), url: a.rows.link_at(i, r.link) })
+    }
+}
+
+/// Draws the conversation and the prompt in the columns they have, below the tabs.
+fn draw_chat(mut a: App, sp: Space, mut v: tui.View<Msg>) {
+    let pad: u64 = if sp.chat > 44 { 2 } else if sp.chat > 4 { 1 } else { 0 }
+    let wide = sp.chat - 2 * pad
+    let rows = sp.rows - sp.strip
+    a.room = text_room(wide)
+    let front = a.front()
+    let boxed: Vec<BoxRow> = match front { .Ask { at } => ask_rows(mut a, at, wide, rows), .Form { at } => form_rows(mut a, at, wide, rows), .Prompt => [] }
+    let color = a.colors.ink(if front is .Ask { at: _ } { .Warn } else { .Primary })
+    let side = tui.Insets { left: pad.to_u8(), right: pad.to_u8() }
+    if front != .Prompt && is_low(sp.rows) {
+        a.rows.room = 0
+        v.col(tui.Box { width: .Fill, height: .Fill, padding: side }) { mut v =>
+            // The keys go to the slash menu while it is open.
+            if a.menu.is_inline() { draw_slash(a, wide, std.num.min(rows, a.items.len()), mut v) } else { draw_box(a, boxed, wide, true, color, mut v) }
+        }
+        return
+    }
+    // With tabs the title stands there.
+    let head: u64 = if sp.strip == 0 && a.tabs.rail.cols == 0 { 1 } else { 0 }
+    let foot: u64 = if sp.rows >= AIRY_ROWS { 1 } else { 0 }
+    let input_rows = prompt_rows(mut a, wide, sp.rows)
+    let dock: u64 = if front == .Prompt && rows > input_rows + 16 && a.waiting_prompts().len() > 0 { 4 } else { 0 }
+    let below = (if front == .Prompt { input_rows + 6 } else { height_of(boxed) + 2 }) + foot + dock
+    let menu_rows = menu_height(a, rows, below + 3)
+    // What is being typed must stay on the screen. In a low window with a list the conversation makes way for it.
+    let room = if rows > below + menu_rows + head { rows - below - menu_rows - head } else if menu_rows > 0 { 0 } else { 1 }
+    let bar = a.bar_cols(wide)
+    let total = a.lay_out(wide - bar)
+    let from = a.top_row(total, std.num.max(room, 1))
+    let end = std.num.min(from + room, total)
+    a.rows.at_top = from == 0
+    a.read.dock = if dock > 0 { sp.strip + head + room + menu_rows + 1 } else { 0 }
+    a.read.window = Window { x: pad, y: sp.strip + head, cols: wide - bar, rows: room, from, total, bar: bar > 0 }
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: side }) { mut v =>
+        if head > 0 {
+            v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 1 }) { mut v =>
+                v.text(if a.busy() { spinner(a) } else { "•" }, .{ foreground: a.colors.ink(.Primary), bold: true })
+                v.text(tidy(if a.chat.title.is_empty() { "New session" } else { a.chat.title }), .{ foreground: a.colors.ink(.Base), bold: true, width: .Fill })
+            }
+        }
+        let boarded = a.goes_on_board(sp)
+        if bar == 0 { v.col(tui.Box { width: .Fill, height: cells(room) }) { mut v => if !boarded { draw_rows(mut a, from, end, wide, mut v) } } } else {
+            v.row(tui.Box { width: .Fill, height: cells(room), gap: 2 }) { mut v =>
+                v.col(tui.Box { width: cells(wide - bar), height: .Fill }) { mut v => if !boarded { draw_rows(mut a, from, end, wide - bar, mut v) } }
+                a.draw_bar(a.read.window, mut v)
+            }
+        }
+        if menu_rows > 0 { draw_slash(a, wide, menu_rows, mut v) }
+        if front != .Prompt { draw_box(a, boxed, wide, false, color, mut v) } else {
+            // Why there is no connection stands where the way back to the newest row does.
+            v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 2 }) { mut v =>
+                v.text(a.notice, .{ foreground: a.colors.ink(.Warn), width: .Fill })
+                if a.up > 0 { v.text(a.jump_words(), .{ foreground: a.colors.ink(if a.read.over == JUMP { .Base } else { .Muted }) }) }
+            }
+            if dock > 0 { a.draw_dock(wide, mut v) }
+            draw_prompt(a, wide, input_rows, "", mut v)
+            draw_status(a, wide, mut v)
+        }
+    }
+    a.prompt_lies(pad + 3, if sp.rows > input_rows + 4 + foot { sp.rows - input_rows - 4 - foot } else { 0 })
+}
+
+/// From so many rows on there is one left free at the bottom, as in OpenCode.
+priv const AIRY_ROWS: u64 = 20
+/// What a click on the way back to the newest row is called.
+pub const JUMP: str = "jump"
+
+/// The way back to the newest row. A test also wants to know how far that is.
+fn App.jump_words(a: App) -> str { if a.read.counts { "Jump to latest ↓ ${a.up}" } else { "Jump to latest ↓" } }
+
+/// How many prompts wait, and what the first of them says.
+priv fn App.draw_dock(a: App, wide: u64, mut v: tui.View<Msg>) {
+    let first = ""
+    for m in a.chat.messages { if m.queued && m.later && first.is_empty() { first = tidy(m.text) } }
+    let p = a.colors
+    for i in 0u64..3 {
+        barred(wide, p.muted, p.panel, mut v) { mut v =>
+            if i != 1 { return }
+            v.rich(.{ width: .Fill, height: .Fixed { cells: 1 }, background: p.panel }) { mut v =>
+                let count = "${a.waiting_prompts().len()} queued"
+                v.span(count, .{ foreground: p.ink(.Base) })
+                v.span(fit(" · $first", if wide > count.len() + 5 { wide - count.len() - 5 } else { 1 }), .{ foreground: p.ink(.Muted) })
+            }
+        }
+    }
+    v.spacer(.Hug, .Fixed { cells: 1 })
+}

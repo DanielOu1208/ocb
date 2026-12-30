@@ -1,0 +1,96 @@
+namespace ocb
+
+test "every command is there once, and can be told apart" {
+    let (ids, slashes): (Vec<str>, Vec<str>) = ([], [])
+    for i in 0..COMMANDS.len() {
+        assert !ids.contains(COMMANDS[i].id) && !COMMANDS[i].title.is_empty() && !COMMANDS[i].group.is_empty()
+        ids.push(COMMANDS[i].id.clone())
+        for n in "${COMMANDS[i].slash} ${COMMANDS[i].aliases}".split(" ") { if !n.is_empty() { assert !slashes.contains(n); slashes.push(n.clone()) } }
+        assert slash_command(COMMANDS[i].slash) == (if COMMANDS[i].slash.is_empty() { .None } else { .Some(i) })
+    }
+    // All of them can be read, and nothing is wrong with the usual keys.
+    let (m, wrong) = Keymap.new(.Null)
+    assert wrong.is_empty() && m.shown("session.new") == ["ctrl+x n"] && m.shown("app.exit") == ["ctrl+c", "ctrl+d", "ctrl+x q"] && m.shown("session.child.first") == ["↓"] && m.shown("help.show").is_empty()
+    assert command_at("session.tab.select.10").is_some() && command_at("leader").is_none()
+}
+
+test "keys of one's own take the place of the usual ones, and mistakes are told" {
+    let own = std.json.Value.parse(r#"{"leader":"ctrl+a","session.new":["f5",{"key":"alt+shift+n"}],"session.list":false,"model.list":7,"nope":"x","agent.list":"ctrl+nokey"}"#)?
+    let (m, wrong) = Keymap.new(own)
+    assert m.shown("session.new") == ["f5", "alt+shift+n"] && m.shown("session.list").is_empty() && m.shown("model.list") == ["ctrl+a m"]
+    assert wrong.len() == 3 && std.text.join(wrong, "\n").contains("Unrecognized keybind: nope") && std.text.join(wrong, "\n").contains("Invalid keybind \"agent.list\": ctrl+nokey")
+}
+
+test "the nearest command that is ready gets the key" {
+    let a = opened()
+    let d = Stroke { code: 'd', mods: terminal.MOD_CTRL }
+    assert a.press('d', d.mods) == .Runs { id: "app.exit" }
+    write(mut a, "ab")
+    assert a.press('d', d.mods) == .Runs { id: "input.delete" }
+    assert a.press(terminal.KEY_UP, 0) == .Runs { id: "prompt.history.previous" } && a.press(terminal.KEY_LEFT, 0) == .Runs { id: "input.move.left" }
+    assert a.press('c', terminal.MOD_CTRL) == .Runs { id: "prompt.clear" }
+    a.fill_input("")
+    assert a.press(terminal.KEY_DOWN, 0) == .Runs { id: "session.child.first" } && a.press('b', terminal.MOD_CTRL) == .Runs { id: "input.move.left" }
+    assert a.press('x', 0) == .Nothing && a.press(terminal.KEY_ESCAPE, 0) == .Nothing
+    a.chat.running = true
+    assert a.press(terminal.KEY_ESCAPE, 0) == .Runs { id: "session.interrupt" }
+    a.show(.Models)
+    assert a.press('p', terminal.MOD_CTRL) == .Runs { id: "dialog.select.prev" } && a.press('d', terminal.MOD_CTRL) == .Nothing
+}
+
+test "after the leader nothing is typed, and Escape and Backspace take it back" {
+    let a = opened()
+    assert a.press('x', terminal.MOD_CTRL) == .Waits && a.press('n', 0) == .Runs { id: "session.new" }
+    for (code, then) in [(122u32, Press.Nothing), (terminal.KEY_ESCAPE, .Nothing), (terminal.KEY_BACKSPACE, .Nothing)] {
+        assert a.press('x', terminal.MOD_CTRL) == .Waits && a.press(code, 0) == .Eaten && a.press('n', 0) == then
+    }
+    // Nothing that is not ready runs, whether by its key or by its name.
+    assert !a.ready("session.media.view") && a.press('x', terminal.MOD_CTRL) == .Waits && a.press('i', 0) == .Eaten
+    assert a.run_command("session.media.view") == .None && a.run_slash("/nonsense").is_none()
+}
+
+test "the list of commands has groups, keys and what is suggested on top" {
+    let a = opened()
+    let _ = press(mut a, 'p', terminal.MOD_CTRL)
+    assert a.menu == .Commands && a.items[0].group == "Suggested" && a.items.any({ i => i.key == "session.new" && i.group == "Session" && i.end == "ctrl+x n" })
+    let s = screen(mut a, 100, 40)
+    assert s.contains("Suggested") && s.contains("New session") && s.contains("ctrl+x n")
+    write(mut a, "exit")
+    assert a.items[0].key == "app.exit" && a.items.len() == 1
+    assert press(mut a, terminal.KEY_ENTER) == .Quit
+}
+
+test "a slash finds a command by its other names, and shows the one that fits" {
+    let a = opened()
+    write(mut a, "/resu")
+    assert a.menu == .Slash && a.items[0].label == "/resume" && a.items[0].key == "session.list"
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .Sessions && a.input.is_empty()
+}
+
+test "what a part asks comes back to it, and to nobody else" {
+    let a = opened()
+    a.outbox.clear()
+    a.ask_part(.Past, .Post, "/api/session/ses_1/fork", "{}", "nothing", "msg_1\nmore")
+    assert a.outbox.len() == 1 && a.outbox[0].tag == .Area && a.outbox[0].about == "Area.Past\nnothing\nmsg_1\nmore"
+    let _ = a.on(.Reply { tag: .Area, status: 409, body: "{\"message\":\"It works\"}", about: a.outbox[0].about.clone() })
+    assert a.told_last().is_empty() && a.owed.is_empty()
+    assert why_of("{\"message\":\"It works\"}") == "It works" && why_of("plain") == "plain"
+}
+
+test "a box that asks for one text needs no keys of its own" {
+    let a = opened()
+    a.show(.Rename)
+    write(mut a, "a new name")
+    assert a.menu == .Rename && a.filter.text() == "a new name" && a.input.is_empty()
+    paste(mut a, " more")
+    assert a.filter.text() == "a new name more"
+    for _ in 0..6 { let _ = press(mut a, terminal.KEY_BACKSPACE) }
+    assert a.filter.text() == "a new nam" && a.press(terminal.KEY_ENTER, 0) == .Runs { id: "dialog.prompt.submit" }
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .None
+    a.show(.Rename)
+    assert a.filter.is_empty()
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.menu == .None && screen(mut a, 80, 24).contains("Earlier reply")
+}

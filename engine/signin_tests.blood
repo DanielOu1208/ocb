@@ -1,0 +1,167 @@
+namespace engine
+
+test "the secret of a try is proven by its hash, as RFC 7636 has it" {
+    provide { std.sys.Host } {
+        assert Pkce.of("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").challenge == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        let (a, b) = (Pkce.new()?, Pkce.new()?)
+        assert a.verifier.len() == 43 && a.verifier != b.verifier && a.challenge != a.verifier && ocb.encoded(a.verifier) == a.verifier
+        assert with_query("https://a.example/x?y=1", [("redirect_uri", "http://127.0.0.1:1/c"), ("scope", "a b&c")]) == "https://a.example/x?y=1&redirect_uri=http%3A//127.0.0.1%3A1/c&scope=a%20b%26c"
+    }
+}
+
+priv fn asked_for(target: str, host: str) -> str { "GET $target HTTP/1.1\r\nHost: $host\r\nAccept: */*\r\n\r\n" }
+
+priv const HOST: str = "127.0.0.1:4000"
+
+test "the listener takes only the browser coming back from this very sign-in" {
+    let state = "the-state"
+    let good = weigh_request(asked_for("/callback?code=c%2B1&state=the-state&iss=x", HOST), 4000, "/callback", state)
+    assert good == .Back { fields: [("code", "c+1"), ("state", "the-state"), ("iss", "x")], host: HOST }
+    // Some servers send the browser to the same place by its name.
+    assert weigh_request(asked_for("/callback?code=c&state=the-state", "localhost:4000"), 4000, "/callback", state) is .Back { host, .. } && host == "localhost:4000"
+    let taken: Vec<str> = []
+    for (target, from) in [
+        // Another page, without the state or with a wrong one.
+        ("/callback?code=evil", HOST), ("/callback?code=evil&state=guess", HOST), ("/callback?error=access_denied", HOST), ("/callback?error=x&state=guess", HOST),
+        // Two of what must be one.
+        ("/callback?code=evil&code=c&state=the-state", HOST), ("/callback?code=c&state=guess&state=the-state", HOST),
+        // Another path, and names that only lead here.
+        ("/", HOST), ("/callback/?code=c&state=the-state", HOST), ("/callback", HOST), ("//callback?code=c&state=the-state", HOST),
+        ("/callback?code=c&state=the-state", "evil.example:4000"), ("/callback?code=c&state=the-state", "127.0.0.1:4001"), ("/callback?code=c&state=the-state", "127.0.0.1"),
+    ] {
+        let seen = weigh_request(asked_for(target, from), 4000, "/callback", state)
+        if !(seen is .Stranger { .. }) { taken.push("$target from $from: $seen") }
+    }
+    assert std.text.join(taken, "\n") == ""
+    for request in [
+        "", "nonsense", "POST /callback?code=c&state=the-state HTTP/1.1\r\nHost: $HOST\r\n\r\n", "GET /callback?code=c&state=the-state HTTP/1.1\r\n\r\n",
+        "GET /callback?code=c&state=the-state HTTP/1.1\r\nHost: evil.example\r\nHost: $HOST\r\n\r\n",
+    ] { assert weigh_request(request, 4000, "/callback", state) is .Stranger { .. } }
+    assert weigh_request(asked_for("/callback?error=access_denied&state=the-state", HOST), 4000, "/callback", state) == .Refused { why: "The sign-in was declined" }
+    let told = weigh_request(asked_for("/callback?error=x&error_description=%1B%5B31mred%0A${std.text.repeat("y", 400)}&state=the-state", HOST), 4000, "/callback", state)
+    assert told is .Refused { why } && !why.contains("\u{1b}") && !why.contains("\n") && why.len() < 220
+}
+
+test "an address copied by hand passes the same checks" {
+    assert read_pasted(" http://127.0.0.1:9/callback?code=c&state=s#frag \n", "s", "r")?.code == "c"
+    assert read_pasted("http://localhost:9/callback?code=c&state=s", "s", "r")?.came_to == "http://localhost:9/callback" && read_pasted("https://evil.example/?code=c&state=s", "s", "r")?.came_to == "r"
+    for bad in ["", "code", "http://127.0.0.1:9/callback?code=c&state=t", "http://127.0.0.1:9/callback?state=s", "http://127.0.0.1:9/callback?error=access_denied&state=s"] {
+        assert (try read_pasted(bad, "s", "r")).is_err()
+    }
+}
+
+/// The two ends of a sign-in: what it says when it listens, and what the person pastes.
+@derive(Copy)
+priv struct Ends { said: view std.sync.Channel<(str, str)>, by_hand: view std.sync.Channel<str>, stop: view std.sync.Atomic<bool> }
+
+/// Signs in and gives the code and the address it came to. With a `fault` the last step fails.
+priv fn Ends.sign_in(e: Ends, ask: SignIn, fault: str) -> Result<str, SignInFault> needs { Io, std.sys.Net } {
+    let got = ""
+    let end = try sign_in(ask, e.stop, { redirect, state => let _ = e.said.send((redirect.clone(), state.clone())); .Ok(()) }, { => if e.by_hand.try_recv() is .Ok(x) { x } else { "" } }, { r =>
+        got = "${r.code} ${r.redirect}"
+        if fault.is_empty() { .Ok(()) } else { .Err(SignInFault { text: fault.clone() }) }
+    })
+    if end is .Err(why) { .Err(why.clone()) } else { .Ok(got) }
+}
+
+/// Starts a sign-in beside `browser`, which gets the address to come back to and the state.
+@inline
+priv fn with_browser(ask: SignIn, fault: str, browser: (str, str, Ends) -> ()) -> Result<str, SignInFault> needs { Io, std.sys.Net } {
+    let said = std.sync.Channel.new<(str, str)>(1)
+    defer std.sync.Channel.release(move said)
+    let by_hand = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move by_hand)
+    let stop = std.sync.Atomic.new(false)
+    let ends = Ends { said, by_hand, stop }
+    let end: Result<str, SignInFault> = .Ok("")
+    scope {
+        let work = fork { ends.sign_in(ask, fault) }
+        let (redirect, state) = said.recv() ?? ("", "")
+        browser(redirect, state, ends)
+        end = std.tasks.Task.join_ok(move work)
+    }
+    end
+}
+
+priv fn fetched(url: str) -> (u16, str) needs { Io } {
+    let (status, body) = http_fetch(HttpAsk { url: url.clone() }, 100_000, std.sync.Atomic.new(false))
+    (status, body.into_str_lossy())
+}
+
+/// What strangers are told while a connection is open that nobody uses, as browsers open them.
+priv fn knocked(redirect: str, port: u64) -> (u16, u16) needs { Io, std.sys.Net } {
+    let idle = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None) ?? return (0, 0)
+    defer std.sys.Net.close_quiet(move idle)
+    (fetched("$redirect?code=evil&state=guess").0, fetched("http://127.0.0.1:$port/favicon.ico").0)
+}
+
+test "a sign-in ends with the right answer, whatever else knocks before it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let end = with_browser(SignIn { who: "Acme <&>" }, "", { redirect, state, _ =>
+            assert redirect.starts_with("http://127.0.0.1:") && redirect.ends_with("/callback")
+            let port = std.num.parse_u64(redirect[17..redirect.len() - 9]) ?? 0
+            assert knocked(redirect, port) == (400, 404)
+            let (status, page) = fetched("$redirect?code=good&state=$state")
+            assert status == 200 && page.contains("<h1>Acme &lt;&amp;&gt; is connected to ocb</h1>") && !page.contains("good")
+        })
+        assert end is .Ok(got) && got.starts_with("good http://127.0.0.1:")
+    }
+}
+
+test "the browser is told when the sign-in failed at its end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let end = with_browser(SignIn { who: "Acme" }, "Acme refused <it>", { redirect, state, _ =>
+            let (status, page) = fetched("$redirect?code=c&state=$state")
+            assert status == 400 && page.contains("not connected") && page.contains("Acme refused &lt;it&gt;")
+        })
+        assert end is .Err(e) && e.text == "Acme refused <it>"
+    }
+}
+
+test "a port that is taken is not shared, and a pasted address ends a sign-in too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let other = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move other)
+        let port = std.sys.Net.local_port(other)?
+        let stop = std.sync.Atomic.new(false)
+        let end = try sign_in(SignIn { who: "Acme", port }, stop, { _, _ => .Ok(()) }, { => "" }, { _ => .Ok(()) })
+        assert end is .Err(e) && e.text.starts_with("Port $port on this computer is taken")
+        let moved = with_browser(SignIn { who: "Acme", port, may_move: true }, "", { redirect, state, ends =>
+            assert !redirect.contains(":$port/")
+            let _ = ends.by_hand.send("$redirect?code=c&state=$state")
+        })
+        assert moved is .Ok(got) && got.starts_with("c http")
+        let ended = with_browser(SignIn { who: "Acme" }, "", { _, _, ends => raise(ends.stop) })
+        assert ended is .Err(e) && e.text.contains("cancelled")
+    }
+}
+
+test "a token server's answer is taken or told without anything secret in it" {
+    let g = read_grant("Acme", 200, std.bytes.Bytes.from_vec(std.bytes.of_str("{\"access_token\":\"at-1\",\"refresh_token\":\"rt-1\",\"expires_in\":3600,\"scope\":\"a b\"}")), 1_000)?
+    assert g.access == "at-1" && g.refresh == "rt-1" && g.until == 3_601_000 && g.scope == "a b"
+    for (status, text, ended) in [
+        (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"code secret-1 is used\"}", true), (500, "secret-1", false), (200, "{\"access_token\":\"\"}", false), (0, "", false),
+        (200, "{\"access_token\":\"a\\r\\nX: secret-1\"}", false), (400, "{\"error\":\"secret-1 \\u001b\"}", false), (200, "{\"error\":\"slow_down\"}", false), (401, "{\"error\":{\"code\":\"refresh_token_reused\"}}", true),
+    ] {
+        let r = try read_grant("Acme", status, std.bytes.Bytes.from_vec(std.bytes.of_str(text)), 0)
+        assert r is .Err(e) && !e.text.contains("secret-1") && e.ended == ended
+    }
+}
+
+test "the address for the browser is not among what other programs can read" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("browser")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.write_text("${t.path()}/b", "#!/bin/sh\ncat > '${t.path()}/got'\necho \"$$@\" > '${t.path()}/args'\n")?
+        let fd = std.sys.Fs.open("${t.path()}/b", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o700)?
+        let env = std.sys.EnvMap.from([(TEST_BROWSER, "${t.path()}/b"), (STAND_IN_URL, "http://127.0.0.1:1")])?
+        assert open_in_browser("https://a.example/?hint=me%40x", env)
+        assert std.sys.Fs.read_text("${t.path()}/got")? == "https://a.example/?hint=me%40x" && std.sys.Fs.read_text("${t.path()}/args")? == "\n"
+        for bad in ["file:///etc/hosts", "javascript:x", "https://a.example/\" & do shell script \"x", "http://a.example/", ""] { assert !open_in_browser(bad, env) }
+        // Tests never open one.
+        assert !open_in_browser("https://a.example/", std.sys.EnvMap.empty())
+        assert !open_in_browser("https://a.example/", std.sys.EnvMap.from([(STAND_IN_URL, "http://127.0.0.1:1")])?)
+    }
+}

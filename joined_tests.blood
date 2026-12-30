@@ -1,0 +1,52 @@
+namespace ocb
+
+// What only shows when all parts of the screen are together.
+
+priv const MENUS: [Menu; 20] = [.Models, .Variants, .Sessions, .Open, .Agents, .Connect, .Commands, .Skills, .Settings, .Status, .Help, .Debug, .Timeline, .Fork, .Worktrees, .Export, .Children, .Shells, .Stash, .Rename]
+
+/// One of the things that can be on the screen when a command is looked for.
+priv fn place_for(i: u64) -> App {
+    let a = if i is 0 | 1 | 2 { chosen() } else { reading() }
+    a.own = .Some(Own.new())
+    match i {
+        0 | 3 => {},
+        1 => write(mut a, "some words"),
+        2 => { write(mut a, "!"); write(mut a, "ls") },
+        4 => { a.chat.revert = .Some(Reverted { message: "u2", files: [] }) },
+        _ => a.show(MENUS[i - 5]),
+    }
+    let _ = screen(mut a, 130, 40)
+    a
+}
+
+test "every command that is offered does something" {
+    let dead: Vec<str> = []
+    for i in 0..MENUS.len() + 5 {
+        let ready = { let a = place_for(i); [c.clone() for c in COMMANDS if a.part_ready(c.area, c.id)] }
+        for c in ready {
+            let a = place_for(i)
+            if a.part_run(c.area, c.id, "").is_none() && !dead.contains(c.id) { dead.push(c.id.clone()) }
+            let _ = screen(mut a, 130, 40)
+        }
+    }
+    assert dead == []
+}
+
+test "switches that do nothing here are named" {
+    let a = chosen()
+    a.options = Options.read(std.json.Value.parse(r#"{"session":{"scrollbar":true,"image_preview":false},"animations":true,"attention":{"sound":true}}"#)?)
+    a.show(.Project)
+    let s = screen(mut a, 100, 40)
+    assert s.contains("Not used by this program") && s.contains("animations in cli.json") && !s.contains("session.scrollbar") && s.contains("attention.sound in cli.json") && !s.contains("image_preview")
+}
+
+test "a new session starts where the settings say" {
+    for (where, dir) in [("launch", "/Users/me/demo"), ("inherit", "/Users/me/other")] {
+        let a = chosen()
+        a.options.new_location = where.clone()
+        a.chat.sid = "ses_1"
+        a.chat.dir = "/Users/me/other"
+        let _ = a.run_command("session.new")
+        assert a.chat.sid.is_empty() && a.cwd == dir && a.place == "~${dir[9..]}"
+    }
+}

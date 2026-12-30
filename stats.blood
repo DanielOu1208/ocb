@@ -1,0 +1,504 @@
+namespace ocb
+
+// Usage statistics: the calendar of steps, the card and the tables of `ocb stats`, and the page of `/stats`. The engine
+// or OpenCode's server counts. Layout and words are OpenCode's.
+
+/// A model or a tool in the tables.
+pub struct StatModel { pub name: str, pub tokens: u64, pub steps: u64, pub cost: f64 }
+/// `took` is the time that half of the calls took at most.
+pub struct StatTool { pub name: str, pub calls: u64, pub done: u64, pub failed: u64, pub took: Option<f64> }
+
+pub struct Stats {
+    /// The first and the last day, as numbers of days since 1970. Without a day the last is before the first.
+    pub first: i64 = 0
+    pub last: i64 = -1
+    pub sessions: u64 = 0
+    pub subagents: u64 = 0
+    pub prompts: u64 = 0
+    pub steps: u64 = 0
+    pub input: u64 = 0
+    pub output: u64 = 0
+    pub reasoning: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    pub cost: f64 = 0.0
+    pub active: u64 = 0
+    pub streak: u64 = 0
+    pub days: Map<str, u64> = Map.new()
+    pub models: Vec<StatModel> = []
+    /// `none`, `summary` or `detail`.
+    pub told: str = "none"
+    pub done: u64 = 0
+    pub failed: u64 = 0
+    pub open: u64 = 0
+    pub tools: Vec<StatTool> = []
+}
+
+priv fn real_at(v: std.json.Value, key: str) -> f64 { if v.get_view(key) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 } }
+
+priv fn total_at(t: std.json.Value) -> u64 {
+    let c = t.get_view("cache")
+    num_at(t, "input") + num_at(t, "output") + num_at(t, "reasoning") + (if c is .Some(x) { num_at(x, "read") + num_at(x, "write") } else { 0 })
+}
+
+/// Reads what the server says. `first` and `last` are the days of its range where the person is.
+pub fn Stats.read(v: std.json.Value, first: i64, last: i64) -> Stats {
+    let s = Stats {
+        first, last, sessions: num_at(v, "sessions"), subagents: num_at(v, "subagents"), prompts: num_at(v, "prompts"), steps: num_at(v, "steps"),
+        cost: real_at(v, "cost"), active: num_at(v, "activeDays"), streak: num_at(v, "streak"),
+    }
+    if v.get_view("tokens") is .Some(t) {
+        s.input = num_at(t, "input"); s.output = num_at(t, "output"); s.reasoning = num_at(t, "reasoning")
+        if t.get_view("cache") is .Some(c) { s.cache_read = num_at(c, "read"); s.cache_write = num_at(c, "write") }
+    }
+    if v.get_view("activity") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(d) { s.days.insert(text_at(d, "date"), num_at(d, "steps")) } } }
+    if v.get_view("models") is .Some(list) { for i in 0..list.len() {
+        let .Some(m) = list.at_view(i) else { continue }
+        let .Some(r) = m.get_view("model") else { continue }
+        let variant = text_at(r, "variant")
+        s.models.push(StatModel { name: tidy("${text_at(r, "providerID")}/${text_at(r, "id")}${if variant.is_empty() { "" } else { "#$variant" }}"), tokens: if m.get_view("tokens") is .Some(t) { total_at(t) } else { 0 }, steps: num_at(m, "steps"), cost: real_at(m, "cost") })
+    } }
+    let .Some(t) = v.get_view("tools") else { return s }
+    s.told = text_at(t, "mode")
+    if t.get_view("totals") is .Some(n) { s.done = num_at(n, "succeeded"); s.failed = num_at(n, "failed"); s.open = num_at(n, "unfinished") }
+    if t.get_view("usage") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) {
+        s.tools.push(StatTool { name: tidy(text_at(x, "name")), calls: num_at(x, "calls"), done: num_at(x, "succeeded"), failed: num_at(x, "failed"), took: if x.get_view("durationP50").is_some() { .Some(real_at(x, "durationP50")) } else { .None } })
+    } } }
+    s
+}
+
+pub fn Stats.tokens(s: Stats) -> u64 { engine.most_sum([s.input, s.output, s.reasoning, s.cache_read, s.cache_write]) }
+
+// --- The calendar ---
+
+/// Weeks from Monday on, each with how busy its days were: 1 to 4, 0 for no steps, -1 for a day out of the range.
+pub struct Calendar {
+    pub weeks: Vec<[i64; 7]> = []
+    /// The names of the months, and how many weeks each has.
+    pub months: Vec<(str, u64)> = []
+    /// Whether there are more weeks than fit.
+    pub cut: bool = false
+}
+
+/// The last weeks of the range, `most` of them and never more than 53.
+pub fn Stats.calendar(s: Stats, most: u64) -> Calendar {
+    let out = Calendar {}
+    if s.last < s.first { return out }
+    // Day 0 was a Thursday. Far away from it nothing was ever counted.
+    let monday = s.first - (s.first + 3 + 7_000_000) % 7
+    let total = ((s.last - monday) / 7 + 1).to_u64()
+    let count = std.num.min(std.num.min(total, 53), std.num.max(most, 1))
+    out.cut = count < total
+    let start = monday + (total - count).to_i64() * 7
+    let levels: Vec<u64> = []
+    for n in s.days.values_view() { if n > 0 && !levels.contains(n) { levels.push(n) } }
+    levels.sort()
+    for w in 0..count {
+        let week: [i64; 7] = [-1, -1, -1, -1, -1, -1, -1]
+        let from = start + w.to_i64() * 7
+        for d in 0u64..7 {
+            let day = from + d.to_i64()
+            if day < s.first || day > s.last { continue }
+            let steps = s.days.lookup(std.time.format_date(std.time.civil_from_days(day))) ?? 0
+            let rank = (levels.find_index({ x => x == steps }) ?? 0) + 1
+            week[d] = if steps == 0 { 0 } else { ((rank * 4 + levels.len() - 1) / levels.len()).to_i64() }
+        }
+        out.weeks.push(week)
+        // Thursday names the month that has most of a week.
+        let name = std.time.month_short(std.time.civil_from_days(std.num.clamp(from + 3, s.first, s.last)).month)
+        let n = out.months.len()
+        if n > 0 && out.months[n - 1].0 == name { out.months[n - 1].1 += 1 } else { out.months.push((name, 1)) }
+    }
+    out
+}
+
+// --- Numbers ---
+
+priv fn stat_fixed(x: f64, digits: u8) -> str { let out = ""; std.text.push_f64(mut out, x, digits); out }
+
+/// With one digit behind the point, unless that is a zero.
+priv fn stat_short(x: f64) -> str { let s = stat_fixed(x, 1); if s.ends_with(".0") { s[..s.len() - 2].clone() } else { s } }
+
+/// `1.4m`, `24.9k`, `999`.
+priv fn stat_brief(n: u64) -> str {
+    let x = n.to_f64()
+    if n >= 1_000_000_000 { "${stat_short(x / 1e9)}b" } else if n >= 1_000_000 { "${stat_short(x / 1e6)}m" } else if n >= 1_000 { "${stat_short(x / 1e3)}k" } else { "$n" }
+}
+
+/// The same as the page has it: `1.4M`.
+priv fn stat_compact(n: u64) -> str {
+    if n < 1_000 { return "$n" }
+    let unit: u64 = 1_000
+    for name in ["K", "M", "B", "T"] {
+        let tenths = (n / (unit / 10) + (if n % (unit / 10) * 2 >= unit / 10 { 1 } else { 0 }))
+        if tenths < 10_000 || name == "T" { return "${tenths / 10}${if tenths % 10 == 0 { "" } else { ".${tenths % 10}" }}$name" }
+        unit *= 1_000
+    }
+    ""
+}
+
+priv fn stat_percent(x: f64) -> str { "${stat_fixed(x, if x >= 10.0 { 1 } else { 2 })}%" }
+
+/// A time in milliseconds.
+priv fn lasted(ms: f64) -> str { if ms < 1000.0 { "${(ms + 0.5).to_u64()}ms" } else { "${stat_short(ms / 1000.0)}s" } }
+
+priv fn stat_grouped(n: u64) -> str {
+    let whole = "$n"
+    let out = ""
+    for i in 0..whole.len() { if i > 0 && (whole.len() - i) % 3 == 0 { out.push(",") }; out.push(whole[i..i + 1]) }
+    out
+}
+
+// --- On the command line ---
+
+/// What `ocb stats` was asked for.
+pub struct StatsLook {
+    /// The time and the projects that are counted, in words.
+    pub label: str
+    pub scope: str
+    pub models: bool = false
+    pub tools: bool = false
+    pub cost: bool = false
+    pub limit: u64 = 5
+    pub color: bool = false
+    pub wide: u64 = 80
+    /// What `COLORFGBG` says, which some terminals set.
+    pub ground: str = ""
+}
+
+/// The colours, by whether the terminal says that it is light, dark or nothing.
+priv const LIGHT_SHADES: [str; 4] = ["38;2;153;169;192", "38;2;122;155;200", "38;2;90;140;208", "38;2;59;125;216"]
+priv const DARK_SHADES: [str; 4] = ["38;2;117;99;87", "38;2;161;125;102", "38;2;206;152;116", "38;2;250;178;131"]
+priv const PLAIN_SHADES: [str; 4] = ["2;36", "36", "1;36", "1;96"]
+
+priv fn StatsLook.shades(l: StatsLook) -> ([str; 4], str) {
+    let words = l.ground.split(";")
+    let last = words[words.len() - 1].trim().clone()
+    if l.ground.is_empty() { return (PLAIN_SHADES, "36") }
+    // Nothing behind the last sign counts as 0.
+    let n = if last.is_empty() { 0.0 } else { std.num.parse_f64(last) ?? return (PLAIN_SHADES, "36") }
+    if n >= 7.0 { (LIGHT_SHADES, LIGHT_SHADES[3]) } else { (DARK_SHADES, DARK_SHADES[3]) }
+}
+
+priv fn StatsLook.ink(l: StatsLook, text: str, code: str) -> str { if l.color { "\u{1b}[${code}m$text\u{1b}[0m" } else { text.clone() } }
+priv fn StatsLook.dim(l: StatsLook, text: str) -> str { l.ink(text, "2") }
+priv fn StatsLook.strong(l: StatsLook, text: str) -> str { l.ink(text, "1;${l.shades().1}") }
+/// How many there are of something.
+priv fn StatsLook.count(l: StatsLook, n: u64, what: str) -> str { "${l.strong(stat_brief(n))} $what${if n == 1 { "" } else { "s" }}" }
+
+priv fn StatsLook.square(l: StatsLook, level: i64) -> str {
+    if level < 0 { return " " }
+    let sign = ["·", "░", "▒", "▓", "█"][level.to_u64()]
+    if !l.color { sign.clone() } else if level == 0 { "\u{1b}[2m$sign\u{1b}[22m" } else { "\u{1b}[${l.shades().0[level.to_u64() - 1]}m$sign\u{1b}[39m" }
+}
+
+priv fn Stats.activity(s: Stats, l: StatsLook) -> Vec<str> {
+    let c = s.calendar(if l.wide > 4 { l.wide - 4 } else { 1 })
+    let months = ""
+    for i in 0..c.months.len() {
+        let (name, span) = (c.months[i].0.clone(), c.months[i].1)
+        if i + 1 < c.months.len() && name.len() > span { name = "" }
+        months.push("$name${std.text.repeat(" ", span - std.num.min(span, name.len()))}")
+    }
+    let out: Vec<str> = [l.strong(if c.cut { "activity · last ${c.weeks.len()} weeks" } else { "activity" }), "   ${l.dim(months.trim_end())}"]
+    let names: [str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+    for d in 0u64..7 {
+        out.push("${l.dim(names[d])} ${std.text.join([l.square(w[d]) for w in c.weeks], "")}")
+        out.push("")
+    }
+    out.push("   ${l.dim("less")} ${std.text.join([l.square(i) for i in 0i64..5], "")} ${l.dim("more")}")
+    out
+}
+
+priv fn stat_cut(text: str, wide: u64) -> str {
+    let all = [c for c in text.chars()]
+    if all.len() <= wide { return text.clone() }
+    let out = ""
+    for i in 0..std.num.max(wide, 1) - 1 { out.push(std.text.from_scalar(all[i])) }
+    "$out…"
+}
+
+priv fn stat_left(text: str, wide: u64) -> str { "$text${std.text.repeat(" ", wide - std.num.min(wide, width_of(text)))}" }
+priv fn stat_right(text: str, wide: u64) -> str { "${std.text.repeat(" ", wide - std.num.min(wide, width_of(text)))}$text" }
+priv fn stat_columns(row: [str; 4]) -> str { "${stat_left(stat_cut(row[0], 34), 34)}${stat_right(row[1], 10)}${stat_right(row[2], 12)}${stat_right(row[3], 12)}" }
+
+/// From so many columns on the tables have columns.
+priv const TABLE_FROM: u64 = 68
+
+priv fn stat_more(all: u64, shown: u64, what: str) -> Vec<str> { if all > shown { ["", "+${stat_grouped(all - shown)} more $what${if all - shown == 1 { "" } else { "s" }}"] } else { [] } }
+
+priv fn Stats.model_rows(s: Stats, l: StatsLook) -> Vec<str> {
+    if s.models.is_empty() { return ["MODELS", "  no model usage"] }
+    let n = std.num.min(l.limit, s.models.len())
+    let out: Vec<str> = ["MODELS"]
+    if l.wide >= TABLE_FROM { out.push(stat_columns(["model", "tokens", "steps", "cost"])) }
+    for m in s.models.view_of()[..n] {
+        if l.wide >= TABLE_FROM { out.push(stat_columns([m.name.clone(), stat_brief(m.tokens), stat_brief(m.steps), "$$${stat_fixed(m.cost, 2)}"])) }
+        else { out.push(stat_cut(m.name, l.wide)); out.push("  ${stat_brief(m.tokens)} tokens · ${stat_brief(m.steps)} steps · $$${stat_fixed(m.cost, 2)}") }
+    }
+    out.append_move(stat_more(s.models.len(), n, "model"))
+    out
+}
+
+priv fn Stats.tool_rows(s: Stats, l: StatsLook) -> Vec<str> {
+    if s.told != "detail" { return ["TOOL RELIABILITY", "  tool details unavailable"] }
+    if s.tools.is_empty() { return ["TOOL RELIABILITY", "  no tool calls"] }
+    let n = std.num.min(l.limit, s.tools.len())
+    let out: Vec<str> = ["TOOL RELIABILITY"]
+    if l.wide >= TABLE_FROM { out.push(stat_columns(["tool", "calls", "error", "p50"])) }
+    for t in s.tools.view_of()[..n] {
+        let error = if t.done + t.failed == 0 { "-" } else { stat_percent(t.failed.to_f64() / (t.done + t.failed).to_f64() * 100.0) }
+        let took = if t.took is .Some(ms) { lasted(ms) } else { "-" }
+        if l.wide >= TABLE_FROM { out.push(stat_columns([t.name.clone(), stat_brief(t.calls), error, took])) }
+        else { out.push(stat_cut(t.name, l.wide)); out.push("  ${stat_brief(t.calls)} calls · $error error · $took p50") }
+    }
+    out.push("")
+    out.push("${stat_brief(s.done + s.failed)} finished calls · ${stat_brief(s.open)} unfinished")
+    let more = stat_more(s.tools.len(), n, "tool")
+    if !more.is_empty() { out.push(more[1].clone()) }
+    out
+}
+
+priv fn Stats.cost_rows(s: Stats) -> Vec<str> {
+    let given = engine.most_sum([s.input, s.cache_read, s.cache_write])
+    let rows: Vec<(str, str)> = [
+        ("cost", "$$${stat_fixed(s.cost, 2)}"), ("input", stat_brief(s.input)), ("output", stat_brief(s.output)), ("reasoning", stat_brief(s.reasoning)), ("cache read", stat_brief(s.cache_read)),
+        ("cache write", stat_brief(s.cache_write)), ("cached input", stat_percent(if given == 0 { 0.0 } else { s.cache_read.to_f64() / given.to_f64() * 100.0 })),
+    ]
+    let out: Vec<str> = ["COST & TOKENS"]
+    for r in rows { out.push("  ${stat_left(r.0, 20)}${r.1}") }
+    out
+}
+
+/// What `ocb stats` prints: the card, or the tables that were asked for.
+pub fn Stats.text(s: Stats, l: StatsLook) -> str {
+    let about = "${l.label} · ${l.scope}"
+    let out: Vec<str> = []
+    if l.models || l.tools || l.cost { out.push(l.dim(about)) } else {
+        out.push("${l.strong("ocb stats")} ${l.dim("· $about")}")
+        out.push("")
+        if s.sessions == 0 && s.prompts == 0 && s.steps == 0 { out.push(l.dim("no activity in this range")) } else {
+            out.append_move(s.activity(l))
+            out.push("")
+            out.push("${l.count(s.sessions, "session")}${if s.subagents > 0 { " · ${l.count(s.subagents, "subagent")}" } else { "" }}")
+            out.push("${l.count(s.prompts, "prompt")} · ${l.count(s.steps, "step")} · ${l.count(s.tokens(), "token")}")
+            let ended = s.done + s.failed
+            let went = if s.told == "none" { "tool stats unavailable" } else if ended == 0 { "no tool calls" } else { "${l.strong(stat_percent(s.done.to_f64() / ended.to_f64() * 100.0))} tool success" }
+            out.push("$went · ${l.count(s.active, "active day")} · best streak ${l.strong("${s.streak}")} day${if s.streak == 1 { "" } else { "s" }}")
+        }
+    }
+    if l.cost { out.push(""); out.append_move(s.cost_rows()) }
+    if l.models { out.push(""); out.append_move(s.model_rows(l)) }
+    if l.tools { out.push(""); out.append_move(s.tool_rows(l)) }
+    std.text.join(out, "\n")
+}
+
+// --- The page ---
+
+/// The page while it is open.
+pub struct StatsPage {
+    /// Whether the server was asked, and for which days.
+    asked: bool = false
+    first: i64 = 0
+    last: i64 = 0
+    stats: Option<Stats> = .None
+    failed: bool = false
+    /// Rows scrolled down, and how many there can be.
+    down: u64 = 0
+    most: u64 = 0
+}
+
+/// Today, as a number of days.
+pub fn today() -> i64 needs { std.sys.Clock } { engine.day_of(engine.now_ms(), true) }
+
+/// When a day begins where the person is, in milliseconds.
+pub fn day_start(day: i64) -> u64 needs { std.sys.Clock } {
+    let utc = std.num.clamp(day, 0, 3_000_000) * 86_400
+    let at = utc
+    // The clocks may change between midnight there and midnight in UTC.
+    // Nobody knows the clocks after the year 2262, which is also as far as this counts.
+    for _ in 0..2 { at = utc - (std.sys.Clock.zone_offset(std.time.Timestamp { ns: std.num.min(at, 9_000_000_000) * 1_000_000_000 }) ?? 0) }
+    std.num.max(at, 0).to_u64() * 1_000
+}
+
+/// The first day of a year.
+pub fn year_day(year: i64) -> i64 { std.time.days_from_civil(std.time.Date { year: year.to_i32(), month: 1, day: 1 }) }
+
+/// The name of the time zone here, such as `Europe/Berlin`.
+pub fn zone_name() -> str needs { std.sys.Env, std.sys.Fs } {
+    let set = std.sys.Env.var("TZ")
+    let name = if set is .Some(tz) { if tz.starts_with(":") { tz[1..].clone() } else { tz.clone() } } else {
+        let to = std.sys.Fs.read_link("/etc/localtime") ?? ""
+        let i = to.find("zoneinfo/") ?? to.len()
+        if i < to.len() { to[i + 9..].clone() } else { "" }
+    }
+    if name.is_empty() || name.starts_with("/") || !(std.sys.Fs.exists("/usr/share/zoneinfo/$name") ?? false) { "UTC" } else { name }
+}
+
+/// Asks for this year, once the page is open.
+fn App.tend_stats(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(p) = a.access.stats else { return }
+    if p.asked { return }
+    let last = today()
+    let first = year_day(std.time.civil_from_days(last).year.to_i64())
+    a.access.stats = .Some(StatsPage { asked: true, first, last })
+    a.ask_part(.Access, .Get, "/api/experimental/session/stats?from=${day_start(first)}&timezone=${encoded(zone_name())}&tools=none", "", "stats")
+}
+
+fn App.stats_replied(mut a: App, ok: bool, body: str, about: str) {
+    let p = std.mem.take(mut a.access.stats) ?? return
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    if ok && v.get_view("data") is .Some(d) { p.stats = .Some(Stats.read(d, p.first, p.last)) } else { p.failed = true }
+    a.access.stats = .Some(p)
+}
+
+fn App.scroll_stats(mut a: App, by: u64, back: bool) {
+    let p = std.mem.take(mut a.access.stats) ?? return
+    p.down = if back { p.down - std.num.min(by, p.down) } else { std.num.min(p.down + by, p.most) }
+    a.access.stats = .Some(p)
+}
+
+/// Nothing can be typed here. Shortcuts go on to the commands.
+fn App.on_stats_key(mut a: App, code: u32, mods: u8) -> Option<tui.Action> {
+    if code == terminal.KEY_ESCAPE { a.close_menu() }
+    else if code == terminal.KEY_UP || code == terminal.KEY_DOWN { a.scroll_stats(1, code == terminal.KEY_UP) }
+    else if code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN { a.scroll_stats(10, code == terminal.KEY_PAGE_UP) }
+    else if a.is_waiting() || (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_META | terminal.MOD_SUPER)) != 0 { return .None }
+    else { return .Some(.None) }
+    .Some(.Redraw)
+}
+
+/// The digits of the large number: `1` stands for two filled cells.
+priv const DIGITS: [(str, [str; 5]); 15] = [
+    ("0", ["111", "101", "101", "101", "111"]), ("1", ["010", "110", "010", "010", "111"]), ("2", ["111", "001", "111", "100", "111"]),
+    ("3", ["111", "001", "111", "001", "111"]), ("4", ["101", "101", "111", "001", "001"]), ("5", ["111", "100", "111", "001", "111"]),
+    ("6", ["111", "100", "111", "101", "111"]), ("7", ["111", "001", "010", "010", "010"]), ("8", ["111", "101", "111", "101", "111"]),
+    ("9", ["111", "101", "111", "001", "111"]), (".", ["0", "0", "0", "0", "1"]), ("K", ["101", "110", "100", "110", "101"]),
+    ("M", ["10001", "11011", "10101", "10001", "10001"]), ("B", ["110", "101", "110", "101", "110"]), ("T", ["111", "010", "010", "010", "010"]),
+]
+
+/// A stretch of a row in one colour.
+priv struct Bit { text: str, ink: tui.Color, bold: bool = false }
+/// A row of the poster: some text, or a row of the wordmark by its number.
+priv enum PosterRow { Text { bits: Vec<Bit> }, Mark { i: u64 } }
+
+/// Text in the middle of `wide` columns.
+priv fn centred(wide: u64, move bits: Vec<Bit>) -> PosterRow {
+    let n: u64 = 0
+    for b in bits { n += width_of(b.text) }
+    bits.insert(0, Bit { text: std.text.repeat(" ", (wide - std.num.min(wide, n) + 1) / 2), ink: tui.Color {} }) ?? ()
+    .Text { bits }
+}
+
+/// A number in large digits, or nothing when it does not fit.
+priv fn large(number: str, wide: u64) -> Vec<str> {
+    let rows: Vec<str> = ["", "", "", "", ""]
+    for i in 0..number.len() {
+        let sign = number[i..i + 1].clone()
+        let .Some(k) = DIGITS.find_index({ d => d.0 == sign }) else { return [] }
+        for r in 0u64..5 {
+            if i > 0 { rows[r].push("  ") }
+            rows[r].push(DIGITS[k].1[r].replace("1", "██").replace("0", "  "))
+        }
+    }
+    if width_of(rows[0]) <= wide { rows } else { [] }
+}
+
+/// `Jan – Dec 2026`.
+priv fn span_of(first: i64, last: i64) -> str {
+    let (a, b) = (std.time.civil_from_days(first), std.time.civil_from_days(std.num.max(first, last)))
+    let end = "${std.time.month_short(b.month)} ${b.year}"
+    if a.year == b.year && a.month == b.month { end } else if a.year == b.year { "${std.time.month_short(a.month)} – $end" } else { "${std.time.month_short(a.month)} ${a.year} – $end" }
+}
+
+/// The empty rows between two parts of the poster.
+priv fn add_gap(mut out: Vec<PosterRow>, low: bool) { for _ in 0..(if low { 1u64 } else { 2 }) { out.push(.Text { bits: [] }) } }
+
+priv fn Stats.poster(s: Stats, p: Palette, wide: u64, low: bool) -> Vec<PosterRow> {
+    let (base, muted, none) = (p.ink(.Base), p.ink(.Muted), tui.Color {})
+    let out: Vec<PosterRow> = []
+    let dates = span_of(s.first, s.last)
+    if wide < 44 { out.push(.Text { bits: [Bit { text: "ocb / stats", ink: base, bold: true }] }); out.push(.Text { bits: [Bit { text: dates, ink: muted }] }) }
+    else { out.push(.Text { bits: [Bit { text: "ocb / stats", ink: base, bold: true }, Bit { text: std.text.repeat(" ", wide - 11 - width_of(dates)), ink: none }, Bit { text: dates, ink: muted }] }) }
+    add_gap(mut out, low)
+    if !low && wide >= 39 { for i in 0u64..5 { out.push(.Mark { i }) }; add_gap(mut out, low) }
+    let number = stat_compact(s.tokens())
+    let rows = large(number, wide)
+    if rows.is_empty() { out.push(centred(wide, [Bit { text: number, ink: base, bold: true }])) }
+    for r in rows { out.push(centred(wide, [Bit { text: r.clone(), ink: base }])) }
+    out.push(.Text { bits: [] })
+    out.push(centred(wide, [Bit { text: "TOKENS", ink: muted }]))
+    add_gap(mut out, low)
+    let c = s.calendar(if wide > 4 { (wide - 4) / 2 } else { 1 })
+    let months = "    "
+    for m in c.months { let name = if m.0.len() <= m.1 * 2 { m.0.clone() } else { "" }; months.push("$name${std.text.repeat(" ", m.1 * 2 - name.len())}") }
+    out.push(centred(wide, [Bit { text: months, ink: muted }]))
+    let names: [str; 7] = ["M", "T", "W", "T", "F", "S", "S"]
+    // Without a colour of its own the page cannot be mixed with another.
+    let back = if p.page.is_default() { p.raised } else { p.page }
+    let shades = [tui.Color.tint(back, p.ink(.Primary), x) for x in [77u8, 128, 191, 255]]
+    for d in 0u64..7 {
+        let bits: Vec<Bit> = [Bit { text: "${names[d]}   ", ink: muted }]
+        for w in c.weeks { bits.push(if w[d] < 0 { Bit { text: "  ", ink: none } } else if w[d] == 0 { Bit { text: "· ", ink: muted } } else { Bit { text: "■ ", ink: shades[(w[d] - 1).to_u64()] } }) }
+        out.push(centred(wide, bits))
+    }
+    if c.cut { out.push(centred(wide, [Bit { text: "Your last ${c.weeks.len()} weeks", ink: muted }])) }
+    add_gap(mut out, low)
+    let sums: Vec<(str, str)> = [("${stat_compact(s.streak)} days", "best streak"), (stat_compact(s.active), "active days"), (stat_compact(s.sessions), "sessions")]
+    let all: u64 = 0
+    for x in sums { all += std.num.max(width_of(x.0), width_of(x.1)) }
+    let free = (wide - std.num.min(wide, all)).to_f64() / 6.0
+    let (top, under): (Vec<Bit>, Vec<Bit>) = ([], [])
+    let (at, done) = (free, (0u64, 0u64))
+    for x in sums {
+        let n = std.num.max(width_of(x.0), width_of(x.1))
+        let (a, b) = ((at + (n - width_of(x.0)).to_f64() / 2.0 + 0.5).to_u64(), (at + (n - width_of(x.1)).to_f64() / 2.0 + 0.5).to_u64())
+        top.push(Bit { text: "${std.text.repeat(" ", a - std.num.min(a, done.0))}${x.0}", ink: base, bold: true })
+        under.push(Bit { text: "${std.text.repeat(" ", b - std.num.min(b, done.1))}${x.1}", ink: muted })
+        done = (a + width_of(x.0), b + width_of(x.1))
+        at += n.to_f64() + 2.0 * free
+    }
+    out.push(.Text { bits: top })
+    out.push(.Text { bits: under })
+    out
+}
+
+/// Draws the page, which has the whole screen.
+@cold
+fn App.draw_stats(mut a: App, cols: u64, rows: u64, mut v: tui.View<Msg>) {
+    let page = std.mem.take(mut a.access.stats) ?? return
+    let p = a.colors
+    let wide = std.num.clamp(if cols > 8 { cols - 8 } else { 0 }, 12, 110)
+    let list: Vec<PosterRow> = if page.failed { [centred(wide, [Bit { text: "Could not load stats. Reopen /stats to try again.", ink: p.ink(.Error) }])] }
+        else if page.stats is .Some(s) { s.poster(p, wide, rows < 38) }
+        else { [centred(wide, [Bit { text: "Gathering your stats…", ink: p.ink(.Muted) }])] }
+    page.most = if list.len() + 2 > rows { list.len() + 2 - rows } else { 0 }
+    page.down = std.num.min(page.down, page.most)
+    let top = if page.most > 0 { if page.down == 0 { 1 } else { 0 } } else { (rows - list.len() + 1) / 2 }
+    let from = if page.down > 0 { page.down - 1 } else { 0 }
+    v.col(tui.Box { width: .Fill, height: .Fill, background: p.page }) { mut v =>
+        if top > 0 { v.spacer(.Hug, cells(top)) }
+        for i in from..std.num.min(list.len(), from + rows - std.num.min(top, rows)) {
+            v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 } }) { mut v =>
+                let left = if cols > wide { (cols - wide) / 2 } else { 0 }
+                match list[i] {
+                    .Text { bits } => {
+                        if left > 0 { v.spacer(cells(left), .Hug) }
+                        v.rich(.{ width: cells(wide), height: .Fixed { cells: 1 } }) { mut v => for b in bits { v.span(b.text, .{ foreground: b.ink, bold: b.bold }) } }
+                    },
+                    .Mark { i: n } => {
+                        v.spacer(cells(left + (wide - 39 + 1) / 2), .Hug)
+                        if n == 4 { draw_blood(p, mut v) } else {
+                            v.rich(.{}) { mut v =>
+                                draw_logo_half(LOGO_LEFT[n], p.logo_dim, p.logo_dim_shade, false, mut v)
+                                v.span(" ", .{})
+                                draw_logo_half(LOGO_RIGHT[n], p.logo_bright, p.logo_bright_shade, true, mut v)
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+    a.access.stats = .Some(page)
+}

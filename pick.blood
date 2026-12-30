@@ -1,0 +1,153 @@
+namespace ocb
+
+// The lists that open over the chat, and what choosing an entry does.
+
+pub fn App.show(mut a: App, menu: Menu) {
+    a.menu = menu
+    a.at = 0
+    a.unfit = ""
+    a.filter.clear()
+    a.part_opened(menu)
+    a.fill()
+    let look = a.part_look(menu)
+    if !look.current.is_empty() { a.at = a.items.find_index({ i => i.key == look.current }) ?? a.at }
+}
+
+/// Lowercases ASCII letters.
+fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for b in std.bytes.of_str(s) { out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    out.into_str_lossy()
+}
+
+/// Lists the open menu again after its entries changed, keeping the same one highlighted.
+fn App.refill(mut a: App) {
+    let key = if a.at < a.items.len() { a.items[a.at].key.clone() } else { "" }
+    a.fill()
+    // An entry can be there twice, such as one that is suggested as well.
+    if a.at < a.items.len() && a.items[a.at].key == key { return }
+    a.at = a.items.find_index({ i => i.key == key }) ?? a.at
+}
+
+/// Lists the open menu's entries that match what is typed, the best first: Enter takes that one.
+fn App.fill(mut a: App) {
+    let all = a.part_items(a.menu)
+    match a.menu {
+        .Slash => all = fit_slash(all, a.input.text()[..a.input.caret()]),
+        // What is typed there is in the prompt, and the entries fit it already.
+        .None | .Files | .Folders => {},
+        _ => {
+            let look = a.part_look(a.menu)
+            all = fit_list(all, a.filter.text(), look.ranked, if a.menu == .Commands { LEAST_FIT } else { 0.0 })
+        },
+    }
+    a.items = all
+    if a.at >= a.items.len() { a.at = 0 }
+    if a.menu == .Slash && a.items.is_empty() { a.items = [Item { key: "", label: "No matching commands" }] }
+    if a.menu.is_inline() && a.items.is_empty() { a.menu = .None }
+}
+
+/// Has the next prompt go to another model, with the thinking level that was last used with it.
+fn App.set_model(mut a: App, provider: str, model: str) {
+    a.chat.variant = a.variant_for(provider, model)
+    a.chat.provider = provider.clone()
+    a.chat.model = model.clone()
+    a.chat.chose_model = !a.chat.sid.is_empty()
+}
+
+/// Goes on with the model `key`, its provider and ID.
+fn App.model_picked(mut a: App, key: str) {
+    for m in a.models {
+        if key == "${m.provider}/${m.id}" {
+            a.picked = true
+            a.used_model(m.provider, m.id)
+            a.set_model(m.provider, m.id)
+        }
+    }
+}
+
+/// Chooses entry `at` of the open menu.
+fn App.pick(mut a: App, at: u64) -> tui.Action {
+    if at >= a.items.len() { return .Redraw }
+    let (key, menu) = (a.items[at].key.clone(), a.menu)
+    a.menu = .None
+    a.part_picked(menu, key)
+}
+
+/// Puts entries of the same group next to each other. The groups stay in the order in which they come first.
+fn in_groups(move items: Vec<Item>) -> Vec<Item> {
+    let names: Vec<str> = []
+    for i in items { if !names.contains(i.group) { names.push(i.group.clone()) } }
+    let out = Vec.with_capacity<Item>(items.len())
+    for n in names { for i in items { if i.group == n { out.push(i.clone()) } } }
+    out
+}
+
+/// The provider and model that the settings give an agent, when that model is there.
+fn App.agent_model(a: App, id: str) -> Option<(str, str)> {
+    for g in a.agents { if g.id == id && a.models.any({ m => m.id == g.model && m.provider == g.provider }) { return .Some((g.provider.clone(), g.model.clone())) } }
+    .None
+}
+
+/// Goes on with another agent, and with its model when it has one. After that the one from before is back.
+fn App.use_agent(mut a: App, id: str) {
+    let (had, has) = (a.agent_model(a.chat.agent).is_some(), a.agent_model(id))
+    let before = (a.chat.provider.clone(), a.chat.model.clone())
+    if !had { a.plain = .Some(before.clone()) }
+    let next = if has is .Some(own) { own.clone() } else if had && a.plain is .Some(old) { old.clone() } else { before.clone() }
+    a.chat.agent = id.clone()
+    if next != before { a.set_model(next.0, next.1) }
+    a.chat.chose_agent = !a.chat.sid.is_empty()
+}
+
+/// An agent and a model that a session goes on with once something is sent there.
+pub struct Chosen { pub sid: str, pub agent: str, pub provider: str, pub model: str, pub variant: str }
+
+/// Keeps what was chosen in the open session and not sent yet, for when somebody comes back to it.
+fn App.keep_choice(mut a: App) {
+    let c = a.chat
+    if c.sid.is_empty() || !(c.chose_agent || c.chose_model) { return }
+    let one = Chosen { sid: c.sid.clone(), agent: if c.chose_agent { c.agent.clone() } else { "" }, provider: c.provider.clone(), model: if c.chose_model { c.model.clone() } else { "" }, variant: c.variant.clone() }
+    a.choices.push(one)
+}
+
+fn App.take_choice(mut a: App) {
+    let i = a.choices.find_index({ c => c.sid == a.chat.sid }) ?? return
+    let c = std.Vec.remove(mut a.choices, i) ?? return
+    if !c.agent.is_empty() { a.chat.agent = c.agent.clone(); a.chat.chose_agent = true }
+    if !c.model.is_empty() { a.chat.provider = c.provider.clone(); a.chat.model = c.model.clone(); a.chat.variant = c.variant.clone(); a.chat.chose_model = true }
+}
+
+/// Tells the session which agent and model it goes on with. As in OpenCode that is only done with a prompt.
+fn App.send_choice(mut a: App) {
+    if std.mem.replace(mut a.chat.chose_agent, false) { a.ask(.Switched, .Post, "/api/session/${a.chat.sid}/agent", "{\"agent\":${quote(a.chat.agent)}}", a.chat.sid.clone()) }
+    if std.mem.replace(mut a.chat.chose_model, false) && !a.chat.model.is_empty() { a.send_model() }
+}
+
+fn App.send_model(mut a: App) { a.ask(.Switched, .Post, "/api/session/${a.chat.sid}/model", "{\"model\":${model_ref(a.chat)}}", a.chat.sid.clone()) }
+
+fn App.next_agent(mut a: App) {
+    if a.agents.is_empty() { return }
+    let next: u64 = 0
+    for i in 0..a.agents.len() {
+        if a.agents[i].id == a.chat.agent { next = (i + 1) % a.agents.len() }
+    }
+    let id = a.agents[next].id.clone()
+    a.use_agent(id)
+}
+
+/// The model that the settings give the agent, or the newest one used before that still exists.
+fn App.first_model(mut a: App) {
+    if a.agent_model(a.chat.agent) is .Some(own) {
+        a.set_model(own.0, own.1)
+        return
+    }
+    for r in a.recent {
+        for m in a.models {
+            if m.provider == r.0 && m.id == r.1 {
+                a.set_model(m.provider, m.id)
+                return
+            }
+        }
+    }
+}

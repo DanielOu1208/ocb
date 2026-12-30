@@ -1,0 +1,255 @@
+namespace ocb
+
+const COLOURS: str = r#"{"key":"colour","type":"string","title":"Colour","description":"Which colour?","required":true,"custom":true,"options":[{"value":"red","label":"Red","description":"Like blood"},{"value":"blue","label":"Blue"}]}"#
+
+/// An idle app with one question on screen.
+priv fn asked(fields: str) -> App {
+    let a = opened()
+    let _ = event(mut a, "form.created", "{\"form\":{\"id\":\"frm_1\",\"sessionID\":\"ses_1\",\"title\":\"A few things\",\"metadata\":{\"message\":\"Before I go on\"},\"fields\":[$fields]}}")
+    a
+}
+
+priv fn answer_sent(a: App) -> str {
+    for r in a.outbox { if r.tag == .Answered { return "${r.path} ${r.body}" } }
+    "nothing"
+}
+
+const REPLY: str = "/api/session/ses_1/form/frm_1/reply"
+
+test "a question with one choice is answered by picking it" {
+    let a = asked(COLOURS)
+    let s = screen(mut a, 100, 40)
+    assert s.contains("┃  A few things")
+    assert s.contains("Before I go on")
+    assert s.contains("Which colour?")
+    assert s.contains("┃  1. Red\n") || s.contains("┃  1. Red ")
+    assert s.contains("┃     Like blood") && s.contains("┃  3. Type your own answer") && s.contains("↑↓ select  enter submit  esc dismiss") && !s.contains("⇆ tab")
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert answer_sent(a) == "$REPLY {\"answer\":{\"colour\":\"blue\"}}"
+    // It leaves once the server has it, and a second Enter does not answer twice.
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.outbox.len() == 1
+    let _ = event(mut a, "form.replied", r#"{"id":"frm_1","sessionID":"ses_1","answer":{}}"#)
+    assert a.front() == .Prompt
+}
+
+test "an answer of one's own is typed in the list" {
+    let a = asked(COLOURS)
+    let _ = press(mut a, '3')
+    write(mut a, "teal \"ish\"")
+    assert screen(mut a, 100, 40).contains("teal \"ish\"")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert answer_sent(a) == "$REPLY {\"answer\":{\"colour\":\"teal \\\"ish\\\"\"}}"
+    // The server refuses such an answer unless the field allows it, so it is not offered then.
+    let b = asked(r#"{"key":"c","type":"string","options":[{"value":"x","label":"X"}]}"#)
+    assert !screen(mut b, 100, 40).contains("Type your own")
+}
+
+test "fields come one at a time, then a review" {
+    let a = asked("$COLOURS,${r#"{"key":"sizes","type":"multiselect","title":"Sizes","custom":true,"options":[{"value":"s","label":"Small"},{"value":"l","label":"Large"}]},{"key":"ok","type":"boolean","title":"Ship it?"},{"key":"n","type":"integer","title":"How many","minimum":2,"maximum":9},{"key":"why","type":"string","title":"Why","placeholder":"Because"}"#}")
+    assert !screen(mut a, 100, 40).contains("Small")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert screen(mut a, 100, 40).contains("┃  Colour  Sizes  Ship it?  How many  Why  Submit") && screen(mut a, 40, 40).contains("Field 2 of 5   · 1/5 completed")
+    // As in OpenCode Enter picks one, too.
+    let _ = press(mut a, ' ')
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, ' ')
+    let _ = press(mut a, terminal.KEY_UP)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let s = screen(mut a, 100, 40)
+    assert s.contains("⇆ tab  ↑↓ select  enter toggle  esc dismiss")
+    assert s.contains("[ ] Small")
+    assert s.contains("[✓] Large")
+    let _ = press(mut a, '3')
+    write(mut a, "XXL")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert screen(mut a, 100, 40).contains("3. [✓] XXL")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert screen(mut a, 100, 40).contains("3. [ ] XXL")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let _ = press(mut a, terminal.KEY_BACKSPACE)
+    write(mut a, "L")
+    let _ = press(mut a, terminal.KEY_TAB)
+    let _ = press(mut a, '2')
+    write(mut a, "12")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert screen(mut a, 100, 40).contains("Must be at most 9")
+    let _ = press(mut a, terminal.KEY_BACKSPACE)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert screen(mut a, 100, 40).contains("Must be at least 2")
+    let _ = press(mut a, terminal.KEY_BACKSPACE)
+    write(mut a, "7")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert screen(mut a, 100, 40).contains("Because")
+    let _ = press(mut a, terminal.KEY_TAB)
+    let end = screen(mut a, 100, 40)
+    assert end.contains("Colour: Red")
+    assert end.contains("Sizes: Large, XXL")
+    assert end.contains("Ship it?: No")
+    assert end.contains("Why: (not answered)") && end.contains("⇆ tab  enter submit  esc dismiss")
+    assert a.outbox.is_empty()
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert answer_sent(a) == "$REPLY {\"answer\":{\"colour\":\"red\",\"sizes\":[\"l\",\"XXL\"],\"ok\":false,\"n\":7}}"
+}
+
+test "conditions, defaults and hidden fields decide what is asked and sent" {
+    let a = asked(r#"{"key":"kind","type":"string","required":true,"default":"b","options":[{"value":"a","label":"Aye"},{"value":"b","label":"Bee"}]},{"key":"depth","type":"number","title":"Depth","default":1.5,"when":[{"key":"kind","op":"eq","value":"a"}]},{"key":"note","type":"string","title":"Note","when":[{"key":"kind","op":"neq","value":"a"}]},{"key":"deep","type":"string","title":"Deeper","when":[{"key":"depth","op":"eq","value":1.5}]},{"key":"token","type":"string","hidden":true,"default":"t0"},{"key":"gone","type":"string","hidden":true,"default":"g","when":[{"key":"kind","op":"eq","value":"a"}]}"#)
+    // The default is highlighted.
+    assert a.chat.forms[0].row == 1
+    assert screen(mut a, 100, 40).contains("┃  kind  Note  Submit")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert screen(mut a, 100, 40).contains("┃  Note\n") || screen(mut a, 100, 40).contains("┃  Note ")
+    write(mut a, "hm")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert answer_sent(a) == "$REPLY {\"answer\":{\"kind\":\"b\",\"note\":\"hm\",\"token\":\"t0\"}}"
+}
+
+test "going back changes which fields apply" {
+    let a = asked(r#"{"key":"kind","type":"string","default":"b","options":[{"value":"a","label":"Aye"},{"value":"b","label":"Bee"}]},{"key":"depth","type":"number","title":"Depth","default":1.5,"when":[{"key":"kind","op":"eq","value":"a"}]}"#)
+    // With one question there is nothing to go to.
+    let _ = press(mut a, terminal.KEY_TAB)
+    assert !a.chat.forms[0].reviewing() && a.outbox.is_empty()
+    let _ = press(mut a, '1')
+    assert screen(mut a, 100, 40).contains("Depth")
+    assert a.box.text() == "1.5"
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert answer_sent(a) == "$REPLY {\"answer\":{\"kind\":\"a\",\"depth\":1.5}}"
+}
+
+test "a required field cannot be left empty" {
+    let a = asked(r#"{"key":"name","type":"string","required":true},{"key":"ok","type":"boolean"}"#)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert screen(mut a, 100, 40).contains("Answer required")
+    write(mut a, "x")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert screen(mut a, 100, 40).contains("1. Yes")
+}
+
+test "escape cancels a question, and a refused answer comes back" {
+    let a = asked(COLOURS)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    a.outbox.clear()
+    let _ = a.on(.Reply { tag: .Answered, status: 400, about: "frm_1", body: r#"{"message":"Invalid option"}"# })
+    assert screen(mut a, 100, 40).contains("Invalid option")
+    a.outbox.clear()
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.outbox[0].method == .Delete
+    assert a.outbox[0].path == "/api/session/ses_1/form/frm_1"
+    let _ = a.on(.Reply { tag: .Answered, status: 204, about: "frm_1", body: "" })
+    assert a.front() == .Prompt
+}
+
+test "a permission request interrupts a question without losing its answers" {
+    let a = asked(r#"{"key":"name","type":"string"},{"key":"ok","type":"boolean","title":"Sure?"}"#)
+    write(mut a, "blood")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let _ = event(mut a, "permission.asked", r#"{"id":"per_1","sessionID":"ses_1","action":"shell","resources":["ls"]}"#)
+    assert screen(mut a, 100, 40).contains("Permission required")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert screen(mut a, 100, 40).contains("Sure?")
+    a_moment(mut a)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.outbox[a.outbox.len() - 1].body == "{\"answer\":{\"name\":\"blood\",\"ok\":true}}"
+}
+
+test "questions draw on screens of every size" {
+    let many: Vec<str> = []
+    for i in 0..40 { many.push("{\"value\":\"$i\",\"label\":\"Option number $i\",\"description\":\"which is long enough to be cut somewhere\"}") }
+    let a = asked("{\"key\":\"m\",\"type\":\"multiselect\",\"custom\":true,\"description\":\"${std.text.repeat("words ", 200)}\",\"options\":[${std.text.join(many, ",")}]},{\"key\":\"u\",\"type\":\"external\",\"url\":\"https://example.com/x\"}")
+    for _ in 0..3 {
+        for w in [1u16, 4, 10, 30, 61, 200] { for h in [1u16, 3, 8, 20, 50] { let _ = screen(mut a, w, h) } }
+        let _ = press(mut a, terminal.KEY_UP)
+        let _ = press(mut a, terminal.KEY_ENTER)
+        let _ = press(mut a, terminal.KEY_TAB)
+    }
+    a.chat.forms[0].at = 1
+    assert screen(mut a, 100, 40).contains("https://example.com/x")
+}
+
+/// The rows of the box for questions, without what is around it.
+priv fn the_box(mut a: App) -> str {
+    let s = screen(mut a, 116, 40)
+    let rows: Vec<str> = []
+    let on = false
+    for l in s.split("\n") { if l.contains("┃  Questions") { on = true }; if on && l.contains("┃") { rows.push(l.trim().clone()) } }
+    std.text.join(rows, "\n")
+}
+
+test "the box for questions looks and answers as in OpenCode" {
+    let a = opened()
+    let _ = event(mut a, "form.created", r#"{"form":{"id":"frm_1","sessionID":"ses_1","title":"Questions","fields":[{"key":"q0","type":"string","title":"Colour","description":"Which colour should the button have?","custom":true,"options":[{"value":"Red (Recommended)","label":"Red (Recommended)","description":"Stands out"},{"value":"Blue","label":"Blue","description":"Calm"}]},{"key":"q1","type":"multiselect","title":"Pages","description":"Which pages?","custom":true,"options":[{"value":"Home","label":"Home","description":"The first page"},{"value":"Shop","label":"Shop","description":"Where things are sold"}]}]}}"#)
+    // The three screens of the recording, `reports/original/screens/question*.120.txt`.
+    assert the_box(mut a) == """
+        ┃  Questions
+        ┃
+        ┃  Colour  Pages  Submit
+        ┃
+        ┃  Which colour should the button have?
+        ┃
+        ┃  1. Red (Recommended)
+        ┃     Stands out
+        ┃  2. Blue
+        ┃     Calm
+        ┃  3. Type your own answer
+        ┃
+        ┃  ⇆ tab  ↑↓ select  enter confirm  esc dismiss
+        ┃
+        """.trim()
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert the_box(mut a) == """
+        ┃  Questions
+        ┃
+        ┃  Colour  Pages  Submit
+        ┃
+        ┃  Which pages?
+        ┃
+        ┃  1. [ ] Home
+        ┃         The first page
+        ┃  2. [ ] Shop
+        ┃         Where things are sold
+        ┃  3. [ ] Type your own answer
+        ┃
+        ┃  ⇆ tab  ↑↓ select  enter toggle  esc dismiss
+        ┃
+        """.trim()
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.outbox.is_empty()
+    let _ = press(mut a, terminal.KEY_TAB)
+    assert the_box(mut a) == """
+        ┃  Questions
+        ┃
+        ┃  Colour  Pages  Submit
+        ┃
+        ┃  Colour: Red (Recommended)
+        ┃  Pages: Home
+        ┃
+        ┃  ⇆ tab  enter submit  esc dismiss
+        ┃
+        """.trim()
+    // From the end Tab leads to the first one again.
+    let _ = press(mut a, terminal.KEY_TAB)
+    assert a.chat.forms[0].at == 0 && a.chat.forms[0].row == 0
+    let _ = press(mut a, terminal.KEY_TAB, terminal.MOD_SHIFT)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert answer_sent(a) == "$REPLY {\"answer\":{\"q0\":\"Red (Recommended)\",\"q1\":[\"Home\"]}}"
+}
+
+test "an answer of one's own begins with the first letter, and Escape keeps it" {
+    let a = asked("$COLOURS,{\"key\":\"b\",\"type\":\"boolean\"}")
+    let _ = press(mut a, terminal.KEY_UP)
+    write(mut a, "2 hints")
+    assert a.chat.forms[0].typing && a.box.text() == "2 hints"
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert !a.chat.forms[0].typing && screen(mut a, 100, 40).contains("3. 2 hints ✓") && a.outbox.is_empty()
+    let _ = press(mut a, terminal.KEY_ENTER)
+    // Up from its only row leads back into the list.
+    let _ = press(mut a, terminal.KEY_UP)
+    assert !a.chat.forms[0].typing && a.chat.forms[0].row == 1
+    let _ = press(mut a, 'k')
+    let _ = press(mut a, 'j')
+    assert a.chat.forms[0].row == 1
+}

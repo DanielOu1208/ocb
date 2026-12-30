@@ -1,0 +1,327 @@
+namespace engine
+
+/// A stage on which commands really run.
+priv fn commanding(move replies: Vec<Vec<StageAct>>) -> Stage { Stage { replies: move replies, tools: [StageTool { name: "shell" }], commands: true } }
+
+/// Makes a small project in a new folder, and gives its real path.
+priv fn small_project(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(dir)?
+    std.sys.Fs.make_dir_all("$root/src")?
+    std.sys.write_text("$root/a.txt", "one\n")?
+    root
+}
+
+/// How many entries there are in the `data` of an answer.
+priv fn how_many(v: std.json.Value) -> u64 { if v.get_view("data") is .Some(d) { d.len() } else { 0 } }
+
+priv fn shell_args(command: str, more: str) -> str { "{\"command\":${ocb.quote(command)}$more}" }
+
+/// The answers of a session's calls so far, with how they ended.
+priv fn answers_of(sid: str) -> Vec<(str, str, CallState)> needs { Curtain } {
+    let out: Vec<(str, str, CallState)> = []
+    for m in saved(sid) { for x in m.pieces { if x is .Tool { text, error, metadata, state, .. } { out.push((if state == .Done { text.clone() } else { error.clone() }, metadata.clone(), state)) } } }
+    out
+}
+
+priv fn reports_of(sid: str) -> Vec<str> needs { Curtain } { [m.text.clone() for m in saved(sid) if m.kind == .Report] }
+
+/// The ID in a text of a command that went to the background.
+priv fn id_in(text: str) -> str {
+    let from = (text.find("(shell ID: ") ?? return "") + 11
+    text[from..text.find_from(")", from) ?? text.len()].clone()
+}
+
+test "what a command printed and how it ended is what OpenCode tells the model" {
+    let calls = [
+        ("echo out; echo err >&2", ""), ("true", ""), ("echo no; exit 3", ""), ("exit 4", ""), ("kill -TERM $$$$", ""), ("echo 'a  $$b' \"c\\\"d\" z*nothing", ""),
+        ("read x; echo \"got:$$x\"; echo $$PAGER $$AGENT $$OPENCODE_SESSION_ID", ""), ("pwd -P", ",\"workdir\":\"src\""), ("pwd", ",\"workdir\":\"none\""), ("pwd", ",\"workdir\":\"a.txt\""), ("echo \0", ""),
+    ]
+    let first = commanding([calling([("shell", shell_args(c.0, c.1)) for c in calls])])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("jobs")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = small_project(t.path())?
+        perform(stage_setup(root, false)) { mut p =>
+            let sid = p.does("go")
+            let got = answers_of(sid)
+            assert got.len() == calls.len()
+            assert got[0] == ("out\nerr\n", "{\"status\":\"completed\",\"truncated\":false,\"exit\":0}", CallState.Done)
+            assert got[1].0 == "(no output, exit code 0)"
+            assert got[2] == ("no\n\nExit code: 3", "{\"status\":\"completed\",\"truncated\":false,\"exit\":3}", CallState.Done)
+            assert got[3].0 == "(no output)\nExit code: 4"
+            assert got[4] == ("(no output)\nExit code: 143 (SIGTERM)", "{\"status\":\"completed\",\"truncated\":false,\"signal\":\"SIGTERM\"}", CallState.Done)
+            assert got[5].0 == "a  $$b c\"d z*nothing\n"
+            assert got[6].0 == "got:\ncat 1 $sid\n"
+            assert got[7].0 == "$root/src\n"
+            assert got[8].0 == "Unable to execute command: pwd" && got[8].2 == .Failed
+            assert got[9].0 == "Unable to execute command: pwd"
+            assert got[10].0.starts_with("Unable to execute command: echo ")
+            // Nothing is kept when the answer holds everything.
+            assert how_many(p.get("/api/shell")) == 0
+        }
+        assert std.sys.Fs.list("$root/data/tool-output")?.is_empty() && std.sys.Fs.list("$root/data/$LOCKS")?.is_empty()
+    }
+}
+
+test "a command in the background answers at once, and its end wakes the session" {
+    let first = commanding([calling([("shell", shell_args("echo hello; sleep 0.4; echo bye; exit 2", ",\"background\":true"))]), [say("Waiting."), done(.Stop)], [say("Saw it."), done(.Stop)]])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("jobs")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = small_project(t.path())?
+        perform(stage_setup(root, false)) { mut p =>
+            let sid = p.does("go")
+            let (text, metadata, _) = answers_of(sid)[0]
+            let id = id_in(text)
+            let v = json_of(metadata)
+            assert ocb.text_at(v, "shellID") == id && ocb.text_at(v, "status") == "running" && ocb.num_at(v, "pid") > 0
+            assert text == "Command moved to the background (shell ID: $id).\nPID: ${ocb.num_at(v, "pid")}\nOutput is streaming to: $root/data/tool-output/$id.out\n$BACKGROUND_INSTRUCTION"
+            // While it runs it is in the lists, and what it printed can be read.
+            let list = p.get("/api/shell").get("data") ?? std.json.Value.Null
+            assert list.len() == 1 && ocb.text_at(list.at(0) ?? std.json.Value.Null, "id") == id && under(list.at(0) ?? std.json.Value.Null, "metadata", "sessionID") == sid
+            assert under(p.get("/api/shell/$id"), "data", "status") == "running"
+            while under(p.get("/api/shell/$id/output"), "data", "output").is_empty() {}
+            assert under(p.get("/api/shell/$id/output"), "data", "output") == "hello\n"
+            assert how_many(p.get("/api/experimental/job?sessionID=$sid")) == 1
+            // The report that holds if the program goes away now.
+            Curtain.open { mut s => assert s.queued.any({ q => q.0 == sid && q.1.prompt.text.contains("state=\"cancelled\"") && q.1.prompt.text.contains("\nCommand cancelled because the server restarted\n") }) }
+            assert ocb.text_at(p.sees("shell.exited"), "id") == id
+            let _ = p.sees("session.execution.succeeded")
+            assert reports_of(sid) == ["<background-result kind=\"shell\" id=\"$id\" state=\"completed\" command=\"echo hello; sleep 0.4; echo bye; exit 2\">\nhello\nbye\n\n\nExit code: 2\n</background-result>"]
+            assert saved(sid)[saved(sid).len() - 1].pieces == [Piece.Text { text: "Saw it." }]
+            Curtain.open { mut s => assert s.queued.is_empty() }
+            assert under(p.get("/api/shell/$id"), "data", "status") == "exited" && how_many(p.get("/api/shell")) == 0
+        }
+    }
+}
+
+test "a command that takes too long goes on in the background, and one with a limit there is stopped" {
+    let mark = "ocb-limit-${std.os.current_pid()}"
+    let first = commanding([calling([("shell", shell_args("echo begun; sleep 1; echo ended", ",\"timeout\":300"))]), [say("a"), done(.Stop)], calling([("shell", shell_args("trap '' TERM; (exec -a $mark sleep 60) & echo a; wait; sleep 60", ",\"timeout\":500,\"background\":true"))])])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("jobs")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = small_project(t.path())?
+        perform(stage_setup(root, false)) { mut p =>
+            let sid = p.does("go")
+            let text = answers_of(sid)[0].0
+            assert text.contains(".out\n\nThe command did not finish within its timeout of 0.3 seconds and was moved to the background. Do not start another copy while it is running.\nYou will be notified")
+            // Its end wakes the model, which starts the other one.
+            let _ = p.sees("session.execution.succeeded")
+            assert reports_of(sid)[0].contains("state=\"completed\"") && reports_of(sid)[0].contains(">\nbegun\nended\n\n</background-result>")
+            let _ = p.sees("session.execution.succeeded")
+            assert reports_of(sid)[1].contains(">\na\n\n\nCommand timed out after 0.5 seconds. If it needs longer and isn't waiting for input, rerun with a larger timeout.\nExit code: 137 (SIGKILL)\n</background-result>")
+        }
+        assert all_gone(mark)
+    }
+}
+
+test "the person moves all that a turn waits for to the background" {
+    let first = commanding([calling([("shell", shell_args("echo first; sleep 1", ""))]), [say("Moved."), done(.Stop)]])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("jobs")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = small_project(t.path())?
+        perform(stage_setup(root, false)) { mut p =>
+            let sid = p.starts("build")
+            assert p.post("/api/session/$sid/background", "").0 == 204
+            p.says(sid, "go")
+            let _ = p.sees("shell.created")
+            assert p.post("/api/session/$sid/background", "").0 == 204
+            let _ = p.sees("session.execution.succeeded")
+            assert answers_of(sid)[0].0.starts_with("Command moved to the background (shell ID: ")
+            assert reports_of(sid)[0].starts_with("User requested that active blocking work be moved to the background.\n\nBackgrounded work:\n- shell: echo first; sleep 1\n\nThe backgrounded work is still unfinished.")
+            let _ = p.sees("session.execution.succeeded")
+            assert reports_of(sid)[1].contains("state=\"completed\" command=\"echo first; sleep 1\">\nfirst\n\n</background-result>")
+        }
+    }
+}
+
+test "a command that ends just as it is moved is told once, one way or the other" {
+    let rounds: u64 = 25
+    let replies: Vec<Vec<StageAct>> = []
+    for i in 0..rounds { replies.push(calling([("shell", shell_args("echo $i; sleep 0.0${i % 5}", ""))])) }
+    let first = commanding(replies)
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("jobs")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = small_project(t.path())?
+        perform(stage_setup(root, false)) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "go")
+            for i in 0..rounds {
+                let _ = p.sees("shell.created")
+                time_passes((i * 7) % 45, { => false })
+                let _ = p.post("/api/session/$sid/background", "")
+            }
+            while p.post("/api/experimental/session/$sid/wait", "").0 == 204 && how_many(p.get("/api/experimental/job?sessionID=$sid")) > 0 { time_passes(10, { => false }) }
+            time_passes(100, { => false })
+            let _ = p.post("/api/experimental/session/$sid/wait", "")
+            let got = answers_of(sid)
+            assert got.len() == rounds
+            let reports = reports_of(sid)
+            for i in 0..rounds {
+                let told: u64 = 0
+                for t in reports { if t.starts_with("<background-result ") && t.contains(">\n$i\n\n</background-result>") { told += 1 } }
+                if got[i].0.starts_with("Command moved") { assert told == 1 } else { assert got[i].0 == "$i\n" && told == 0 }
+            }
+        }
+    }
+}
+
+test "stopping a turn ends its commands with all they started, and the model reads what there was" {
+    let mark = "ocb-stop-${std.os.current_pid()}"
+    let far = "import os\nos.setsid()\nos.execvp('sleep', ['$mark-3', '60'])"
+    let command = "trap '' TERM; echo here; (exec -a $mark-1 sleep 60) & python3 -I -c ${"\""}$far${"\""} & while [ $$(pgrep -f '^$mark' | wc -l) -lt 2 ]; do sleep 0.01; done; echo all; sleep 60; sleep 60"
+    let first = commanding([calling([("shell", shell_args(command, ""))]), calling([("shell", shell_args("exec -a $mark-4 sleep 60", ""))])])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("jobs")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = small_project(t.path())?
+        perform(stage_setup(root, false)) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "go")
+            while !ocb.text_at(p.sees("session.tool.progress").get("metadata") ?? std.json.Value.Null, "output").contains("all") {}
+            let began = std.sys.Clock.now()
+            let _ = p.post("/api/session/$sid/interrupt", "")
+            let _ = p.sees("session.execution.interrupted")
+            let took = (std.sys.Clock.now() - began) / 1_000_000
+            assert took >= 450 && took < 1_500
+            let (text, metadata, state) = answers_of(sid)[0]
+            let id = id_in(text)
+            assert text == "here\nall\n\n[full output saved to $root/data/tool-output/$id.out]\n\nCommand interrupted by the user (shell ID: $id); it is still being stopped." && state == .Failed
+            assert ocb.flag_at(json_of(metadata), "interrupted")
+            let _ = p.sees("shell.exited")
+            assert all_gone(mark)
+            // One that ends when it is asked to is gone by the time that is told.
+            p.says(sid, "again")
+            let _ = p.sees("shell.created")
+            let _ = p.post("/api/session/$sid/interrupt", "")
+            let _ = p.sees("session.execution.interrupted")
+            let last = answers_of(sid)[1].0
+            assert last.starts_with("[no output; output file: ") && last.ends_with("Command interrupted by the user (shell ID: ${id_in(last)}).")
+        }
+        assert all_gone(mark)
+    }
+}
+
+test "a process that a command left behind neither holds the call open nor is touched, as in OpenCode" {
+    let mark = "ocb-left-${std.os.current_pid()}"
+    let first = commanding([calling([("shell", shell_args("(exec -a $mark sleep 60) & while ! pgrep -f '^$mark' >/dev/null; do sleep 0.01; done; echo done", ""))])])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("jobs")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = small_project(t.path())?
+        perform(stage_setup(root, false)) { mut p =>
+            let began = std.sys.Clock.now()
+            let sid = p.does("go")
+            assert answers_of(sid)[0].0 == "done\n" && (std.sys.Clock.now() - began) / 1_000_000 < 5_000
+        }
+        // Longer than the guard would take.
+        time_passes(2_300, { => false })
+        assert is_alive(mark)
+        let _ = std.sys.Process.run(command_of("pkill", ["-f", "^$mark"]))?
+        assert all_gone(mark)
+    }
+}
+
+test "commands in the background end with the program, and an interrupted turn leaves them alone" {
+    let mark = "ocb-quit-${std.os.current_pid()}"
+    let began: u64 = 0
+    let first = commanding([calling([("shell", shell_args("exec -a $mark-1 sleep 60", ",\"background\":true")), ("shell", shell_args("trap '' TERM; (exec -a $mark-2 sleep 60) & echo up; wait; sleep 60", ",\"background\":true"))]), [say("up"), .Hang]])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("jobs")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = small_project(t.path())?
+        perform(stage_setup(root, false)) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "go")
+            let _ = p.sees("session.text.started")
+            let _ = p.post("/api/session/$sid/interrupt", "")
+            let _ = p.sees("session.execution.interrupted")
+            while !is_alive("$mark-2") {}
+            assert is_alive("$mark-1") && how_many(p.get("/api/shell")) == 2
+            began = std.sys.Clock.now()
+        }
+        assert (std.sys.Clock.now() - began) / 1_000_000 < 1_500
+        assert all_gone(mark)
+    }
+}
+
+test "ending a command, or deleting its session, stops it" {
+    let mark = "ocb-end-${std.os.current_pid()}"
+    let first = commanding([calling([("shell", shell_args("exec -a $mark-1 sleep 60", ",\"background\":true")), ("shell", shell_args("exec -a $mark-2 sleep 60", ",\"background\":true"))])])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("jobs")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = small_project(t.path())?
+        perform(stage_setup(root, false)) { mut p =>
+            let sid = p.does("go")
+            let id = id_in(answers_of(sid)[0].0)
+            assert p.ask("DELETE", "/api/shell/$id", "").0 == 204
+            assert p.ask("GET", "/api/shell/$id", "") == (404, "{\"_tag\":\"ShellNotFoundError\",\"id\":\"$id\",\"message\":\"Shell command not found: $id\"}")
+            assert ocb.text_at(p.sees("shell.deleted"), "id") == id
+            let _ = p.sees("session.execution.succeeded")
+            assert reports_of(sid)[0].contains("state=\"cancelled\"") && all_gone("$mark-1") && is_alive("$mark-2")
+            assert p.ask("DELETE", "/api/shell/sh_none", "").0 == 204
+            assert p.ask("DELETE", "/api/session/$sid", "").0 == 204
+            let _ = p.sees("shell.exited")
+            assert all_gone(mark)
+        }
+    }
+}
+
+test "a command the person types runs at once, and the model reads of it with the next prompt" {
+    let first = commanding([[say("I see."), done(.Stop)]])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("jobs")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = small_project(t.path())?
+        perform(stage_setup(root, false)) { mut p =>
+            let sid = p.starts("build")
+            assert p.post("/api/session/$sid/shell", "{\"command\":\"echo out; echo $$AGENT-$$PAGER; exit 3\"}").0 == 204
+            let told = p.sees("session.shell.ended")
+            assert under(told, "output", "output") == "out\n-cat\n" && ocb.num_at(told.get("shell") ?? std.json.Value.Null, "exit") == 3
+            let m = saved(sid)[0]
+            assert m.kind == .Shell && m.text == "out\n-cat\n" && m.completed > 0 && m.ran is .Some(r) && r.status == "exited" && r.exit == .Some(3)
+            // The screen names the message after the event that began it.
+            for e in p.events { if ocb.text_at(e, "type") == "session.shell.started" { assert "msg_${ocb.text_at(e, "id")[4..]}" == m.id } }
+            assert p.count("session.execution.started") == 0
+            p.says(sid, "well?")
+            let _ = p.sees("session.execution.succeeded")
+            let id = if m.ran is .Some(r) { r.shell.clone() } else { "" }
+            assert reports_of(sid) == ["The following shell command was executed by the user:\n<background-result kind=\"shell\" id=\"$id\" state=\"completed\" command=\"echo out; echo $$AGENT-$$PAGER; exit 3\">\nout\n-cat\n\n\nExit code: 3\n</background-result>"]
+            assert p.post("/api/session/$sid/shell", "{\"command\":\" \"}").0 == 400
+        }
+    }
+}
+
+test "long output keeps its start and its end, and all of it can be read from the file" {
+    let first = commanding([calling([("shell", shell_args("i=1; while [ $$i -le 5000 ]; do echo line $$i; i=$$((i+1)); done; exit 2", "")), ("shell", shell_args("yes é | tr -d '\\n' | head -c 200000", ""))]), [say("a"), done(.Stop)], calling([("shell", shell_args("printf 'aé漢'; sleep 60", ",\"background\":true"))])])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("jobs")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = small_project(t.path())?
+        perform(stage_setup(root, false)) { mut p =>
+            let sid = p.does("go")
+            let (text, metadata, _) = answers_of(sid)[0]
+            let path = ocb.text_at(json_of(metadata), "outputPath")
+            assert text.starts_with("line 1\nline 2\n") && text.ends_with("\nline 5000\nExit code: 2")
+            assert text.contains("\nline 1000\n\n[lines 1001-4000 of 5000 cut (29 KB); full output saved to $path]\n\nline 4001\n")
+            assert (std.sys.Fs.read_text(path) ?? "") == numbered(1, 5_000)
+            if (try std.sys.Fs.stat(path)).ok() is .Some(st) { assert st.mode & 0o777 == 0o600 } else { assert false }
+            // One endless line is cut inside, at whole characters.
+            let wide = answers_of(sid)[1].0
+            assert wide.len() < 52_000 && wide.contains("é\n\n[part of line 1 of 1 cut (") && !wide.contains("\u{fffd}")
+            // Pages end and begin at whole characters too.
+            p.says(sid, "more")
+            let _ = p.sees("session.execution.succeeded")
+            let id = id_in(answers_of(sid)[2].0)
+            while ocb.num_at(p.get("/api/shell/$id/output").get("data") ?? std.json.Value.Null, "size") < 6 {}
+            let page = p.get("/api/shell/$id/output?cursor=0&limit=2").get("data") ?? std.json.Value.Null
+            assert ocb.text_at(page, "output") == "a" && ocb.num_at(page, "cursor") == 1
+            let next = p.get("/api/shell/$id/output?cursor=2&limit=100").get("data") ?? std.json.Value.Null
+            assert ocb.text_at(next, "output") == "漢" && ocb.num_at(next, "cursor") == 6 && ocb.num_at(next, "size") == 6
+        }
+    }
+}

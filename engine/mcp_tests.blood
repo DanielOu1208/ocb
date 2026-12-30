@@ -1,0 +1,300 @@
+namespace engine
+
+test "addresses are taken apart and put together" {
+    assert origin_of("https://X.example:443/a?b") == "https://x.example" && origin_of("http://localhost:80") == "http://localhost" && origin_of("http://127.0.0.1:81/x") == "http://127.0.0.1:81"
+    assert origin_of("ftp://x") == "" && origin_of("https://a@b.example/") == "" && origin_of("https://") == ""
+    assert path_of("https://x.example") == "/" && path_of("https://x.example/a/b?c=/d") == "/a/b" && path_of("https://x.example?c=/d") == "/"
+    let base = "https://x.example/a/b?c"
+    assert address_from(base, "https://y.example/z") == "https://y.example/z" && address_from(base, "/z?1") == "https://x.example/z?1"
+    assert address_from(base, "?1") == "https://x.example/a/b?1" && address_from(base, "z") == "https://x.example/a/z"
+    // This would be another server.
+    assert address_from(base, "//y.example/z") == ""
+    assert port_of("http://127.0.0.1:81/x") == 81 && port_of("http://localhost/x") == 0
+}
+
+test "events are read however the stream is cut" {
+    let text = "retry: 50\r\nid: a1\r\ndata: \r\n\r\n: only a word\nevent: endpoint\ndata: /m\n\ndata: {\"a\":\ndata: 1}\nid: a2\n\ndata: the end is missing"
+    let raw: [u8] = text
+    for size in [1u64, 2, 3, 7, 1_000] {
+        let e = McpEvents {}
+        let heard: Vec<str> = []
+        let at: u64 = 0
+        while at < raw.len() {
+            let end = std.num.min(at + size, raw.len())
+            assert e.feed(raw[at..end]) { kind, data => heard.push("$kind=$data") }
+            at = end
+        }
+        assert heard == ["message=", "endpoint=/m", "message={\"a\":\n1}"] && e.last_id == "a2" && e.retry_ms == 50
+    }
+    let long = McpEvents { raw: std.bytes.Bytes.from_vec(Vec.filled<u8>(LINE_MAX, 'x')) }
+    assert !long.feed(b"x") { _, _ => }
+}
+
+test "a reply with a list of messages is read one by one" {
+    assert messages_in(" {\"id\":1}") == [" {\"id\":1}"] && messages_in("[{\"id\":1},{\"id\":2}]") == ["{\"id\":1}", "{\"id\":2}"] && messages_in("[oops").is_empty()
+}
+
+priv fn web(url: str) -> McpDef { McpDef { name: "web", voice: .Own, url: url.clone() } }
+priv fn link_to(d: McpDef, session: str) -> McpLink { McpLink { def: d.clone(), way: .Posts, url: d.url.clone(), session: session.clone(), version: "", lock: "" } }
+priv fn said(status: u16, body: str) -> McpReply { McpReply { head: HttpHead { status }, plain: std.bytes.Bytes.from_vec(std.bytes.of_str(body)) } }
+
+test "a refusal over HTTP says what it means" {
+    let x = link_to(web("https://x.example/mcp"), "s1")
+    let new = link_to(web("https://x.example/mcp"), "")
+    assert status_fault(x, said(404, "")) == (McpFault { kind: .Forgotten, text: "It does not know this session any more", status: 404, session: "s1" })
+    assert status_fault(x, said(400, "{\"error\":{\"message\":\"Bad Request: Server not initialized\"}}")).kind == .Forgotten
+    // A method that it does not know is no reason to begin anew.
+    assert status_fault(x, said(404, "{\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")).kind == .Missing
+    assert status_fault(new, said(404, "<html>no</html>")) == (McpFault { kind: .Missing, text: "It answered with status 404", status: 404 })
+    assert status_fault(new, said(500, "{\"error\":\"oh\\u001b[31m no\"}")).text == "It answered with status 500: oh no"
+    assert status_fault(new, said(503, "")).kind == .Passing && status_fault(new, said(501, "")).kind == .Broken && status_fault(new, said(429, "")).kind == .Passing
+    assert status_fault(new, said(401, "")) == (McpFault { kind: .SignIn, text: "It wants a sign-in", status: 401 })
+    let keyed = link_to(McpDef { headers: [("AUTHORIZATION", "Bearer x")], ..web("https://x.example/mcp") }, "")
+    assert status_fault(keyed, said(401, "")).text == "It refused the key in the settings" && !keyed.def.can_sign_in()
+}
+
+test "a key goes nowhere without https, and only to its server" {
+    let d = McpDef { headers: [("X-Key", "k")], ..web("http://nas.example/mcp") }
+    assert !link_to(d, "").request("", 1).open && !link_to(web("http://nas.example/mcp"), "").request("token", 1).open && link_to(web("http://nas.example/mcp"), "").request("", 1).open
+    assert http_refusal(link_to(d, "").request("", 1)).contains("must start with https://") && http_refusal(link_to(web("http://nas.example/mcp"), "").request("", 1)).is_empty()
+    let far = web("https://x.example/mcp")
+    let near = web("http://127.0.0.1:1/mcp")
+    // A server elsewhere must not have requests sent to this computer.
+    assert far.may_use("https://y.example/token") && !far.may_use("http://y.example/token") && !far.may_use("http://127.0.0.1:1/token") && near.may_use("http://localhost:2/token")
+    assert !far.may_use("https://a@y.example/") && !far.may_use("javascript:alert(1)") && !far.may_use("https://y.example/ x") && !near.may_use("http://localhost.example/x")
+}
+
+test "what a server says about its sign-in is read" {
+    let h = "Basic realm=\"x\", Bearer realm=\"scope=no\", error=\"invalid_token\", resource_metadata=\"https://x.example/a\\\"b\", scope=files:read"
+    assert challenge_value(h, "resource_metadata") == "https://x.example/a\"b" && challenge_value(h, "scope") == "files:read" && challenge_value(h, "other") == ""
+    assert challenge_value("Basic scope=\"x\"", "scope") == "" && challenge_value("bearer scope = \"a b\"", "scope") == "a b" && challenge_value("Bearer scope", "scope") == ""
+    assert well_known("https://x.example/a/b/", "what") == ["https://x.example/.well-known/what/a/b", "https://x.example/.well-known/what"] && well_known("https://x.example", "what").len() == 1
+    assert is_for("https://x.example/", "https://x.example/mcp") && is_for("https://x.example/mcp", "https://x.example/mcp?a") && !is_for("https://x.example/m", "https://x.example/mcp") && !is_for("https://y.example/", "https://x.example/")
+    assert same_issuer("https://a.example", "https://a.example/") && !same_issuer("https://a.example", "https://b.example") && !same_issuer("https://a.example", "")
+    assert same_issuer("https://login.example/common/v2.0", "https://login.example/{tenantid}/v2.0") && !same_issuer("https://login.example/common/v2.0", "https://evil.example/{tenantid}/v2.0")
+}
+
+test "a program shows its secret the way that is asked for" {
+    let c = McpClient { id: "me/1", secret: "a:b" }
+    assert way_for("", ["client_secret_basic"]) == "none" && way_for("s", []) == "client_secret_basic" && way_for("s", ["none", "client_secret_post"]) == "client_secret_post"
+    assert shown_client(c, "client_secret_basic") == ([], ["Authorization: Basic ${std.enc.base64_str(b"me%2F1:a%3Ab", .Standard)}"])
+    assert shown_client(c, "client_secret_post").0.len() == 2 && shown_client(c, "none").0 == [("client_id", "me/1")]
+}
+
+test "tools are described the same way whatever order a server has" {
+    let a = tool_schema(json_of("{\"required\":[\"b\",\"a\"],\"properties\":{\"b\":{\"enum\":[\"z\",\"y\"],\"default\":{\"q\":1,\"p\":2}},\"a\":{\"type\":\"object\",\"required\":[\"d\",\"c\"]}},\"additionalProperties\":false}"))
+    let b = tool_schema(json_of("{\"additionalProperties\":false,\"type\":\"object\",\"properties\":{\"a\":{\"required\":[\"c\",\"d\"],\"type\":\"object\"},\"b\":{\"default\":{\"p\":2,\"q\":1},\"enum\":[\"z\",\"y\"]}},\"required\":[\"a\",\"b\"]}"))
+    assert a == b && a == "{\"type\":\"object\",\"properties\":{\"a\":{\"required\":[\"c\",\"d\"],\"type\":\"object\"},\"b\":{\"default\":{\"p\":2,\"q\":1},\"enum\":[\"z\",\"y\"]}},\"required\":[\"a\",\"b\"],\"additionalProperties\":false}"
+    // What providers would refuse is left out.
+    assert tool_schema(json_of("{\"properties\":[],\"required\":\"a\"}")) == "{\"type\":\"object\"}"
+}
+
+test "a tool that cannot be used says why" {
+    let ok = read_tool("my server", json_of("{\"name\":\"do.it\",\"description\":\"Does\",\"inputSchema\":{},\"annotations\":{\"readOnlyHint\":true}}"))
+    assert ok is .Ok(t) && t.name == "my_server_do_it" && t.own_name == "do.it" && t.reads && t.asks && t.about == "Does"
+    for (json, why) in [("{}", "a tool without a name"), ("{\"name\":\"a\"}", "a: what it takes is not described"), ("{\"name\":\"a\",\"inputSchema\":{\"type\":\"string\"}}", "a: what it takes is not an object")] {
+        let bad = read_tool("s", json_of(json))
+        assert bad is .Err(e) && e == why
+    }
+    let long = read_tool("s", json_of("{\"name\":\"a\",\"description\":\"${std.text.repeat("x", 300_000)}\",\"inputSchema\":{}}"))
+    assert long is .Err(e) && e == "a: its description is too long"
+}
+
+priv fn out(json: str) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } { mcp_outcome(json_of(json), "/nowhere") }
+
+test "what a tool came back with is told as in OpenCode" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("mcp")?
+        defer std.test.TempDir.close_quiet(move t)
+        assert out("{\"content\":[],\"structuredContent\":{\"a\":1}}").text == "{\"a\":1}" && out("{\"content\":[{\"type\":\"text\",\"text\":\"x\"}],\"structuredContent\":{\"a\":1}}").text == "x"
+        assert out("{}").text == "" && !out("{}").failed
+        assert out("{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\" no \\n\"}]}") == (Outcome { text: "no", failed: true })
+        assert out("{\"isError\":true,\"structuredContent\":{\"why\":1}}").text == "{\"why\":1}" && out("{\"isError\":true,\"content\":[]}").text == "MCP tool returned an error"
+        // What it says it is does not matter: a provider would refuse a picture that is none, with all that is said later.
+        let png = SMALL_PNG
+        let kept = mcp_outcome(json_of("{\"content\":[{\"type\":\"image\",\"mimeType\":\"IMAGE/JPEG; x\",\"data\":\"${png[..8]}\\n${png[8..]}\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AAAA\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"%\"}]}"), t.path())
+        assert kept.files.len() == 1 && kept.files[0].mime == "image/png" && kept.files[0].size == 70 && kept.text == "[2 images omitted: could not be decoded.]"
+    }
+}
+
+priv const QUESTION: str = "{\"message\":\"m\",\"requestedSchema\":{\"type\":\"object\",\"required\":[\"a\"],\"properties\":{\"a\":{\"type\":\"string\",\"title\":\"string with format email\",\"description\":\"Your address\",\"format\":\"email\"},\"b\":{\"type\":\"string\",\"enum\":[\"x\",\"y\"],\"enumNames\":[\"Ex\"]},\"c\":{\"type\":\"array\",\"items\":{\"anyOf\":[{\"const\":\"p\",\"title\":\"Pe\"}]},\"minItems\":1}}}}"
+
+test "a server's question becomes a form in OpenCode's words" {
+    let fields = asked_fields(json_of(QUESTION))
+    assert fields[0] == "{\"key\":\"a\",\"title\":\"Your address\",\"required\":true,\"type\":\"string\",\"format\":\"email\"}"
+    assert fields[1] == "{\"key\":\"b\",\"title\":\"b\",\"type\":\"string\",\"custom\":false,\"options\":[{\"value\":\"x\",\"label\":\"Ex\"},{\"value\":\"y\",\"label\":\"y\"}]}"
+    assert fields[2] == "{\"key\":\"c\",\"title\":\"c\",\"type\":\"multiselect\",\"custom\":false,\"options\":[{\"value\":\"p\",\"label\":\"Pe\"}],\"minItems\":1}"
+    assert asked_fields(json_of("{\"mode\":\"url\",\"url\":\"https://x.example/a\"}")) == ["{\"key\":\"elicitation\",\"type\":\"external\",\"url\":\"https://x.example/a\"}"]
+    assert asked_fields(json_of("{\"mode\":\"url\",\"url\":\"javascript:x\"}")).is_empty() && asked_fields(json_of("{}")).is_empty()
+}
+
+priv fn fault(answer: str) -> str { asked_fault("{\"fields\":[{\"key\":\"a\",\"type\":\"string\",\"required\":true},{\"key\":\"n\",\"type\":\"integer\"},{\"key\":\"c\",\"type\":\"multiselect\"}]}", json_of(answer)) }
+
+test "answers to a server have to fit its question" {
+    let form = "{\"fields\":[${std.text.join(asked_fields(json_of(QUESTION)), ",")},{\"key\":\"n\",\"type\":\"integer\"}]}"
+    assert asked_fault(form, json_of("{\"a\":\"x\",\"c\":[\"p\"],\"n\":3}")) == ""
+    assert fault("{}") == "This needs an answer: a" && fault("{\"a\":1}") == "Wrong kind of answer for form field: a" && fault("{\"a\":\"x\",\"c\":[1]}") == "Wrong kind of answer for form field: c"
+    assert fault("{\"a\":\"x\",\"z\":1}") == "Unknown form field: z" && fault("[]") == "The answer must be an object"
+    assert given_answer(.Cancelled { message: "" }, false) == "{\"action\":\"cancel\"}" && given_answer(.Answered { answer: "{\"a\":\"x\"}" }, false) == "{\"action\":\"accept\",\"content\":{\"a\":\"x\"}}"
+    assert given_answer(.Answered { answer: "{\"elicitation\":true}" }, true) == "{\"action\":\"accept\"}" && given_answer(.Answered { answer: "{\"ok\":false}" }, false) == "{\"action\":\"decline\"}"
+}
+
+/// Writes the person's settings with these servers.
+priv fn have_servers(dir: str, servers: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("$dir/home/.config/opencode") ?? ()
+    std.sys.write_text("$dir/home/.config/opencode/opencode.json", "{\"mcp\":{$servers}}") ?? ()
+}
+
+fn Hub.phases(h: Hub) -> Vec<str> { h.state.with { mut s => ["${x.def.name} ${x.phase.word()} ${x.live}" for x in s.servers.list] } }
+fn Hub.asks_mcp(h: Hub, method: str, path: str, mut todo: Vec<Job>) -> (u16, str) needs { Io, Parts } { h.answer(Call { number: 1, method: method.clone(), path: "/api/$path", body: "" }, mut todo) }
+
+test "servers follow the settings, and the person's word goes over them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("mcp")?
+        defer std.test.TempDir.close_quiet(move t)
+        have_servers(t.path(), "\"a\":{\"type\":\"local\",\"command\":[\"no-such-program\"]},\"b\":{\"type\":\"remote\",\"url\":\"https://x.example/mcp\",\"enabled\":false}")
+        with_hub(stage_setup(t.path(), false)) { h =>
+            let todo: Vec<Job> = []
+            h.mcp_jobs(mut todo)
+            assert todo.len() == 1 && h.phases() == ["a pending true", "b disabled false"]
+            // The same settings again change nothing.
+            h.mcp_jobs(mut todo)
+            assert todo.len() == 1
+            h.run_mcp_server("a")
+            assert h.phases() == ["a failed false", "b disabled false"]
+            let list = h.asks_mcp("GET", "mcp", mut todo)
+            assert list.0 == 200 && list.1.contains("{\"name\":\"a\",\"status\":{\"status\":\"failed\",\"error\":\"There is no program no-such-program\"},\"leftOut\":[]}")
+            assert list.1.contains("{\"name\":\"b\",\"status\":{\"status\":\"disabled\"},\"integrationID\":\"mcp:b\",\"leftOut\":[]}")
+            assert h.asks_mcp("POST", "experimental/mcp/none/connect", mut todo).0 == 404 && h.asks_mcp("DELETE", "experimental/mcp/a", mut todo).0 == 404
+            assert h.asks_mcp("POST", "experimental/mcp/b/connect", mut todo).0 == 204 && todo.len() == 2 && h.phases()[1] == "b pending true"
+            // Called off before it began.
+            assert h.asks_mcp("POST", "experimental/mcp/b/disconnect", mut todo).0 == 204 && h.phases()[1] == "b disabled true"
+            h.run_mcp_server("b")
+            assert h.phases()[1] == "b disabled false" && !h.has_partner("mcp b")
+            assert h.server_login("b") == .Some("b") && h.server_login("a").is_none() && h.server_login("none").is_none()
+            h.state.with { mut s => s.settings.mcp = [McpDef { command: ["other"], ..s.settings.mcp[0].clone() }] }
+            h.mcp_jobs(mut todo)
+            assert h.phases() == ["a pending true"] && todo.len() == 3
+            assert told_so_far(h).contains("\"type\":\"mcp.status.changed\"")
+        }
+    }
+}
+
+test "a call of a server that is not there says what to do" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("mcp")?
+        defer std.test.TempDir.close_quiet(move t)
+        have_servers(t.path(), "\"a\":{\"type\":\"local\",\"command\":[\"no-such-program\"]}")
+        with_hub(stage_setup(t.path(), false)) { h =>
+            let todo: Vec<Job> = []
+            h.mcp_jobs(mut todo)
+            h.run_mcp_server("a")
+            assert h.server_ready("a", 0) == "MCP server \"a\" is not connected: There is no program no-such-program. Reconnect it from /mcps."
+            for (phase, words) in [(McpPhase.Disabled, "is disabled."), (.NeedsAuth, "needs authentication: why. Sign in from /mcps.")] {
+                h.state.with { mut s => s.servers.list[0].phase = phase; s.servers.list[0].error = "why" }
+                assert h.server_ready("a", 0) == "MCP server \"a\" $words"
+            }
+            assert h.server_ready("b", 0) == "MCP server \"b\" is not available"
+        }
+    }
+}
+
+test "what a server had last time is offered until it is there" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("mcp")?
+        defer std.test.TempDir.close_quiet(move t)
+        have_servers(t.path(), "\"a\":{\"type\":\"local\",\"command\":[\"x\"]}")
+        for round in 0u64..3 {
+            // Other settings may mean other tools.
+            if round == 2 { have_servers(t.path(), "\"a\":{\"type\":\"local\",\"command\":[\"x\",\"--more\"]}") }
+            with_hub(stage_setup(t.path(), false)) { h =>
+                let todo: Vec<Job> = []
+                h.mcp_jobs(mut todo)
+                assert h.extra_tool("a_go").is_some() == (round == 1)
+                if round == 1 {
+                    let tools = h.tools_for([])
+                    assert h.with_server_advice("S", tools) == "S\n\n<mcp_instructions>\n  <server name=\"a\">\n    Say please\n  </server>\n</mcp_instructions>"
+                    // Not when the rules leave none of them.
+                    assert h.with_server_advice("S", h.tools_for([Rule { action: "a_*", resource: "*", effect: .Deny }])) == "S"
+                }
+                h.state.with { mut s => s.servers.list[0].advice = "Say please" }
+                let tool = ExtraTool { name: "a_go", own_name: "go", maker: .Mcp { server: "a" }, about: "Goes" }
+                h.keep_tools("a", [tool])
+                let files = std.sys.Fs.list("${h.setup.place.data}/mcp") ?? []
+                assert files.len() == if round == 2 { 2 } else { 1 }
+                assert (std.sys.Fs.stat("${h.setup.place.data}/mcp/${files[0].name}")?.mode) & 0o777 == 0o600
+            }
+        }
+    }
+}
+
+test "a program that ended is gone, even when something it started holds its output open" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("mcp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (why, _) = with_partner(stage_setup(t.path(), false), "import subprocess, sys\nsubprocess.Popen(['/bin/sleep', '76'])\nsys.stdin.readline()\nsys.exit(5)\n", { h =>
+            let left = h.partner_call("p", "x", "{}", 1, 20_000)
+            assert left == .Err(.Gone)
+        })
+        assert why == "it ended with exit code 5"
+    }
+}
+
+test "a program that reads nothing can be told to end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("mcp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (why, _) = with_partner(stage_setup(t.path(), false), "import time\ntime.sleep(76)\n", { h =>
+            let late = h.partner_call("p", "x", "\"${std.text.repeat("x", 500_000)}\"", 1, 300)
+            assert late == .Err(.TooSlow)
+        })
+        assert why.is_empty()
+    }
+}
+
+test "settings that mean nothing here are told" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("mcp")?
+        defer std.test.TempDir.close_quiet(move t)
+        have_servers(t.path(), "\"a\":{\"type\":\"remote\",\"url\":\"https://x.example\",\"identity\":\"work\",\"protocol\":\"2026-07-28\",\"oauth\":{\"auth_server_metadata_url\":\"https://y.example/m\"}}")
+        with_hub(stage_setup(t.path(), false)) { h =>
+            let s = h.state.with { mut s => (s.settings.faults.clone(), s.settings.mcp[0].metadata.clone()) }
+            assert s.0 == ["MCP server a: `identity` is not supported here", "MCP server a: that `protocol` is not supported here, only those up to 2025-11-25"] && s.1 == "https://y.example/m"
+        }
+    }
+}
+
+test "what is asked for a call goes when the call has ended" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("mcp")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_hub(stage_setup(t.path(), false)) { h =>
+            let by = McpCaller { sid: "ses_1", slot: 1, call: "msg_1 call_1", dir: h.setup.place.root.clone() }
+            for (id, call) in [("frm_1", "msg_1 call_1"), ("frm_2", "msg_1 call_2")] {
+                h.state.with { mut s => s.forms.push(Form { id: id.clone(), sid: "ses_1", slot: 1, directory: "/p", json: "{}", several: [], by_server: true, call: call.clone() }) }
+            }
+            h.end_questions(by)
+            let told = told_so_far(h)
+            assert told.count("form.cancelled") == 1 && told.contains("frm_1") && h.state.with({ mut s => [f.id.clone() for f in s.forms] }) == ["frm_2"]
+            // The same for leave that a plugin asks for while its tool runs. Whoever waits for the answer hears of it.
+            let r = Run { sid: "ses_1", slot: 1, place: h.setup.place.clone() }
+            scope {
+                let asks = fork { h.permit(r, "msg_1", "call_1", Gate { action: "deploy", resources: ["live"] }) is .Refused { why } && why == "The call has ended" }
+                while h.state.with({ mut s => s.asks.is_empty() }) { let _ = h.pause.acquire_timeout(1, std.time.millis(5)) }
+                h.end_asks("ses_1", "call_1")
+                assert std.tasks.Task.join_ok(move asks)
+            }
+            assert told_so_far(h).contains("permission.replied") && h.state.with({ mut s => s.asks.is_empty() })
+        }
+    }
+}
+
+test "a server's prompt says what it needs, and what is left out is not sent" {
+    let v = std.json.Value.parse("{\"name\":\"odd name\",\"description\":\"d\",\"arguments\":[{\"name\":\"who\",\"required\":true},{\"name\":\"how\"}]}")?
+    let p = read_prompt("my server", v) ?? McpPrompt { name: "", own_name: "" }
+    assert p == (McpPrompt { name: "my_server:odd_name", own_name: "odd name", about: "d", takes: [("who", true), ("how", false)] })
+    assert prompt_call(p, "") == .Err("/my_server:odd_name needs who. Usage: /my_server:odd_name <who> [how]")
+    assert prompt_call(p, "'a b'") == .Ok("{\"name\":\"odd name\",\"arguments\":{\"who\":\"a b\"}}") && prompt_call(p, "a b c") == .Ok("{\"name\":\"odd name\",\"arguments\":{\"who\":\"a\",\"how\":\"b\"}}")
+    let said = "{\"messages\":[{\"content\":{\"type\":\"text\",\"text\":\"One\"}},{\"content\":{\"type\":\"image\",\"data\":\"x\"}},{\"content\":{\"type\":\"resource\",\"resource\":{\"text\":\"Two\"}}}]}"
+    assert prompt_words(std.json.Value.parse(said)?) == "One\n\nTwo" && read_prompt("s", std.json.Value.parse("{}")?).is_none()
+}

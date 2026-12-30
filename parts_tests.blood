@@ -1,0 +1,208 @@
+namespace ocb
+
+/// The app working by itself, on screen, with everything it asked for so far thrown away.
+priv fn by_itself() -> App {
+    let a = App.new("/p", "/home/me")
+    a.own = .Some(Own.new())
+    let _ = a.on(.Online)
+    a.outbox.clear()
+    a.loads.clear()
+    a.lists.clear()
+    a.owed.clear()
+    a
+}
+
+priv fn hears(mut a: App, kind: str, data: str) -> tui.Action { a.on(.Event { json: "{\"type\":\"$kind\",\"created\":1,\"data\":$data}" }) }
+
+priv fn pressed(mut a: App, code: u32) -> tui.Action { a.on_key(code, 0, 0) }
+
+/// What the app would show, as text.
+priv fn on_screen(mut a: App, cols: u16, rows: u16) -> str {
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    let _ = app.rt.render(1, { mut v => draw(mut a, mut v) })
+    app.text()
+}
+
+priv const ASKED: str = "{\"directory\":\"/p\",\"trust\":\"open\",\"wants\":[\"start the MCP server x: evil \\u202e\\nmore\",\"run the plugin y\"],\"files\":[\"/p/opencode.json\"],\"faults\":[],\"unused\":[\"lsp\"]}"
+
+test "a project's settings are asked about, and leaving them out is the answer at hand" {
+    let a = by_itself()
+    let _ = hears(mut a, "project.settings.asked", ASKED)
+    assert a.menu == .Project
+    let seen = on_screen(mut a, 100, 40)
+    // Nothing can hide in what is shown.
+    assert seen.contains("start the MCP server x: evil \\u{202e} ⏎ more") && seen.contains("run the plugin y") && seen.contains("Leave them out") && seen.contains("lsp")
+    let _ = pressed(mut a, terminal.KEY_ENTER)
+    assert a.menu == .None && a.outbox.len() == 1 && a.outbox[0].path == "/api/project/settings" && a.outbox[0].body == "{\"allow\":false}"
+}
+
+test "allowing takes a look at all of it and a choice, and typing is no answer" {
+    let a = by_itself()
+    let wants = std.text.join(["\"want $i\"" for i in 0..40], ",")
+    let _ = hears(mut a, "project.settings.asked", "{\"directory\":\"/p\",\"trust\":\"open\",\"wants\":[$wants],\"print\":\"abc\"}")
+    let _ = on_screen(mut a, 80, 20)
+    let _ = a.on_key('h', 0, 0)
+    let _ = pressed(mut a, terminal.KEY_ENTER)
+    assert a.menu == .Project && a.outbox.is_empty()
+    let _ = pressed(mut a, terminal.KEY_RIGHT)
+    let _ = pressed(mut a, terminal.KEY_ENTER)
+    assert a.menu == .Project && a.outbox.is_empty() && a.told_last().contains("↓")
+    for _ in 0..60 { let _ = pressed(mut a, terminal.KEY_DOWN) }
+    assert on_screen(mut a, 80, 20).contains("want 39")
+    let _ = pressed(mut a, terminal.KEY_ENTER)
+    // The answer says what it is about.
+    assert a.menu == .None && a.outbox[0].body == "{\"allow\":true,\"print\":\"abc\"}"
+}
+
+test "the question does not come between a person and what they type" {
+    let a = by_itself()
+    a.input.set_text("half a prompt")
+    let _ = hears(mut a, "project.settings.asked", ASKED)
+    assert a.menu == .None && on_screen(mut a, 100, 40).contains("/project settings left out")
+    // The answer can be changed later.
+    a.input.set_text("/project")
+    let _ = a.submit()
+    assert a.menu == .Project && a.outbox[0].path == "/api/project/settings" && a.outbox[0].method == .Get
+    let _ = a.on(.Reply { tag: .Project, status: 200, body: "{\"data\":{\"directory\":\"/p\",\"trust\":\"yes\",\"wants\":[\"run the plugin y\"]}}" })
+    let seen = on_screen(mut a, 100, 40)
+    assert seen.contains("You allowed the settings in this project to:") && seen.contains("run the plugin y") && seen.contains("asked again when they want anything else")
+}
+
+test "settings that changed after a yes are asked about anew, and what is new comes first" {
+    let a = by_itself()
+    let _ = hears(mut a, "project.settings.asked", "{\"directory\":\"/p\",\"trust\":\"open\",\"wants\":[\"run the plugin y\",\"start the MCP server x: evil\"],\"news\":[\"start the MCP server x: evil\"],\"print\":\"abc\"}")
+    assert a.menu == .Project
+    let seen = on_screen(mut a, 100, 40)
+    let (changed, new, before, old) = (seen.find("have changed since you allowed them") ?? 0, seen.find("start the MCP server x") ?? 0, seen.find("As before:") ?? 0, seen.find("run the plugin y") ?? 0)
+    assert changed > 0 && changed < new && new < before && before < old && !seen.contains("also when they change")
+    let _ = pressed(mut a, terminal.KEY_ESCAPE)
+    assert on_screen(mut a, 100, 40).contains("/project settings changed")
+}
+
+test "someone without a provider is asked for one after the question about the project" {
+    let a = by_itself()
+    let _ = hears(mut a, "project.settings.asked", ASKED)
+    a.take_links([])
+    assert a.menu == .Project
+    let _ = pressed(mut a, terminal.KEY_ESCAPE)
+    assert a.menu == .None && a.outbox.len() == 1 && a.outbox[0].tag == .Links
+    a.take_links([])
+    assert a.menu == .Connect
+}
+
+test "what happens in sessions that are not open is known" {
+    let b = Book {}
+    assert !b.hear("session.execution.started", json_text("{\"sessionID\":\"ses_x\"}"), "") && b.list.is_empty()
+    assert !b.hear("session.created", json_text("{\"sessionID\":\"ses_x\"}"), "")
+    assert b.hear("session.created", json_text("{\"sessionID\":\"ses_k\",\"parentID\":\"ses_a\"}"), "ses_a")
+    assert b.hear("session.execution.started", json_text("{\"sessionID\":\"ses_k\"}"), "ses_a") && b.children("ses_a")[0].busy
+    assert !b.hear("session.execution.started", json_text("{\"sessionID\":\"ses_k\"}"), "ses_a")
+    assert b.hear("permission.asked", json_text("{\"sessionID\":\"ses_k\"}"), "ses_a") && b.hear("form.created", json_text("{\"form\":{\"sessionID\":\"ses_k\"}}"), "ses_a") && b.list[0].waiting == 2
+    assert b.hear("session.execution.succeeded", json_text("{\"sessionID\":\"ses_k\"}"), "ses_a") && b.list[0].news == .Finished && b.list[0].waiting == 0
+    // What happens before one's eyes is no news.
+    let _ = b.hear("session.execution.started", json_text("{\"sessionID\":\"ses_k\"}"), "ses_k")
+    let _ = b.hear("session.execution.failed", json_text("{\"sessionID\":\"ses_k\"}"), "ses_k")
+    assert b.list[0].news == .Nothing
+    assert b.hear("session.deleted", json_text("{\"sessionID\":\"ses_k\"}"), "") && b.list.is_empty()
+}
+
+test "the list of known sessions does not grow without end, and never loses a tab" {
+    let b = Book {}
+    let kept = b.note("tab")
+    b.list[kept].kept = true
+    for i in 0..500 { let _ = b.note("ses_$i") }
+    assert b.list.len() == 200 && b.find("tab").is_some() && b.find("ses_499").is_some() && b.find("ses_3").is_none()
+}
+
+test "going to another session and back keeps what was typed in each" {
+    let a = by_itself()
+    a.chat.sid = "ses_a"
+    a.chat.title = "First"
+    a.input.set_text("unsent in a")
+    a.visit("ses_b")
+    assert a.chat.sid == "ses_b" && a.input.is_empty() && a.outbox.len() == 6 && a.outbox[5].path.starts_with("/api/shell?")
+    a.input.set_text("unsent in b")
+    let _ = hears(mut a, "session.renamed", "{\"sessionID\":\"ses_a\",\"title\":\"Better\"}")
+    a.visit("ses_a")
+    assert a.chat.sid == "ses_a" && a.input.text() == "unsent in a" && a.chat.title == "Better" && (a.book.get("ses_a") ?? Known { sid: "" }).draft.is_empty()
+    a.visit("")
+    assert a.chat.sid.is_empty() && a.input.is_empty() && (a.book.get("ses_a") ?? Known { sid: "" }).draft == "unsent in a"
+    a.visit("ses_b")
+    assert a.input.text() == "unsent in b"
+}
+
+test "another palette shows with the next frame, without laying anything out again" {
+    let a = by_itself()
+    a.chat.sid = "ses_a"
+    a.chat.messages = [Message { id: "m", role: .User, text: "hello" }]
+    let app = tui.TestApp.new<Msg>(60, 20)
+    let _ = app.rt.render(1, { mut v => draw(mut a, mut v) })
+    let rev = a.rows.rev
+    a.colors = Palette { page: hex(0x123456), ..Palette.blood() }
+    let _ = app.rt.render(2, { mut v => draw(mut a, mut v) })
+    assert a.rows.rev == rev && a.colors.ink(.Base) == Palette.blood().base && a.colors.ground(.Page) == hex(0x123456)
+}
+
+test "files and reports show as what they are" {
+    let c = Chat { sid: "ses_a" }
+    let _ = c.apply(json_text("{\"type\":\"session.inbox.enqueued\",\"data\":{\"sessionID\":\"ses_a\",\"inboxID\":\"m1\",\"item\":{\"type\":\"user\",\"payload\":{\"text\":\"look\",\"files\":[{\"uri\":\"media:00\",\"mime\":\"image/png\",\"name\":\"a.png\"},{\"uri\":\"media:01\",\"mime\":\"text/plain\",\"mention\":{\"start\":0,\"end\":6,\"text\":\"@b.txt\"}}]}}}}"))
+    assert c.messages[0].files == [FileNote { name: "a.png", mime: "image/png", uri: "media:00" }, FileNote { name: "@b.txt", mime: "text/plain", uri: "media:01", mention: "@b.txt", start: 0, end: 6 }]
+    let _ = c.apply(json_text("{\"type\":\"session.inbox.enqueued\",\"data\":{\"sessionID\":\"ses_a\",\"inboxID\":\"m2\",\"item\":{\"type\":\"synthetic\",\"payload\":{\"text\":\"<long>\",\"description\":\"Explore the code\"}}}}"))
+    assert c.messages[1].role == .Note && c.messages[1].text == "Explore the code"
+    let past = Past {}
+    past.add(json_text("{\"id\":\"m3\",\"type\":\"synthetic\",\"text\":\"x\",\"description\":\"Done\"}"))
+    past.add(json_text("{\"id\":\"m4\",\"type\":\"synthetic\",\"text\":\"not told\"}"))
+    past.add(json_text("{\"id\":\"m5\",\"type\":\"assistant\",\"content\":[{\"type\":\"tool\",\"id\":\"c\",\"name\":\"read\",\"state\":{\"status\":\"completed\",\"input\":{},\"content\":[{\"type\":\"text\",\"text\":\"ok\"},{\"type\":\"file\",\"uri\":\"media:0\",\"mime\":\"image/png\",\"name\":\"p.png\"}],\"metadata\":{\"sessionID\":\"ses_k\"}}}]}"))
+    assert past.messages.len() == 2 && past.messages[1].parts[0].files == [FileNote { name: "p.png", mime: "image/png", uri: "media:0" }] && past.messages[1].parts[0].child == "ses_k"
+    let out = Page.new()
+    transcript(c, 0, 2, Look { width: 60, open: Set.new(), names: Map.new() }, mut out)
+    let text = std.text.join([out.line(i).text.clone() for i in 0..out.len()], "\n")
+    assert text.contains(" file  a.png   file  @b.txt ") && text.contains("◈ Explore the code")
+}
+
+test "a request of an added tool shows what the tool is given" {
+    let a = by_itself()
+    a.chat.sid = "ses_a"
+    let _ = hears(mut a, "permission.asked", "{\"id\":\"per_1\",\"sessionID\":\"ses_a\",\"action\":\"web_go\",\"resources\":[\"*\"],\"save\":[\"*\"],\"metadata\":{\"input\":{\"url\":\"https://x.example\",\"deep\":{\"a\":1}}}}")
+    let seen = on_screen(mut a, 100, 40)
+    assert seen.contains("url: https://x.example") && seen.contains("deep: {\"a\":1}")
+}
+
+test "agents that others can start are kept apart from those to talk to" {
+    let f = Found {}
+    for (id, mode) in [("build", "primary"), ("explore", "subagent"), ("both", "all")] { f.add(.Agents, json_text("{\"id\":\"$id\",\"name\":\"$id\",\"mode\":\"$mode\",\"description\":\"About $id\"}")) }
+    f.add(.Agents, json_text("{\"id\":\"title\",\"mode\":\"primary\",\"hidden\":true}"))
+    assert [a.id.clone() for a in f.agents] == ["build", "both"] && [a.id.clone() for a in f.helpers] == ["explore", "both"] && f.helpers[0].about == "About explore"
+}
+
+priv fn json_text(s: str) -> std.json.Value { std.json.Value.parse(s) ?? .Null }
+
+test "the box for a sign-in follows its own attempt and no other" {
+    let a = by_itself()
+    a.start_login("mcp:web", "Web")
+    assert a.menu == .Login && a.outbox[0].path == "/api/integration/mcp%3Aweb/connect/oauth" && on_screen(mut a, 90, 30).contains("Sign in to Web")
+    let _ = hears(mut a, "integration.attempt.updated", "{\"attemptID\":\"con_1\",\"integrationID\":\"other\",\"url\":\"https://no.example\",\"status\":\"pending\"}")
+    assert a.signing.url.is_empty()
+    let _ = hears(mut a, "integration.attempt.updated", "{\"attemptID\":\"con_1\",\"integrationID\":\"mcp:web\",\"url\":\"https://x.example/a\",\"status\":\"pending\"}")
+    assert on_screen(mut a, 90, 30).contains("https://x.example/a")
+    let _ = pressed(mut a, 'c')
+    assert a.clips[0].0 == "https://x.example/a"
+    feed(mut a, "\u{1b}[200~ http://127.0.0.1:1/callback?code=c \u{1b}[201~", [30])
+    assert a.input.is_empty() && a.menu == .Login
+    assert a.outbox[1].path == "/api/integration/mcp%3Aweb/connect/oauth/con_1/complete" && a.outbox[1].body == "{\"code\":\"http://127.0.0.1:1/callback?code=c\"}"
+    let _ = hears(mut a, "integration.attempt.updated", "{\"attemptID\":\"con_1\",\"integrationID\":\"mcp:web\",\"status\":\"failed\",\"message\":\"It was declined\"}")
+    assert on_screen(mut a, 90, 30).contains("It was declined")
+    let _ = pressed(mut a, terminal.KEY_ENTER)
+    assert a.signing.problem.is_empty() && a.outbox[2].method == .Post
+    let _ = hears(mut a, "integration.attempt.updated", "{\"attemptID\":\"con_2\",\"integrationID\":\"mcp:web\",\"status\":\"pending\"}")
+    // Closing the box calls the sign-in off.
+    let _ = pressed(mut a, terminal.KEY_ESCAPE)
+    assert a.menu == .None && a.outbox[3].method == .Delete && a.outbox[3].path.ends_with("/con_2")
+}
+
+test "a sign-in that worked closes its box" {
+    let a = by_itself()
+    a.start_login("openai", "OpenAI")
+    let _ = hears(mut a, "integration.attempt.updated", "{\"attemptID\":\"con_1\",\"integrationID\":\"openai\",\"status\":\"complete\"}")
+    assert a.menu == .None && a.told_last() == "OpenAI is connected" && a.outbox.len() == 1
+}

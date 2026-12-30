@@ -1,0 +1,42 @@
+namespace engine
+
+// Signed with a key that was made for these tests and thrown away.
+priv const TEST_MODULUS: str = "t9oUoAY3mp6Ca58yK6kayEU-SjpwxVRnvuC-qu6-6_Nk9FpuGdVkE25c7rlKrMgLbJTH8CybjT0tegpSwtfmCrV5CfRlriQ7UNbdw37ECPTCvH2lKUypzg7jdgXUuoLhIfJU1z0GBluhKzVbt41gNxOQNcMhA6t8xxrh0RC5AFtyiRFCko96hU_me03_ZmeliexN5qHftE_95imSHK5K3rtNn6INNU7v_9a0AqB7FrX62Etl6EM5_lDVxsSqpKKUQH0YpyVF5UYdZUcUk51R2qvQVkIavKAEh8KwuQX4F0_2abriuZt8DrCtSingT7bm1WPm4ldg9mhxdV412bOGAQ"
+priv const GOOD_TOKEN: str = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2kuZXhhbXBsZSIsImF1ZCI6ImFwcCIsInN1YiI6InUxIiwiZW1haWwiOiJhQGIuZXhhbXBsZSIsIm5vbmNlIjoibjEiLCJleHAiOjIwMDB9.nTPa-R8__exRcSHVx7mLWuM8GNe04KpzdZ7OtKD-Wu49JY3swUYX1oS41mEH63PYo2wtdeKWLcM2EAyMr0_r9LPKneWxLCLAeSTLOUi0Uju3lpm17iHqWpVWW5DIu33M8MFGm1IG0gSCQdCog7NMxyQjFAq1RuXnNHys7scaWXNbqGDfEyPW4BzUWkbS0cAN5HmBsoTPHS7HIDxnPUIviiDEqomlK18NqNtHVz5KMkXDJiqQTvQArmgnodghOru3QSqmPaSLIVoY-C3b0YMbJZ7uFTVm0gNvb0er2QI7hZMkd6C66z8zs_5sB5qBy0v1OhDoas9VD5qP0scdH45naw"
+priv const LIST_TOKEN: str = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2kuZXhhbXBsZSIsImF1ZCI6WyJhcHAiXSwic3ViIjoidTEiLCJlbWFpbCI6ImFAYi5leGFtcGxlIiwibm9uY2UiOiJuMSIsImV4cCI6MjAwMH0.H3o3rAQEGwT9Bd4ClVVibE6aVl7ES6qqozFLb5NlLGs5Fig25prKJ-jFbXtw5qIh4q2LIKgxpKih3m_b_o7341ZJIeAh4uXISo7aNUYrUsYC1AtaKsQJOw_78GU14qz7a8CgN4nUuQ9GGfICrz_cSw1S3uFcsL0XWOFcd09tEnPlmfB0CS1MfY3TYIrc8owj4LQCM5L_onmk91twOJEi9jUwmzzpaJTgLWqykC3w2K02cyldJnuqLokQSWqSHoYn-JO1YM0teGZNZ1pqCeU2RY-0U7-2kwwQr5sGwwsc0Z8YC1j8asakxEM-ky9Ro_ysIczQKVIrAy1hcqA2F8sUTA"
+priv const NOBODYS_TOKEN: str = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2kuZXhhbXBsZSIsImF1ZCI6ImFwcCIsImVtYWlsIjoiYUBiLmV4YW1wbGUiLCJub25jZSI6Im4xIiwiZXhwIjoyMDAwfQ.WcvCAUdOFZq5RfTNluxdkZxYNxUivw6LwMbzLAuk5nxDiu3YSZVxZwqxE_Vz4ZFMfkKj5VekxvBuYnjfg_F5jC9TnT_wxl55d9v3XR8ecxthhNXxrDY_JTxM-nEJblQ3JE1iXQU91X4oIXnC90oddYEA4B1WZvHOTvh3DZQMgRTYk8AZfM6SdoLA7wQ8WDBCY2PjWihv64XSBuLC4PLIEXT4jnXjUk71fBsCHL8LcItCMCaeEZyyQW7QUcCFSChbWHuzWmLHQI2AlgYZFPuN8UG0DU5jw7Bp5RVGPPb8E2t1cBRrosccEUFleQgMko4KG1QzxeVQ-odxCCiSosBX6w"
+
+priv fn key_list(more: str) -> std.json.Value {
+    std.json.Value.parse("{\"keys\":[{\"kty\":\"EC\",\"kid\":\"k1\"},{\"kty\":\"RSA\",\"kid\":\"k2\",\"n\":\"AQAB\",\"e\":\"AQAB\"},{\"kty\":\"RSA\",\"kid\":\"k1\",\"use\":\"sig\",\"n\":\"$TEST_MODULUS\",\"e\":\"AQAB\"}$more]}") ?? .Null
+}
+
+priv fn known_from(token: str) -> bool { (try read_id_token(token, key_list(""), "https://i.example", "app", "n1", 1_500)).is_ok() }
+
+test "an ID token counts only when it is signed, for this sign-in, and not over" {
+    let keys = key_list("")
+    assert read_id_token(GOOD_TOKEN, keys, "https://i.example", "app", "n1", 1_500)? == Identity { sub: "u1", email: "a@b.example" }
+    assert known_from(LIST_TOKEN) && !known_from(NOBODYS_TOKEN)
+    for (issuer, client, nonce, now) in [("https://j.example", "app", "n1", 1_500u64), ("https://i.example", "other", "n1", 1_500), ("https://i.example", "", "n1", 1_500), ("https://i.example", "app", "n2", 1_500), ("https://i.example", "app", "", 1_500), ("https://i.example", "app", "n1", 2_060)] {
+        assert (try read_id_token(GOOD_TOKEN, keys, issuer, client, nonce, now)).is_err()
+    }
+    assert (try read_id_token(GOOD_TOKEN, keys, "https://i.example", "app", "n1", 2_059)).is_ok()
+    // Without a key, with two of that name, and with another one.
+    for list in [std.json.Value.Null, key_list(",{\"kty\":\"RSA\",\"kid\":\"k1\",\"n\":\"$TEST_MODULUS\",\"e\":\"AQAB\"}"), std.json.Value.parse("{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"k1\",\"n\":\"AQAB\",\"e\":\"AQAB\"}]}")?] {
+        assert (try read_id_token(GOOD_TOKEN, list, "https://i.example", "app", "n1", 1_500)).is_err()
+    }
+}
+
+test "a token that was changed anywhere is no token" {
+    let parts = GOOD_TOKEN.split(".")
+    // The signature of one under the words of another, no signature, and one that says it needs none.
+    let none = std.enc.base64_str(std.bytes.of_str("{\"alg\":\"none\",\"kid\":\"k1\"}"), .UrlNoPad)
+    let shared = std.enc.base64_str(std.bytes.of_str("{\"alg\":\"HS256\",\"kid\":\"k1\"}"), .UrlNoPad)
+    for bad in ["${parts[0]}.${parts[1]}.${LIST_TOKEN.split(".")[2]}", "${parts[0]}.${parts[1]}.", "$none.${parts[1]}.", "$none.${parts[1]}.${parts[2]}", "$shared.${parts[1]}.${parts[2]}", "", "a.b.c", "${parts[0]}.${parts[1]}", "$GOOD_TOKEN.x"] { assert !known_from(bad) }
+    let at: u64 = parts[0].len() + 1
+    while at < GOOD_TOKEN.len() {
+        let c = GOOD_TOKEN[at..at + 1].clone()
+        // The last letter of each part has bits that mean nothing.
+        if c != "." && at + 1 < GOOD_TOKEN.len() && GOOD_TOKEN[at + 1..at + 2] != "." { assert !known_from("${GOOD_TOKEN[..at]}${if c == "A" { "B" } else { "A" }}${GOOD_TOKEN[at + 1..]}") }
+        at += 41
+    }
+}

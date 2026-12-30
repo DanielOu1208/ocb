@@ -1,0 +1,626 @@
+namespace engine
+
+// Undoing in real repositories, each in a folder of its own.
+
+/// A repository to try undoing in. Git reads nobody's settings here.
+pub struct Try { t: Trees, place: Place }
+
+priv const TRY_ENV: [str; 7] = ["GIT_OPTIONAL_LOCKS=0", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@localhost", "GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@localhost"]
+
+/// Runs a script of the shell in a folder.
+priv fn sh(dir: str, script: str) -> str needs { Io } {
+    let cmd = std.sys.command("/usr/bin/env")
+    for w in TRY_ENV { cmd.args.push(w.clone()) }
+    for w in ["/bin/bash", "-c", "set -e\n$script"] { cmd.args.push(w.clone()) }
+    cmd.cwd = dir.clone()
+    let o = std.sys.run_bytes(cmd, 50_000_000) ?? return "could not run"
+    "${std.text.from_utf8_lossy(o.stdout.view_of())}${if o.status is .Code { code } && code == 0 { "" } else { "FAILED ${std.text.from_utf8_lossy(o.stderr.view_of())}" }}"
+}
+
+/// A repository made by a script, below `base`, and a session in its folder `scope`.
+priv fn try_in(base: str, script: str, scope: str = "") -> Try needs { Io } {
+    std.sys.Fs.make_dir_all("$base/p") ?? ()
+    let made = sh("$base/p", script)
+    assert !made.contains("FAILED")
+    let dir = "$base/p${if scope.is_empty() { "" } else { "/$scope" }}"
+    let place = Place { root: std.sys.Fs.resolve(dir) ?? dir.clone(), home: "$base/home", data: "$base/data" }
+    match trees_for(place.root, place.home, place.data, [w.clone() for w in TRY_ENV]) {
+        .Ok(t) => Try { t: t.clone(), place },
+        .Err(_) => { assert false; Try { t: Trees { dir: "", top: "", scope: "", git: "" }, place } },
+    }
+}
+
+priv fn call_piece(name: str, args: str) -> Piece { .Tool { id: "c", name: name.clone(), args: args.clone(), state: .Done, text: "", metadata: "", error: "" } }
+
+/// A step that runs `script`: as a command, or as edits of the files named.
+pub fn Try.step(y: Try, script: str, edits: Vec<str> = [], session: str = "ses_a") -> Saved needs { Io } {
+    let m = Saved { id: new_id("msg"), kind: .Assistant, created: now_ms() }
+    if edits.is_empty() { m.pieces.push(call_piece("shell", "{}")) }
+    for e in edits { m.pieces.push(call_piece("edit", "{\"path\":${ocb.quote(e)}}")) }
+    m.tree_before = y.t.begin() ?? ""
+    let ran = sh(y.place.root, script)
+    assert !ran.contains("FAILED")
+    y.end_step(mut m, session)
+    m
+}
+
+/// The files as they are now.
+pub fn Try.tree(y: Try) -> str needs { Io } {
+    let tree = y.t.take() ?? ""
+    assert is_object(tree)
+    tree
+}
+
+pub fn Try.end_step(y: Try, mut m: Saved, session: str) needs { Io } {
+    let after = y.tree()
+    let own = m.own_paths(y.t, y.place)
+    if own is .Some(names) { own = .Some(y.t.with_kids(names, m, session)) }
+    let changed: Result<Vec<str>, GitFault> = try y.t.changed_by(m, own, after)
+    assert changed.is_ok()
+    m.changed = changed.unwrap_or([])
+    m.tree_after = after
+    m.completed = now_ms()
+    y.t.note_touched(Touched { from: m.created, to: m.completed, step: m.id.clone(), root: session.clone(), session: session.clone(), exact: own.is_some(), paths: m.changed.clone() })
+    // Times are compared in milliseconds.
+    std.sys.Clock.sleep(std.time.millis(3))
+}
+
+/// Undoes steps, after others were. What it said about files that stay, or why it did nothing.
+pub fn Try.undo(y: Try, steps: Vec<Saved>, mut before: Option<Undone>) -> str needs { Io } {
+    let held = y.t.hold() ?? return "locked"
+    defer std.sys.Fs.close_quiet(move held)
+    let plan = y.t.plan_undo(steps, "ses_a")
+    let done = try y.t.undo(plan, before, { _ => true })
+    match done {
+        .Ok(d) => {
+            before = if d.snapshot.is_empty() { .None } else { .Some(Undone { message: "m", snapshot: d.snapshot.clone(), restored: d.restored.clone() }) }
+            std.text.join(plan.left, "; ")
+        },
+        .Err(e) => "REFUSED ${e.text}",
+    }
+}
+
+/// Everything in a folder: what is in each file, who may read it, and where links lead.
+priv fn everything(dir: str) -> str needs { Io } {
+    sh(dir, "find . -name .git -prune -o -print0 | sort -z | while IFS= read -r -d '' f; do if [ -L \"$$f\" ]; then echo \"$$f -> $$(readlink \"$$f\")\"; elif [ -d \"$$f\" ]; then echo \"$$f/\"; else echo \"$$f $$(stat -f %Lp \"$$f\" 2>/dev/null || stat -c %a \"$$f\") $$(shasum < \"$$f\")\"; fi; done")
+}
+
+/// Everything in the project's `.git`, byte for byte.
+priv fn git_print(dir: str) -> str needs { Io } { sh(dir, "find .git -print0 | sort -z | xargs -0 ls -ld | awk '{print $$1,$$5,$$NF}'; find .git -type f -print0 | sort -z | xargs -0 shasum") }
+
+pub const PLAIN: str = "git init -q -b main .; printf 'hello\\nworld\\n' > a.txt; mkdir src; echo one > src/one.txt; printf '*.log\\nbuild/\\n' > .gitignore; git add -A; git commit -qm first"
+
+test "an undo sets back what the steps changed, and a redo brings it again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let base = std.test.TempDir.with_prefix("ocb-undo")?
+        defer std.test.TempDir.close_quiet(move base)
+        let y = try_in(base.path(), "$PLAIN; echo mine > mine.txt; mkdir empty")
+        let start = everything(y.place.root)
+        let git = git_print(y.place.root)
+        let one = y.step("echo goodbye > a.txt; mkdir -p new/deep; echo x > new/deep/x; rm src/one.txt; mv mine.txt yours.txt; ln -s a.txt link; echo '#!/bin/sh' > run; chmod +x run")
+        assert one.changed == ["a.txt", "link", "mine.txt", "new/deep/x", "run", "src/one.txt", "yours.txt"]
+        let two = y.step("echo more >> a.txt; chmod -x run; echo two > src/two.txt", ["a.txt", "src/two.txt", "run"])
+        assert two.changed == ["a.txt", "run", "src/two.txt"]
+        let end = everything(y.place.root)
+        let before: Option<Undone> = .None
+        assert y.undo([two.clone()], mut before) == ""
+        assert sh(y.place.root, "cat a.txt; test -x run; test ! -e src/two.txt") == "goodbye\n"
+        // Further back, from there.
+        assert y.undo([one.clone(), two.clone()], mut before) == ""
+        // Folders stay, as in OpenCode: nobody can tell whose they are.
+        assert sh(y.place.root, "rmdir new/deep new") == ""
+        assert everything(y.place.root) == start
+        // Forward by one, and to the end.
+        assert y.undo([two.clone()], mut before) == ""
+        assert sh(y.place.root, "cat a.txt; cat yours.txt") == "goodbye\nmine\n"
+        assert y.undo([], mut before) == ""
+        assert everything(y.place.root) == end
+        assert git_print(y.place.root) == git
+    }
+}
+
+/// A new repository, and what `act` does in it. True when it was there. Whatever that is, the project's `.git` stays as it was.
+@inline
+priv fn trying(script: str, scope: str, act: (Try) -> ()) -> bool needs { Io, std.sys.Env } {
+    let (pid, seed) = std.sys.Fs.temp_seed("undo")
+    let base = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/ocb-undo-$pid-$seed"
+    defer std.sys.Fs.remove_tree(base) ?? ()
+    let y = try_in(base, script, scope)
+    act(y)
+    true
+}
+
+test "a file that somebody else changed is left alone, and then nothing is undone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert trying(PLAIN, "") { y =>
+            let one = y.step("echo 1 >> a.txt; echo 1 >> src/one.txt")
+            sh(y.place.root, "echo by hand >> src/one.txt")
+            let now = everything(y.place.root)
+            let none: Option<Undone> = .None
+            assert y.undo([one.clone()], mut none) == "REFUSED Nothing was undone: src/one.txt was changed since"
+            assert everything(y.place.root) == now && none.is_none()
+            // As the step left it, or already as it was before.
+            sh(y.place.root, "printf 'one\\n1\\n' > src/one.txt; git checkout -q a.txt")
+            assert y.undo([one.clone()], mut none) == ""
+            assert sh(y.place.root, "git status --porcelain") == ""
+        }
+        assert trying(PLAIN, "") { y =>
+            // Between two steps.
+            let one = y.step("echo 1 >> a.txt", ["a.txt"])
+            sh(y.place.root, "echo by hand >> a.txt")
+            let two = y.step("echo 2 >> a.txt; echo 2 > b.txt", ["a.txt", "b.txt"])
+            let now = everything(y.place.root)
+            let none: Option<Undone> = .None
+            assert y.undo([one.clone(), two.clone()], mut none) == "REFUSED Nothing was undone: a.txt was also changed by somebody else in between"
+            assert everything(y.place.root) == now
+            assert y.undo([two.clone()], mut none) == ""
+            assert sh(y.place.root, "tail -2 a.txt; ls b.txt 2>/dev/null || true") == "1\nby hand\n"
+        }
+        assert trying(PLAIN, "") { y =>
+            // After an undo, before the redo.
+            let one = y.step("echo 1 >> a.txt; echo 1 > b.txt; rm src/one.txt")
+            let undone: Option<Undone> = .None
+            assert y.undo([one.clone()], mut undone) == ""
+            sh(y.place.root, "echo by hand > b.txt")
+            let now = everything(y.place.root)
+            assert y.undo([], mut undone) == "REFUSED Nothing was undone: b.txt was changed since"
+            assert everything(y.place.root) == now
+            sh(y.place.root, "rm b.txt; echo one > src/one.txt")
+            assert y.undo([], mut undone) == ""
+            assert sh(y.place.root, "tail -1 a.txt; cat b.txt; ls src") == "1\n1\n"
+        }
+        assert trying(PLAIN, "") { y =>
+            // An edit names its file: what else changed meanwhile was not the session.
+            let one = y.step("echo 1 >> a.txt; echo by hand > note.txt; echo by hand >> src/one.txt", ["a.txt"])
+            assert one.changed == ["a.txt"]
+            let none: Option<Undone> = .None
+            assert y.undo([one.clone()], mut none) == ""
+            assert sh(y.place.root, "cat note.txt; tail -1 src/one.txt; git diff --name-only") == "by hand\nby hand\nsrc/one.txt\n"
+        }
+    }
+}
+
+test "ignored and large files stay, and it is said" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert trying("$PLAIN; echo secret > .env; printf '.env\\n' >> .gitignore; git commit -qam more; echo kept > kept.log; git add -f kept.log; git commit -qm log", "") { y =>
+            let one = y.step("echo 1 > x.log; echo 1 >> .env", ["x.log", ".env", "/tmp/elsewhere.txt"])
+            assert one.changed.is_empty()
+            let none: Option<Undone> = .None
+            let said = y.undo([one.clone()], mut none)
+            assert said == "x.log, .env and /tmp/elsewhere.txt are ignored by git, too large or not in this repository" || said == "x.log, .env, /tmp/elsewhere.txt are ignored by git, too large or not in this repository"
+            assert sh(y.place.root, "cat .env x.log") == "secret\n1\n1\n"
+            // What the project keeps is not ignored, whatever the rules say.
+            let two = y.step("echo 2 >> kept.log")
+            assert two.changed == ["kept.log"]
+            assert y.undo([two.clone()], mut none) == "" && sh(y.place.root, "cat kept.log") == "kept\n"
+        }
+        assert trying("$PLAIN; echo secret > .env; printf '.env\\n' >> .gitignore; git commit -qam more; sleep .05", "") { y =>
+            // With other rules it comes up, and must not be taken for new.
+            let one = y.step("printf '*.log\\nbuild/\\n' > .gitignore; echo 1 > new.txt")
+            assert one.changed == [".gitignore", "new.txt"]
+            let undone: Option<Undone> = .None
+            assert y.undo([one.clone()], mut undone) == ""
+            assert sh(y.place.root, "cat .env; ls new.txt 2>/dev/null || true; tail -1 .gitignore") == "secret\n.env\n"
+            // The other way round it is gone from the tree, but not from the disk.
+            assert y.undo([], mut undone) == ""
+            let two = y.step("echo new.txt >> .gitignore; echo .env >> .gitignore")
+            assert two.changed == [".gitignore"]
+            undone = .None
+            assert y.undo([two.clone()], mut undone) == "" && sh(y.place.root, "cat .env new.txt") == "secret\n1\n"
+        }
+        assert trying("$PLAIN; head -c 3000000 /dev/zero > big.bin; head -c 3000000 /dev/zero > kept.bin; git add -f kept.bin; git commit -qm big", "") { y =>
+            let one = y.step("echo small > big.bin; echo small > kept.bin; head -c 3000000 /dev/zero > new.bin")
+            assert one.changed == ["kept.bin"]
+            let none: Option<Undone> = .None
+            assert y.undo([one.clone()], mut none) == "big.bin was there before" && sh(y.place.root, "cat big.bin; wc -c < kept.bin | tr -d ' '; wc -c < new.bin | tr -d ' '") == "small\n3000000\n3000000\n"
+        }
+    }
+}
+
+test "links and files that nobody can take in" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert trying("$PLAIN; mkdir ../out; echo far > ../out/far.txt; ln -s ../out/far.txt far; ln -s ../out folder; ln -s src inner; ln -s nowhere broken; mkfifo pipe; echo no > no.txt; chmod 000 no.txt", "") { y =>
+            // Through a link: the file outside is not this project's.
+            let one = y.step("echo 1 >> far; echo 1 >> folder/far.txt; echo 1 >> inner/one.txt", ["far", "folder/far.txt", "inner/one.txt"])
+            assert one.changed == ["src/one.txt"]
+            let none: Option<Undone> = .None
+            assert y.undo([one.clone()], mut none) == "far, folder/far.txt are ignored by git, too large or not in this repository"
+            assert sh(y.place.root, "cat ../out/far.txt; cat src/one.txt; readlink far") == "far\n1\n1\none\n../out/far.txt\n"
+            // Links themselves, and a link that became a file.
+            let two = y.step("rm broken; echo file > broken; ln -sf elsewhere far; rm inner; mkdir inner; echo x > inner/x")
+            none = .None
+            assert y.undo([two.clone()], mut none) == ""
+            assert sh(y.place.root, "readlink broken far inner; stat -f %Lp no.txt 2>/dev/null || stat -c %a no.txt; test -p pipe") == "nowhere\n../out/far.txt\nsrc\n0\n"
+        }
+        assert trying(PLAIN, "") { y =>
+            // The folder is a link by now, so the same path leads elsewhere.
+            let one = y.step("echo 1 >> src/one.txt")
+            sh(y.place.root, "mkdir ../out; cp src/one.txt ../out; mv src was; ln -s ../out src")
+            let none: Option<Undone> = .None
+            assert y.undo([one.clone()], mut none) == "REFUSED Nothing was undone: src/one.txt was changed since"
+            assert sh(y.place.root, "cat ../out/one.txt was/one.txt") == "one\n1\none\n1\n"
+        }
+        assert trying(PLAIN, "") { y =>
+            let one = y.step("rm src/one.txt; rmdir src")
+            sh(y.place.root, "mkdir ../out; ln -s ../out src")
+            let none: Option<Undone> = .None
+            assert y.undo([one.clone()], mut none) == "REFUSED Nothing was undone: something else is in the way at src/one.txt"
+            assert sh(y.place.root, "ls ../out") == ""
+        }
+        assert trying("$PLAIN; ln a.txt twin; ln a.txt ../outside", "") { y =>
+            let one = y.step("echo 1 >> a.txt")
+            assert one.changed == ["a.txt", "twin"]
+            let none: Option<Undone> = .None
+            assert y.undo([one.clone()], mut none) == "" && sh(y.place.root, "cat a.txt; cmp a.txt twin; tail -1 ../outside") == "hello\nworld\n1\n"
+        }
+    }
+}
+
+test "names with odd characters" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let names = "' lead' 'trail ' '-dash' ':(top)x' '*' '?' '[a]' 'back\\slash' 'quo\"te' \"it's\" $$'new\\nline' $$'tab\\there' 'caf\u{e9}' 'cafe\u{301}-2' '\u{6f22}\u{5b57}' '\u{1F30D}' '#hash' '!bang' 'a b/c d' 'dot.' '$$HOME' '%41' '~'"
+        assert trying("$PLAIN; mkdir 'a b'; for f in $names; do echo old > \"./$$f\"; done; git add -A; git commit -qm odd; for f in $names; do echo old > \"./2$$f\" 2>/dev/null || true; done", "") { y =>
+            let start = composed(everything(y.place.root))
+            let one = y.step("for f in $names; do echo new > \"./$$f\"; rm -f \"./2$$f\"; echo new > \"./3$${f//\\//}\"; done")
+            assert one.changed.len() > 60 && one.changed.any({ p => composed(p) == "3caf\u{e9}-2" }) && one.changed.contains("3\u{6f22}\u{5b57}")
+            let end = composed(everything(y.place.root))
+            let undone: Option<Undone> = .None
+            assert y.undo([one.clone()], mut undone) == ""
+            assert composed(everything(y.place.root)) == start
+            assert y.undo([], mut undone) == ""
+            assert composed(everything(y.place.root)) == end
+        }
+        assert trying(PLAIN, "") { y =>
+            // Another way to write the same name. Not every disk takes them for one.
+            if !(std.os.target() is .MacOs) { return }
+            let one = y.step("echo 1 > A.TXT; echo 1 > 'caf\u{e9}'", ["A.TXT", "cafe\u{301}"])
+            assert one.changed == ["a.txt", "caf\u{e9}"]
+            let undone: Option<Undone> = .None
+            assert y.undo([one.clone()], mut undone) == ""
+            assert sh(y.place.root, "cat a.txt; ls") == "hello\nworld\na.txt\nsrc\n"
+            assert y.undo([], mut undone) == "" && sh(y.place.root, "cat a.txt 'caf\u{e9}'") == "1\n1\n"
+        }
+    }
+}
+
+/// `everything` with each accent as a part of its letter, as git gives names. A file that an undo brings back has that name.
+priv fn composed(text: str) -> str {
+    let lines = [x.clone() for x in text.replace("e\u{301}", "\u{e9}").split("\n")]
+    lines.sort()
+    std.text.join(lines, "\n")
+}
+
+/// Lines of the shell that add a file to the project's own index under a name of any form.
+priv fn index_line(file: str, name: str) -> str { "printf '100644 %s 0\\t%s\\0' $$(git hash-object -w '$file') '$name' | git update-index -z --add --index-info" }
+
+/// The changes of a session to files with an accent in their names: the text of one, a new one that is then changed, one that
+/// is deleted, and one that gets another name. `on` is how the disk has them, and `call` how the calls write them.
+priv fn Try.accents(y: Try, on: str, call: str) -> Vec<Saved> needs { Io } {
+    [
+        y.step("echo ONE > '$on.txt'", ["${y.place.root}/$call.txt"]),
+        y.step("mkdir -p 'n$on'; echo new > 'n$on/n$on'", ["n$call/n$call"]),
+        y.step("echo newer > 'n$on/n$on'", ["n$call/n$call"]),
+        y.step("rm '$on-gone'", ["$call-gone"]),
+        y.step("mkdir -p 'm$on'; mv '$on-moved' 'm$on/there'", ["$call-moved", "m$call/there"]),
+    ]
+}
+
+/// Whether all of that can be undone and done again. `a` and `b` say whether the disk and the calls have the accent as a part
+/// of its letter (1) or as one of its own (2), and `c` how the project's own repository has it, if at all (0). `joins` is
+/// what git is told about it.
+@inline
+priv fn accents_undone(a: u64, b: u64, c: u64, joins: str) -> bool needs { Io, std.sys.Env } {
+    let names: Vec<str> = ["", "caf\u{e9}", "cafe\u{301}"]
+    let (on, call, tracked) = (names[a].clone(), names[b].clone(), names[c].clone())
+    let set = if joins.is_empty() { "git config --unset core.precomposeunicode" } else { "git config core.precomposeunicode $joins" }
+    let keep = if tracked.is_empty() { "" } else { "${index_line("$on.txt", "$tracked.txt")}; ${index_line("$on-gone", "$tracked-gone")}; ${index_line("$on-moved", "$tracked-moved")}; git commit -qm names" }
+    trying("$PLAIN; $set; for f in '$on.txt' '$on-gone' '$on-moved'; do echo one > \"$$f\"; done; $keep", "") { y =>
+        let start = composed(everything(y.place.root))
+        let steps = y.accents(on, call)
+        // Each file once, whatever names git has for it.
+        assert [m.changed.len() for m in steps] == [1, 1, 1, 1, 2]
+        let end = composed(everything(y.place.root))
+        let undone: Option<Undone> = .None
+        assert y.undo(steps, mut undone) == ""
+        assert sh(y.place.root, "rmdir 'n$on' 'm$on'") == "" && composed(everything(y.place.root)) == start
+        assert y.undo([], mut undone) == "" && composed(everything(y.place.root)) == end
+        // One after the other, and what a command changes, which names nothing.
+        for i in 0..steps.len() { undone = .None; assert y.undo([steps[steps.len() - 1 - i].clone()], mut undone) == "" }
+        assert sh(y.place.root, "rmdir 'n$on' 'm$on'") == "" && composed(everything(y.place.root)) == start
+        let all = y.step("echo two >> '$on.txt'; rm '$on-gone'; mv '$on-moved' '$on-there'")
+        assert all.changed.len() == 4
+        undone = .None
+        assert y.undo([all.clone()], mut undone) == "" && composed(everything(y.place.root)) == start
+    }
+}
+
+test "a file with an accent in its name is undone however the disk and the call write it" {
+    // Only here are both the same file.
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } { for (a, b, joins) in [(2u64, 2u64, "true"), (1, 2, "true"), (2, 1, "true"), (2, 2, "false")] { assert accents_undone(a, b, 0, joins) } }
+}
+
+test "a file with an accent in its name is undone however git has it" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } { for (a, b, c, joins) in [(2u64, 2u64, 1u64, "true"), (2, 2, 2, "true"), (1, 2, 2, "true"), (2, 1, 2, "false"), (2, 2, 2, "")] { assert accents_undone(a, b, c, joins) } }
+}
+
+test "a session in a folder with an accent in its name, and names with an accent in .gitignore" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (one, two) = ("caf\u{e9}", "cafe\u{301}")
+        for tracked in ["", one.clone(), two.clone()] {
+            let keep = if tracked.is_empty() { "" } else { "${index_line("$two/x", "$tracked/x")}; git commit -qm names" }
+            assert trying("$PLAIN; mkdir '$two'; echo one > '$two/x'; $keep", two) { y =>
+                let start = everything(y.place.root)
+                let steps: Vec<Saved> = [y.step("echo ONE > x", ["x"]), y.step("echo two >> x; echo n > n")]
+                sh(y.t.top, "echo by hand > a.txt; echo by hand > note.txt")
+                steps.push(y.step("rm x", ["${y.t.top}/$one/x"]))
+                assert [m.changed.len() for m in steps] == [1, 2, 1]
+                // What is elsewhere is not looked at.
+                assert (y.t.changes(steps[0].tree_before, steps[2].tree_after) ?? []).len() == 2
+                let end = everything(y.place.root)
+                let undone: Option<Undone> = .None
+                assert y.undo(steps, mut undone) == "" && everything(y.place.root) == start
+                assert y.undo([], mut undone) == "" && everything(y.place.root) == end && sh(y.t.top, "cat a.txt") == "by hand\n"
+            }
+        }
+        // Git holds a rule against the name in which the accent is a part of its letter. What it ignores stays, and that is said.
+        assert trying("$PLAIN; echo '$one' > .gitignore; echo one > '$two'", "") { y =>
+            let undone: Option<Undone> = .None
+            assert y.undo([y.step("echo two > '$two'", [two.clone()])], mut undone) == "$two is ignored by git, too large or not in this repository" && sh(y.place.root, "cat '$one'") == "two\n"
+        }
+        // Without its word on that in the project, git takes names as the disk has them, so this rule is about another one.
+        assert trying("$PLAIN; git config --unset core.precomposeunicode; echo '$one' > .gitignore; echo one > '$two'; git add .gitignore; git commit -qm rule", "") { y =>
+            assert !sh(y.place.root, "git status --short").is_empty()
+            let undone: Option<Undone> = .None
+            assert y.undo([y.step("echo two > '$two'", [two.clone()])], mut undone) == "" && sh(y.place.root, "cat '$one'") == "one\n"
+        }
+        assert trying("$PLAIN; echo '$two' > .gitignore; echo one > '$two'", "") { y =>
+            let undone: Option<Undone> = .None
+            assert y.undo([y.step("echo two > '$two'", [two.clone()])], mut undone) == "" && sh(y.place.root, "cat '$one'") == "one\n"
+        }
+        // What the project keeps is never ignored, whichever way its name is written. Nor is a file that was written with what it had.
+        assert trying("$PLAIN; echo '$one' > .gitignore; echo one > '$two'; ${index_line(two, two)}; git commit -qm names", "") { y =>
+            let undone: Option<Undone> = .None
+            let same = y.step("echo one > '$two'", [one.clone()])
+            assert same.changed.is_empty() && y.undo([same.clone()], mut undone) == ""
+            let other = y.step("echo two > '$two'", [one.clone()])
+            assert other.changed.len() == 1 && y.undo([other.clone()], mut undone) == "" && sh(y.place.root, "cat '$one'") == "one\n"
+        }
+    }
+}
+
+test "a file that an older build kept under two names is undone as one" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert trying("$PLAIN; echo one > 'caf\u{e9}'; git add -A; git commit -qm names", "") { y =>
+            let _ = y.tree()
+            sh(y.place.root, "h=$$(git hash-object 'caf\u{e9}'); printf '100644 %s 0\\t%s\\0' $$h 'cafe\u{301}' | git --git-dir='${y.t.dir}' update-index -z --add --index-info")
+            let one = y.step("echo two > 'caf\u{e9}'")
+            assert one.changed == ["cafe\u{301}", "caf\u{e9}"]
+            let undone: Option<Undone> = .None
+            assert y.undo([one.clone()], mut undone) == "" && sh(y.place.root, "cat 'caf\u{e9}'") == "one\n"
+            assert y.undo([], mut undone) == "" && sh(y.place.root, "cat 'caf\u{e9}'") == "two\n"
+            let gone = y.step("rm 'caf\u{e9}'")
+            undone = .None
+            assert gone.changed.len() == 2 && y.undo([gone.clone()], mut undone) == "" && sh(y.place.root, "cat 'caf\u{e9}'") == "two\n"
+        }
+    }
+}
+
+test "a file that the project keeps although it is ignored is undone however git has its accent" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["caf\u{e9}.txt", "cafe\u{301}.txt"] {
+            assert trying("$PLAIN; echo one > '$name'; ${index_line(name, name)}; git commit -qm kept", "") { y =>
+                // It is ignored only from now on.
+                let steps: Vec<Saved> = [y.step("echo two >> '$name'"), y.step("echo 'caf*' >> .gitignore"), y.step("echo three >> '$name'")]
+                let undone: Option<Undone> = .None
+                assert [m.changed.len() for m in steps] == [1, 1, 1] && y.undo([steps[2].clone()], mut undone) == "" && sh(y.place.root, "cat '$name'") == "one\ntwo\n"
+                assert y.undo(steps, mut undone) == "" && sh(y.place.root, "cat '$name'") == "one\n"
+            }
+        }
+    }
+}
+
+test "a file with an accent is undone also when a step gave its name other capitals" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["\u{e9}a", "e\u{301}a"] {
+            assert trying("$PLAIN; echo one > '$name'", "") { y =>
+                let one = y.step("mv '$name' x; mv x '\u{c9}A'; echo two >> '\u{c9}A'")
+                let undone: Option<Undone> = .None
+                assert one.changed.len() == 1 && y.undo([one.clone()], mut undone) == "" && sh(y.place.root, "cat '$name'") == "one\n"
+                assert y.undo([], mut undone) == "" && sh(y.place.root, "cat '$name'") == "one\ntwo\n"
+            }
+        }
+    }
+}
+
+test "a file that the project keeps although it is ignored or large goes again with a redo" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert trying("$PLAIN; echo kept > kept.log; head -c 3000000 /dev/zero > kept.bin; git add -f kept.log kept.bin; git commit -qm more", "") { y =>
+            let start = everything(y.place.root)
+            let one = y.step("rm kept.log; mv kept.bin moved.log")
+            assert one.changed == ["kept.bin", "kept.log"]
+            let end = everything(y.place.root)
+            let undone: Option<Undone> = .None
+            assert y.undo([one.clone()], mut undone) == "" && sh(y.place.root, "cat kept.log; wc -c < kept.bin | tr -d ' '") == "kept\n3000000\n"
+            // A step after it sees them.
+            assert y.step("echo 1 >> kept.log; echo 1 >> kept.bin").changed == ["kept.bin", "kept.log"]
+            // Nor does it matter that they were away for a while, so that a tree was taken without them.
+            sh(y.place.root, "rm kept.log kept.bin")
+            let _ = y.tree()
+            sh(y.place.root, "git checkout -q kept.log kept.bin")
+            assert y.undo([], mut undone) == "" && everything(y.place.root) == end
+            // Somebody else's file in their place is no reason to go on.
+            assert y.undo([one.clone()], mut undone) == ""
+            sh(y.place.root, "head -c 4000000 /dev/zero > kept.bin")
+            assert y.undo([], mut undone) == "REFUSED Nothing was undone: kept.bin was changed since" && sh(y.place.root, "cat kept.log; wc -c < kept.bin | tr -d ' '") == "kept\n4000000\n"
+            sh(y.place.root, "git checkout -q kept.bin; echo by hand > kept.log; chmod 000 kept.log")
+            assert y.undo([], mut undone) == "REFUSED Nothing was undone: kept.log was changed since" && start != end
+        }
+    }
+}
+
+test "folders that became files and files that became folders" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert trying("$PLAIN; mkdir -p deep/er/est; echo 1 > deep/er/est/f; echo 2 > deep/g; mkdir hollow", "") { y =>
+            let start = everything(y.place.root)
+            let one = y.step("rm a.txt; mkdir -p a.txt/in; echo x > a.txt/in/x; rm -r deep; echo file > deep; rmdir hollow; echo file > hollow")
+            let end = everything(y.place.root)
+            let undone: Option<Undone> = .None
+            assert y.undo([one.clone()], mut undone) == ""
+            // An empty folder is nothing that git knows.
+            assert sh(y.place.root, "mkdir hollow") == "" && everything(y.place.root) == start
+            assert y.undo([], mut undone) == "REFUSED Nothing was undone: something else is in the way at hollow" || everything(y.place.root) == end
+        }
+        assert trying(PLAIN, "") { y =>
+            let one = y.step("rm a.txt; mkdir a.txt; echo x > a.txt/x")
+            sh(y.place.root, "echo by hand > a.txt/keep.log")
+            let none: Option<Undone> = .None
+            // Git ignores it, so no tree has it. It is still somebody's.
+            assert y.undo([one.clone()], mut none) == "REFUSED Nothing was undone: something else is in the way at a.txt"
+            assert sh(y.place.root, "cat a.txt/keep.log a.txt/x") == "by hand\nx\n"
+        }
+        assert trying(PLAIN, "") { y =>
+            let one = y.step("rm src/one.txt")
+            sh(y.place.root, "echo src/one.txt >> .gitignore; echo by hand > src/one.txt")
+            let none: Option<Undone> = .None
+            assert y.undo([one.clone()], mut none).starts_with("REFUSED") && sh(y.place.root, "cat src/one.txt") == "by hand\n"
+        }
+    }
+}
+
+test "all kinds of repositories, whose own .git stays as it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let first = "git init -q -b main ../o; cd ../o; mkdir a b; echo 1 > a/x; echo 2 > b/y; echo 3 > z; git add -A; git commit -qm one; echo 4 >> z; git commit -qam two; cd ../p"
+        let kinds: Vec<(str, str)> = [
+            ("no commit", "git init -q ."),
+            ("no commit but an index", "git init -q .; echo 1 > z; git add z"),
+            ("shallow", "$first; git clone -q --depth 1 file://$$PWD/../o ."),
+            ("sparse", "$first; git clone -q ../o .; git sparse-checkout set --cone --sparse-index a"),
+            ("partial", "$first; git -C ../o config uploadpack.allowFilter true; git clone -q --filter=blob:none --no-checkout file://$$PWD/../o .; git sparse-checkout set --cone a; git checkout -q main"),
+            ("shared", "$first; git clone -q --shared ../o ."),
+            ("sha256", "git init -q --object-format=sha256 .; echo 1 > z; git add z; git commit -qm one"),
+            ("split index", "$first; git clone -q ../o .; git update-index --split-index; echo 5 >> z"),
+            ("told to look away", "$first; git clone -q ../o .; git update-index --assume-unchanged z; git update-index --skip-worktree b/y; echo mine > b/y"),
+            ("merge", "$first; git clone -q ../o .; git checkout -qb side HEAD~1; echo 5 >> z; git commit -qam side; git merge main >/dev/null || true; test -f .git/MERGE_HEAD"),
+            ("submodule", "$first; git init -q .; git -c protocol.file.allow=always submodule --quiet add $$PWD/../o sub; echo 1 > z; git add z; git commit -qm one"),
+            ("another inside", "$first; git init -q .; git clone -q ../o vendor; git init -q bare-new; echo 1 > z; git add z; git commit -qm one"),
+            ("attributes", "$first; git clone -q ../o .; printf '* text=auto eol=crlf\\n*.id ident\\n*.up filter=up\\n' > .gitattributes; git config filter.up.clean 'tr a-z A-Z'; git config filter.up.smudge 'tr A-Z a-z'; printf 'one\\r\\ntwo\\n' > mixed; echo '$$Id$$' > k.id; echo Word > w.up; git add -A 2>/dev/null; git commit -qm attr"),
+            ("autocrlf", "$first; git clone -q ../o .; git config core.autocrlf true; printf 'a\\r\\nb\\r\\n' > w.txt; git add -A 2>/dev/null; git commit -qm crlf"),
+            ("hooks", "$first; git clone -q ../o .; mkdir hooks; printf '#!/bin/sh\\ntouch ../hooked\\n' > hooks/post-index-change; chmod +x hooks/*; git config core.hooksPath $$PWD/hooks; rm -f ../hooked"),
+        ]
+        for k in kinds {
+            assert trying(k.1, "") { y =>
+                let before = everything(y.place.root)
+                let git = git_print(y.place.root)
+                let none = ""
+                let one = y.step("echo new >> z; mkdir -p a; echo new > a/new; printf 'b\\r\\n' > crlf; for f in mixed k.id w.up w.txt b/y; do if [ -e $$f ]; then echo more >> $$f; fi; done; if [ -d sub ]; then echo in >> sub/z; fi; if [ -d vendor ]; then echo in >> vendor/z; fi")
+                assert one.changed.contains("a/new") && one.changed.contains("z") && !one.changed.any({ p => p.starts_with("sub") || p.starts_with("vendor") })
+                let end = everything(y.place.root)
+                let undone: Option<Undone> = .None
+                let said = y.undo([one.clone()], mut undone)
+                assert "${k.0}: ${said}" == "${k.0}: ${none}"
+                sh(y.place.root, "rmdir a 2>/dev/null || true; for d in sub vendor; do if [ -d $$d ]; then git -C $$d checkout -q z; fi; done")
+                assert "${k.0}: ${everything(y.place.root)}" == "${k.0}: ${before}" || (k.0 == "submodule" && everything(y.place.root) == before)
+                assert "${k.0}: ${git_print(y.place.root).len()}" == "${k.0}: ${git.len()}"
+                if k.0 != "submodule" { assert git_print(y.place.root) == git }
+                assert y.undo([], mut undone) == ""
+                if !(k.0 is "submodule" | "another inside") { assert "${k.0}: ${everything(y.place.root)}" == "${k.0}: $end" }
+                assert sh(y.place.root, "ls ../hooked 2>/dev/null || true") == ""
+            }
+        }
+    }
+}
+
+test "files that a step only made visible, or moved, are older than it and stay" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert trying("$PLAIN; mkdir -p lib/x build; git -C lib/x init -q; echo mine > lib/x/new.txt; echo notes > build/notes.md; echo secret > shut; chmod 000 shut; echo own.txt >> .git/info/exclude; echo own > own.txt; echo out > ../out.md; sleep .05", "") { y =>
+            for (script, stays) in [
+                ("rm -rf lib/x/.git", "lib/x/new.txt"),
+                ("chmod 644 shut", "shut"),
+                (": > .git/info/exclude", "own.txt"),
+                ("mv build/notes.md notes.md", "notes.md"),
+                ("mv ../out.md in.md", "in.md"),
+            ] {
+                let one = y.step("$script; echo 1 > new.txt")
+                assert one.changed == ["new.txt"]
+                let undone: Option<Undone> = .None
+                assert y.undo([one.clone()], mut undone) == "$stays was there before"
+                assert sh(y.place.root, "test -s $stays; ls new.txt 2>/dev/null || true") == ""
+            }
+        }
+        assert trying("$PLAIN; sleep .05", "") { y =>
+            // What was moved from a place that is known goes back there, and what a step made is its own, however old it says it is.
+            let one = y.step("mv src/one.txt src/two.txt; echo old > old.txt; touch -t 200001010000 old.txt; cp -p a.txt b.txt")
+            assert one.changed == ["b.txt", "old.txt", "src/one.txt", "src/two.txt"]
+            let undone: Option<Undone> = .None
+            assert y.undo([one.clone()], mut undone) == ""
+            assert sh(y.place.root, "git status --porcelain") == ""
+        }
+    }
+}
+
+test "a session that has gone into a folder below does not write over what somebody changed above it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert trying(PLAIN, "") { y =>
+            let one = y.step("echo 1 >> a.txt", ["a.txt"])
+            let below = Try { t: Trees { scope: "src", ..y.t.clone() }, place: Place { root: "${y.place.root}/src", ..y.place.clone() } }
+            sh(y.place.root, "echo by hand >> a.txt")
+            let undone: Option<Undone> = .None
+            assert below.undo([one.clone()], mut undone) == "REFUSED Nothing was undone: a.txt was changed since"
+            assert sh(y.place.root, "tail -1 a.txt") == "by hand\n"
+            sh(y.place.root, "printf 'hello\\nworld\\n1\\n' > a.txt")
+            assert below.undo([one.clone()], mut undone) == "" && sh(y.place.root, "git status --porcelain") == ""
+            assert below.undo([], mut undone) == "" && sh(y.place.root, "tail -1 a.txt") == "1\n"
+        }
+    }
+}
+
+/// Undoes steps and has the disk as after a kill in the middle of that: the session knows what was begun, and what
+/// `script` sets back was not set yet.
+priv fn Try.cut(y: Try, steps: Vec<Saved>, before: Option<Undone>, script: str) -> Option<Undone> needs { Io } {
+    let held = y.t.hold() ?? return .None
+    defer std.sys.Fs.close_quiet(move held)
+    let kept: Option<Undone> = .None
+    let done = try y.t.undo(y.t.plan_undo(steps, "ses_a"), before, { w =>
+        kept = .Some(Undone { message: "m", snapshot: w.snapshot.clone(), restored: w.restored.clone(), pending: true, was: w.was.clone() })
+        true
+    })
+    assert done.is_ok()
+    sh(y.place.root, script)
+    kept
+}
+
+test "what was cut short is brought to its end by the next undo or redo" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert trying(PLAIN, "") { y =>
+            let one = y.step("echo 1 > a.txt; echo 1 > b.txt; echo 1 > c.txt")
+            let two = y.step("echo 2 > a.txt; echo 2 > b.txt; echo 2 > c.txt")
+            let end = everything(y.place.root)
+            let all: Vec<Saved> = [one.clone(), two.clone()]
+            let undone: Option<Undone> = .None
+            assert y.undo(all, mut undone) == ""
+            // A whole redo, and one by a single prompt.
+            let half = y.cut([], undone, "rm b.txt")
+            assert y.undo([], mut half) == "" && everything(y.place.root) == end
+            undone = .None
+            assert y.undo(all, mut undone) == ""
+            half = y.cut([two.clone()], undone, "rm b.txt")
+            assert y.undo([], mut half) == "" && everything(y.place.root) == end
+            undone = .None
+            assert y.undo(all, mut undone) == ""
+            half = y.cut([two.clone()], undone, "rm b.txt")
+            assert y.undo([two.clone()], mut half) == "" && sh(y.place.root, "cat a.txt b.txt c.txt") == "1\n1\n1\n"
+            assert y.undo([], mut half) == "" && everything(y.place.root) == end
+            // And one that somebody has gone on with.
+            undone = .None
+            assert y.undo(all, mut undone) == ""
+            half = y.cut([], undone, "echo by hand > b.txt")
+            assert y.undo([], mut half) == "REFUSED Nothing was undone: b.txt was changed since"
+        }
+    }
+}

@@ -1,0 +1,335 @@
+namespace ocb
+
+pub struct Model {
+    pub id: str
+    pub provider: str
+    pub name: str
+    pub limit: u64
+    /// Its thinking levels.
+    pub variants: Vec<str> = []
+    /// What a token of the prompt and one of the reply cost, in trillionths of a dollar, when that is known.
+    pub price: Option<(u64, u64)> = .None
+    pub free: bool = false
+    /// When it came out, in milliseconds, or 0.
+    pub released: u64 = 0
+}
+
+pub struct Agent {
+    pub id: str
+    pub name: str
+    pub about: str = ""
+    /// The model that the settings give it, or nothing.
+    pub provider: str = ""
+    pub model: str = ""
+    pub variant: str = ""
+}
+
+pub struct SessionRow {
+    pub id: str
+    pub title: str
+    pub updated: u64
+}
+
+/// Prompts waiting for the session that is being created for them.
+pub struct Start {
+    pub prompts: Vec<str>
+    /// Whether it is still the chat on screen.
+    pub shown: bool = true
+}
+
+/// What stands where the prompt was.
+@derive(Copy, Eq, Show)
+pub enum Front { Prompt, Ask { at: u64 }, Form { at: u64 } }
+
+/// Spinner ticks for which keys cannot answer a request that has just appeared.
+const GUARD: u64 = 5
+
+pub struct App {
+    /// The project directory, and how the footer shows it.
+    pub cwd: str
+    pub place: str
+    /// The person's own folder, and the one that this program was started in.
+    pub home: str
+    pub launched: str
+    pub chat: Chat = Chat {}
+    pub input: tui.TextInputState
+    pub models: Vec<Model> = []
+    /// Names by ID: of models no longer in the list, and of providers.
+    pub names: Map<str, str>
+    pub providers: Map<str, str>
+    pub agents: Vec<Agent> = []
+    /// Agents that the others can start, and that can be named with `@`.
+    pub helpers: Vec<Agent> = []
+    pub commands: Vec<Item> = []
+    pub sessions: Vec<SessionRow> = []
+    /// The provider and ID of the model the server takes when none was picked. That can change while the
+    /// server starts, so it is only shown and never sent.
+    pub usual: Option<(str, str)> = .None
+    /// Models used lately, newest first, as provider and ID.
+    pub recent: Vec<(str, str)> = []
+    /// The model that was taken because nobody had named or used one.
+    pub guess: Option<(str, str)> = .None
+    /// What was chosen in sessions that were left before the next prompt took it along.
+    pub choices: Vec<Chosen> = []
+    /// Whether a person chose the model, so a refreshed list must not change it.
+    pub picked: bool = false
+    /// The provider and model for agents without one of their own, while one that has its own is chosen.
+    pub plain: Option<(str, str)> = .None
+    pub online: bool = false
+    pub notice: str = ""
+    /// What working without an OpenCode server needs, or nothing when there is one.
+    pub own: Option<Own> = .None
+    pub menu: Menu = .None
+    pub filter: tui.TextInputState
+    pub items: Vec<Item> = []
+    pub at: u64 = 0
+    pub answer: u64 = 0
+    /// Rows scrolled down in a permission request too long to show at once.
+    pub ask_down: u64 = 0
+    /// How wide its rows were.
+    pub ask_wide: u64 = 0
+    /// Whether the window is too small for what has to be answered, so that no key answers it.
+    pub cramped: bool = false
+    /// The text box of the question on screen.
+    pub box: tui.TextInputState
+    /// The request on screen, and the ticks left before keys can answer it.
+    pub front_id: str = ""
+    pub guard: u64 = 0
+    /// Rows scrolled up from the newest.
+    pub up: u64 = 0
+    pub open: Set<str>
+    pub opened: u64 = 0
+    /// A first Escape arms the interrupt, a second one sends it.
+    pub armed: bool = false
+    pub spin: u64 = 0
+    /// Sessions being created. The server answers in the order they were asked for.
+    pub starts: Vec<Start> = []
+    /// Loads that have not been answered yet, and what each is for.
+    pub loads: Vec<(Tag, str)> = []
+    /// Lists that have not been answered yet, and whether each changed again since it was asked for.
+    pub lists: Vec<(Tag, bool)> = []
+    /// Everything sent that changes something and has no answer yet, with what it is about.
+    pub owed: Vec<(Tag, str)> = []
+    /// Texts on their way to the clipboard, and what is told once they are there.
+    pub clips: Vec<(str, str)> = []
+    /// What is told, the oldest first, and what the app wakes up for.
+    pub toasts: Vec<Toast> = []
+    pub alarms: Alarms = Alarms {}
+    /// Who gets the terminal when the screen closes.
+    pub away: Away = .None
+    pub paste: Paste
+    /// Whether the terminal has to be opened again, because its keys are taken for a paste that never ends.
+    pub again: bool = false
+    /// The prompt's rows as they were last drawn, and what they were made from.
+    pub typed: Typed = Typed {}
+    pub typed_of: TypedOf = TypedOf {}
+    /// The most text the prompt held since it was filled anew.
+    pub held: u64 = 0
+    /// Why the menu on screen did not take what was pasted into it.
+    pub unfit: str = ""
+    /// Columns for text in the box on screen, and where Up and Down aim in it.
+    pub room: u64 = 65535
+    pub aim: Option<Aim> = .None
+    pub outbox: Vec<Req> = []
+    pub rows: Rows
+    pub board: Board = Board {}
+    pub colors: Palette
+    /// Sessions besides the open one.
+    pub book: Book = Book {}
+    pub project: ProjectView = ProjectView {}
+    pub looks: Looks = Looks {}
+    pub tabs: Tabs = Tabs {}
+    // What the parts with a file of their own keep.
+    pub mentions: Mentions = Mentions {}
+    pub servers: Servers = Servers {}
+    pub addons: Addons = Addons {}
+    pub signing: Signing = Signing {}
+    pub kids: Kids = Kids {}
+    pub access: AccessState = AccessState {}
+    pub turn: TurnState = TurnState {}
+    pub past: PastState = PastState {}
+    pub choose: ChooseState = ChooseState {}
+    pub words: WordsState = WordsState {}
+    pub compose: ComposeState = ComposeState {}
+    pub read: ReadState
+    /// The settings of the screen, and the files they come from.
+    pub options: Options = Options {}
+    pub option_files: OptionFiles = OptionFiles {}
+    /// The keys of all commands, and those pressed that wait for another.
+    pub keys: Keymap
+    pub held_keys: Held = Held {}
+}
+
+pub fn App.new(cwd: str, home: str) -> App {
+    App {
+        cwd: cwd.clone(), place: tidy(short_path(cwd, home)), home: home.clone(), launched: cwd.clone(),
+        input: tui.TextInputState.multiline(),
+        box: tui.TextInputState.multiline(),
+        names: Map.new(), providers: Map.new(),
+        filter: tui.TextInputState.single_line(),
+        open: Set.new(),
+        paste: Paste.new(),
+        rows: Rows.new(),
+        colors: Palette.blood(),
+        keys: Keymap.new(.Null).0,
+        read: ReadState.new(),
+    }
+}
+
+/// The request to answer now: the first one from the open session or its subagents.
+pub fn App.front(a: App) -> Front {
+    for i in 0..a.chat.asks.len() { if a.chat.owns(a.chat.asks[i].sid) { return .Ask { at: i } } }
+    for i in 0..a.chat.forms.len() { if a.chat.owns(a.chat.forms[i].sid) { return .Form { at: i } } }
+    .Prompt
+}
+
+/// Notices when another request takes the prompt's place.
+fn App.watch_front(mut a: App) {
+    a.accept_asks()
+    a.follow_tabs()
+    // Behind a menu nobody sees it, so its time only starts when that closes.
+    if a.menu != .None { a.guard = GUARD }
+    let front = a.front()
+    let id = match front { .Ask { at } => a.chat.asks[at].id.clone(), .Form { at } => a.chat.forms[at].id.clone(), .Prompt => "" }
+    if id == a.front_id { return }
+    a.front_id = id
+    // A reason that was begun for the last one is not for this one.
+    a.kids.refusing = ""
+    a.answer = 0
+    a.ask_down = 0
+    a.ask_wide = 0
+    a.cramped = false
+    a.guard = GUARD
+    if front is .Form { at } { a.fill_box(at) }
+}
+
+/// Whether a key was meant for the prompt that a request has just replaced. If it types something, the
+/// prompt still gets it.
+fn App.hold(mut a: App, key: tui.KeyEvent) -> bool {
+    if a.guard == 0 { return false }
+    if types(key.code, key.mods) {
+        // Someone who is still typing has not seen it.
+        a.guard = GUARD
+        a.type_behind(key)
+    }
+    true
+}
+
+pub fn App.open_session(mut a: App, sid: str) {
+    a.leave_chat()
+    a.chat.sid = sid.clone()
+    a.take_choice()
+    a.menu = .None
+    a.load_chat()
+}
+
+fn App.new_session(mut a: App) { a.leave_chat() }
+
+/// Starts an empty chat with the same agent and model.
+fn App.leave_chat(mut a: App) {
+    a.rows = Rows.new()
+    a.keep_choice()
+    let (agent, model, provider) = a.choice_to_keep()
+    let parents = std.mem.take(mut a.chat.parents)
+    // The other sessions here still wait for their answers.
+    let (asks, forms) = (std.mem.take(mut a.chat.asks), std.mem.take(mut a.chat.forms))
+    let variant = a.variant_for(provider, model)
+    a.chat = Chat { agent, model, provider, variant, parents, asks, forms, rev: a.chat.rev + 1 }
+    a.to_end()
+    for s in mut a.starts { s.shown = false }
+}
+
+/// Whether the chat on screen waits for its session.
+pub fn App.starting(a: App) -> bool { a.starts.any({ s => s.shown }) }
+
+pub fn App.busy(a: App) -> bool { a.chat.running || a.starting() }
+
+/// Whether time has to pass here: for the spinner, or until a request that has just appeared takes an answer.
+/// It can be that of a subagent, in a session that has nothing to do itself.
+fn App.ticks(a: App) -> bool { a.busy() || (a.guard > 0 && a.menu == .None && a.front() != .Prompt) }
+
+/// Handles a message. Returns what the screen should do next.
+pub fn App.on(mut a: App, move m: Msg) -> tui.Action {
+    let next = a.handle(move m)
+    a.watch_front()
+    next
+}
+
+fn App.handle(mut a: App, move m: Msg) -> tui.Action {
+    match m {
+        .Rang => a.rang(),
+        .Tick => {
+            if a.guard > 0 { a.guard -= 1 }
+            if !a.busy() { return .None }
+            a.spin += 1
+        },
+        .Leave | .Hurry => return .Quit,
+        .Online => {
+            a.online = true
+            a.notice = ""
+            a.refresh()
+            a.trace()
+        },
+        .Offline { why } => {
+            a.online = false
+            a.notice = tidy(why)
+        },
+        .Event { json } => {
+            let ev = std.json.Value.parse(json) ?? return .None
+            if a.catalog_changed(ev) { return .None }
+            let news = false
+            let waited = a.waits_elsewhere()
+            if ev.get_view("data") is .Some(d) {
+                let kind = text_at(ev, "type")
+                if a.part_event(kind, d) { return .Redraw }
+                news = a.book.hear(kind, d, a.chat.sid)
+            }
+            if a.deleted(ev) { return .Redraw }
+            if a.loading_any() { a.chat.keep(ev) }
+            let changed = a.chat.apply(ev)
+            if news || text_at(ev, "type") is "session.inbox.enqueued" | "session.tool.success" { a.children_changed() }
+            a.trace()
+            a.freshen()
+            if !news && a.waits_elsewhere() == waited && !is_for_parts(text_at(ev, "type")) && (!changed || a.only_grew(text_at(ev, "type"))) { return .None }
+            if !a.chat.running { a.armed = false }
+        },
+        .Reply { tag, status, body, about } => {
+            a.replied(tag, status, body, about)
+            a.catch_up()
+        },
+        .Listed { tag, about, found } => {
+            let f = std.Box.take(mut found)
+            a.listed(tag, about, mut f)
+            a.catch_up()
+        },
+        // Something happened that this app did not get to see.
+        .Missed => {
+            if a.loading(.History) { a.chat.stale = true } else if !a.chat.sid.is_empty() { a.load_chat() }
+        },
+        .Pick { key } => {
+            if a.items.find_index({ i => i.key == key }) is .Some(at) { return a.pick(at) }
+        },
+        .Toggle { key } => {
+            if a.follow_row(key) { return .Redraw }
+            if a.open.contains(key) { let _ = a.open.remove(key) } else { let _ = a.open.insert(key) }
+            a.opened += 1
+        },
+        // A click on a box that has been replaced since it was drawn is not an answer to the new one.
+        .Answer { id, at } => { if id == a.front_id && !a.cramped { a.reply(at) } },
+        .Choose { at } => { if a.front() is .Form { at: which } && !a.cramped { a.choose(which, at) } },
+        .Tab { sid } => a.tab_clicked(sid),
+        .Show { menu } => { if a.menu == .None { a.show(menu) } },
+        .Beside { link, said } => a.beside_told(link, said),
+    }
+    .Redraw
+}
+
+/// Leaves the open session when another client deleted it. False when `ev` is about something else.
+fn App.deleted(mut a: App, ev: std.json.Value) -> bool {
+    if text_at(ev, "type") != "session.deleted" || a.chat.sid.is_empty() { return false }
+    let .Some(d) = ev.get_view("data") else { return false }
+    if text_at(d, "sessionID") != a.chat.sid { return false }
+    a.new_session()
+    a.tell(.Warning, "This session was deleted")
+    true
+}

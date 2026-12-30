@@ -1,0 +1,425 @@
+namespace ocb
+
+/// Gives bytes to the app the way the terminal does, in reads that end at `cuts`.
+priv fn feed(mut a: App, d: [u8], cuts: [u64]) {
+    let t = tui.TestApp.new<Msg>(80, 24)
+    t.rt.keys.cursor.options.streaming_paste = true
+    let from: u64 = 0
+    for i in 0..cuts.len() + 1 {
+        let to = if i < cuts.len() { cuts[i] } else { d.len() }
+        for ev in t.feed_bytes(d[from..to]) { let _ = a.on_input(ev, t.rt.rx.view_of()) }
+        from = to
+    }
+}
+
+/// The app with a session open, where pastes are typed whole however long they are.
+priv fn typing_all() -> App {
+    let a = opened()
+    a.options.paste = "full"
+    a
+}
+
+/// Everything a paste can hold that could go wrong: what looks like keys, like marks of a paste, and
+/// letters and line ends of more than one byte.
+priv const HARD: str = "é漢👩‍💻\r\ntwo\r\rfour\t\u{3}\u{1b}[200~\u{1b}[A five\u{1b}[201\r\n\r\nsix"
+priv const HARD_TYPED: str = "é漢👩‍💻\ntwo\n\nfour\t five\n\nsix"
+
+test "a paste arrives whole wherever the reads are cut" {
+    let all: [u8] = "ab\u{1b}[200~$HARD\u{1b}[201~cd"
+    for i in 1..all.len() {
+        let a = typing_all()
+        feed(mut a, all, [i])
+        assert a.input.text() == "ab${HARD_TYPED}cd"
+        assert a.outbox.is_empty() && !a.paste.on
+    }
+    // And byte by byte, with an Enter right behind it.
+    let sent: [u8] = "\u{1b}[200~$HARD\u{1b}[201~\r"
+    let b = typing_all()
+    let every: Vec<u64> = [i for i in 1u64..sent.len()]
+    feed(mut b, sent, every)
+    assert b.input.is_empty()
+    assert b.outbox.len() == 1
+    assert b.outbox[0].about == HARD_TYPED
+}
+
+test "a paste of several megabytes arrives whole" {
+    provide { std.sys.Host } {
+        let line = "0123456789 漢字 and some more words to make it long\r"
+        let text = std.text.repeat(line, 50_000)
+        assert text.len() > 2_500_000
+        let a = typing_all()
+        write(mut a, "see: ")
+        let all: [u8] = "\u{1b}[200~$text\u{1b}[201~"
+        let cuts: Vec<u64> = [i * 65_521 for i in 1u64..all.len() / 65_521 + 1]
+        feed(mut a, all, cuts)
+        assert a.input.text() == "see: ${text.replace("\r", "\n")}"
+        assert a.told_last().is_empty()
+        assert screen(mut a, 80, 24).contains("0123456789 漢字")
+        // It is too long to keep for Up as well, which still brings back the one before.
+        a.fill_input("")
+        write(mut a, "small")
+        let _ = press(mut a, terminal.KEY_ENTER)
+        feed(mut a, all, [])
+        let _ = press(mut a, terminal.KEY_ENTER)
+        assert a.outbox.len() == 2
+        assert a.outbox[1].about == text.replace("\r", "\n").trim()
+        assert a.input.is_empty()
+        let _ = press(mut a, terminal.KEY_UP)
+        assert a.input.text() == "small"
+    }
+}
+
+test "a paste that is too large is refused as a whole, and says so" {
+    let a = opened()
+    write(mut a, "kept")
+    let start: [u8] = "\u{1b}[200~x"
+    let _ = a.on_input(.Paste { span: std.bytes.Span { off: 6, len: 1 } }, start)
+    a.paste.got = std.bytes.Bytes.zeroed(MAX_PASTE)
+    let more: [u8] = "yz"
+    assert a.on_input(.Paste { span: std.bytes.Span { off: 0, len: 2 } }, more) == .None
+    assert a.paste.got.is_empty()
+    let end: [u8] = "end\u{1b}[201~"
+    let _ = a.on_input(.Paste { span: std.bytes.Span { off: 0, len: 3 } }, end)
+    assert a.input.text() == "kept"
+    assert screen(mut a, 80, 24).contains("That paste is too large: 64 MB is the most")
+}
+
+test "the smaller boxes say when a paste is too long for them" {
+    // An answer to a question.
+    let f = asked(r#"{"key":"why","type":"string","title":"Why"}"#)
+    write(mut f, "because ")
+    paste(mut f, std.text.repeat("x", MAX_ANSWER + 1))
+    assert f.box.text() == "because "
+    assert screen(mut f, 80, 24).contains("That is too long for an answer: 1 MB is the most")
+    paste(mut f, "it is")
+    assert f.box.text() == "because it is"
+    assert !screen(mut f, 80, 24).contains("too long")
+    // What a menu is searched for.
+    let m = ready()
+    m.show(.Models)
+    paste(mut m, std.text.repeat("k", MAX_SEARCH + 1))
+    assert m.filter.is_empty()
+    assert screen(mut m, 80, 24).contains("That is too long to search for: 1 KB is the most")
+    paste(mut m, "kimi")
+    assert m.items.len() == 1
+    assert !screen(mut m, 80, 24).contains("too long")
+    // A provider's key.
+    let k = ready()
+    k.own = .Some(Own.new())
+    k.enter_key("zai")
+    paste(mut k, std.text.repeat("k", MAX_KEY + 1))
+    assert screen(mut k, 80, 24).contains("That is too long for a key: 10 KB is the most")
+    paste(mut k, "sk-1")
+    assert screen(mut k, 80, 24).contains("4 characters")
+}
+
+test "a question that comes up during a paste into the prompt does not get it" {
+    let a = opened()
+    let first: [u8] = "\u{1b}[200~my long "
+    let _ = a.on_input(.Paste { span: std.bytes.Span { off: 6, len: 8 } }, first)
+    let _ = a.on(.Event { json: r#"{"type":"form.created","data":{"form":{"id":"frm_1","sessionID":"ses_1","title":"T","fields":[{"key":"why","type":"string","title":"Why"}]}}}"# })
+    a_moment(mut a)
+    assert a.front() is .Form { at: _ }
+    let last: [u8] = "text\u{1b}[201~"
+    let _ = a.on_input(.Paste { span: std.bytes.Span { off: 0, len: 4 } }, last)
+    assert a.box.is_empty()
+    assert a.input.text() == "my long text"
+}
+
+test "a paste that never ends does not lock the keyboard" {
+    for stop in ["\u{3}", "\u{1b}[99;5u"] {
+        let a = opened()
+        write(mut a, "typed before")
+        let start: [u8] = "\u{1b}[200~half of"
+        assert a.on_input(.Paste { span: std.bytes.Span { off: 6, len: 7 } }, start) == .None
+        // Right behind the rest, it is part of the paste.
+        let d: [u8] = stop
+        assert a.on_input(.Paste { span: std.bytes.Span { off: 0, len: d.len().to_u32() } }, d) == .None
+        // Much later it is somebody who wonders where the text is.
+        a.paste.last = 0
+        let _ = a.on_input(.Paste { span: std.bytes.Span { off: 0, len: 1 } }, "x")
+        assert screen(mut a, 80, 24).contains("Waiting for the rest of a paste. Ctrl-C drops it")
+        assert a.on_input(.Paste { span: std.bytes.Span { off: 0, len: d.len().to_u32() } }, d) == .Quit
+        assert a.again && !a.paste.on
+        assert a.input.text() == "typed before"
+        assert a.told_last().contains("nothing of it was kept")
+    }
+    // One that was only slow arrives as usual.
+    let b = opened()
+    let _ = b.on_input(.Paste { span: std.bytes.Span { off: 6, len: 1 } }, "\u{1b}[200~a")
+    b.paste.last = 0
+    let _ = b.on_input(.Paste { span: std.bytes.Span { off: 0, len: 1 } }, "b")
+    let _ = b.on_input(.Paste { span: std.bytes.Span { off: 0, len: 1 } }, "c\u{1b}[201~")
+    assert b.input.text() == "abc" && b.told_last().is_empty()
+}
+
+// --- Rows ---
+
+/// How the whole text was wrapped before only a part of it was. Slow, and right.
+priv fn wrapped_whole(input: tui.TextInputState, room: u64) -> Typed {
+    let text = untab(input.text())
+    let caret = input.caret() + 3 * input.text()[0..input.caret()].count("\t")
+    let out = Typed {}
+    let at: u64 = 0
+    while true {
+        let stop = text.find_from("\n", at) ?? text.len()
+        let pos = at
+        while true {
+            let b = ui.tokens.wrap_break_with(text, pos, stop, room, .Unicode)
+            let next = if b.next > pos && b.next < stop { b.next } else { stop }
+            if caret >= pos && caret <= next {
+                out.row = out.rows
+                out.col = std.num.min(width_of(text[pos..caret]), room)
+            }
+            if out.rows > 0 { out.text.push("\n") }
+            out.text.push(text[pos..b.end])
+            out.rows += 1
+            pos = next
+            if pos >= stop { break }
+        }
+        if stop >= text.len() { break }
+        at = stop + 1
+    }
+    out
+}
+
+/// A text box with the caret `back` letters before the end.
+priv fn holding(text: str, back: u64 = 0) -> tui.TextInputState {
+    let i = tui.TextInputState.multiline().with_text(text.clone())
+    for _ in 0..back { let _ = i.handle_key(tui.KeyEvent { code: terminal.KEY_LEFT }) }
+    i
+}
+
+/// Words, blanks, tabs, line ends, wide letters and emoji in any order.
+priv fn jumble(seed: u64, n: u64) -> str {
+    let r = std.rand.seeded(seed)
+    let bits = ["a", "word", "longer-than-a-row", " ", "  ", "\t", "\n", "\n\n", "漢字", "👩‍💻", "é", "x "]
+    let out = ""
+    for _ in 0..n { out.push(bits[r.below(bits.len())]) }
+    out
+}
+
+/// Compares what is drawn of a text box, whole and in part, with what the slow way makes of it.
+priv fn check_wrapped(i: tui.TextInputState, room: u64) {
+    let whole = wrapped_whole(i, room)
+    let same = wrapped(i, room)
+    assert same.text == whole.text && same.rows == whole.rows && same.row == whole.row && same.col == whole.col
+    let part = wrapped(i, room, 3)
+    let first = whole.row + 1 - std.num.min(whole.row + 1, 3)
+    let rows = whole.text.split("\n")
+    assert part.rows == std.num.min(whole.rows, 3)
+    assert part.text == std.text.join(rows.slice(first, first + part.rows), "\n")
+    assert part.row == whole.row - first && part.col == whole.col
+}
+
+test "only a part of the text is wrapped, and it looks as if all of it was" {
+    for seed in 0u64..12 {
+        let text = jumble(seed, 24)
+        for room in [1u64, 4, 9, 30] { for back in 0u64..60 { check_wrapped(holding(text, back), room) } }
+    }
+}
+
+/// Presses Up or Down so many times, and gives what is drawn with `|` for the caret.
+priv fn moved(text: str, back: u64, room: u64, keys: str) -> str {
+    let i = holding(text, back)
+    let aim: Option<Aim> = .None
+    let ok = true
+    for c in keys.chars() { ok = move_row(mut i, room, c == 'u', mut aim) }
+    let t = i.text()
+    "${t[0..i.caret()]}|${t[i.caret()..t.len()]}${if ok { "" } else { " stopped" }}"
+}
+
+test "up and down move by the rows on the screen and keep their column" {
+    // Rows of 8: "one two", "three", "four".
+    assert moved("one two three four", 0, 8, "u") == "one two thre|e four"
+    assert moved("one two three four", 0, 8, "uu") == "one |two three four"
+    assert moved("one two three four", 0, 8, "uud") == "one two thre|e four"
+    assert moved("one two three four", 0, 8, "uudd") == "one two three four|"
+    assert moved("one two three four", 0, 8, "d") == "one two three four| stopped"
+    assert moved("one two three four", 18, 8, "u") == "|one two three four stopped"
+    // A shorter row on the way does not change the column.
+    assert moved("abcdef\nx\nabcdef", 0, 8, "u") == "abcdef\nx|\nabcdef"
+    assert moved("abcdef\nx\nabcdef", 0, 8, "uu") == "abcdef|\nx\nabcdef"
+    assert moved("abcdef\n\nabcdef", 0, 8, "uudd") == "abcdef\n\nabcdef|"
+    // A word cut in two: the end of a row is the start of the next one, so it stays before that.
+    assert moved("abcdefghijklmnop", 0, 8, "u") == "abcdefg|hijklmnop"
+    assert moved("abcdefghijklmnop", 0, 8, "ud") == "abcdefghijklmnop|"
+    // Wide letters, emoji and tabs count as the columns they take.
+    assert moved("漢字漢字\nabcdefgh", 3, 20, "u") == "漢字|漢字\nabcdefgh"
+    assert moved("a👩‍💻b\nabcd", 1, 20, "u") == "a👩‍💻|b\nabcd"
+    assert moved("a👩‍💻b\nabcd", 2, 20, "u") == "a|👩‍💻b\nabcd"
+    assert moved("\tx\nabcdef", 0, 20, "u") == "\tx|\nabcdef"
+    assert moved("\tx\nabcdef", 3, 20, "u") == "|\tx\nabcdef"
+    assert moved("abcdef\n\tx", 0, 20, "u") == "abcde|f\n\tx"
+    assert moved("\n\n", 0, 8, "uu") == "|\n\n"
+    assert moved("", 0, 8, "u") == "| stopped"
+}
+
+test "up from the end and down again passes every row" {
+    for seed in 0u64..12 {
+        let room: u64 = 5 + seed
+        let i = holding(jumble(seed, 40))
+        let rows = wrapped(i, room).rows
+        let aim: Option<Aim> = .None
+        for up in [true, false] {
+            for n in 1..rows {
+                assert move_row(mut i, room, up, mut aim)
+                assert wrapped(i, room).row == if up { rows - 1 - n } else { n }
+            }
+            assert !move_row(mut i, room, up, mut aim)
+        }
+    }
+}
+
+test "a line of any length is typed in, moved through and drawn" {
+    provide { std.sys.Host } {
+        let text = std.text.repeat("0123456789é", 20_000)
+        let i = holding(text)
+        let t = wrapped(i, 50, 8)
+        assert t.rows == 8 && t.row == 7
+        assert t.text.ends_with("9é")
+        let aim: Option<Aim> = .None
+        let steps: u64 = 0
+        let last = i.caret()
+        while move_row(mut i, 50, true, mut aim) {
+            steps += 1
+            assert i.caret() < last && last - i.caret() <= 2 * 50 * 2
+            last = i.caret()
+        }
+        // 220,000 columns, and at most one short row more for each piece that a line this long is wrapped in.
+        assert steps + 1 >= 4_400 && steps + 1 <= 4_400 + text.len() / STRETCH + 1
+        let _ = i.insert("start ")
+        let s = wrapped(i, 50, 8)
+        assert s.text.contains("start") && s.row < 2
+    }
+}
+
+test "up goes through a long prompt row by row, and then to the prompts before it" {
+    let a = opened()
+    write(mut a, "an earlier one")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    write(mut a, LONG)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    // Up in an empty prompt brings back the last one, which takes three rows here.
+    let _ = screen(mut a, 50, 24)
+    let _ = press(mut a, terminal.KEY_UP)
+    assert a.input.text() == LONG && a.input.caret() == 0
+    assert wrapped(a.input, a.room).rows == 3
+    // Down through its rows, to its end, and only then to what was typed before.
+    for row in [1u64, 2, 2] {
+        let _ = press(mut a, terminal.KEY_DOWN)
+        assert a.input.text() == LONG && wrapped(a.input, a.room).row == row
+    }
+    assert a.input.caret() == LONG.len()
+    for row in [1u64, 0, 0] {
+        let _ = press(mut a, terminal.KEY_UP)
+        assert a.input.text() == LONG && wrapped(a.input, a.room).row == row
+    }
+    let _ = press(mut a, terminal.KEY_UP)
+    assert a.input.text() == "an earlier one"
+    for _ in 0..2 { let _ = press(mut a, terminal.KEY_DOWN) }
+    assert a.input.text() == LONG && a.input.caret() == LONG.len()
+    let _ = press(mut a, terminal.KEY_DOWN)
+    assert a.input.is_empty()
+}
+
+test "moving sideways sets a new column to keep to" {
+    let rows = "abcdef\nx\nabcdef"
+    let a = typing_all()
+    paste(mut a, rows)
+    let _ = press(mut a, terminal.KEY_UP)
+    assert a.input.caret() == 8
+    // Back to the same place, but now that is where the caret is meant to be.
+    let _ = press(mut a, terminal.KEY_LEFT)
+    let _ = press(mut a, terminal.KEY_RIGHT)
+    let _ = press(mut a, terminal.KEY_UP)
+    assert a.input.caret() == 1
+    // The same in the answer to a question.
+    let f = asked(r#"{"key":"why","type":"string","title":"Why"}"#)
+    paste(mut f, rows)
+    let _ = press(mut f, terminal.KEY_UP)
+    let _ = press(mut f, terminal.KEY_LEFT)
+    let _ = press(mut f, terminal.KEY_RIGHT)
+    let _ = press(mut f, terminal.KEY_UP)
+    assert f.box.caret() == 1
+}
+
+// --- Quitting ---
+
+test "a second Ctrl-C stops the wait and gives the prompt back" {
+    provide { std.sys.Host } {
+        let reads = std.sync.Channel.unbounded<Req>()
+        let writes = std.sync.Channel.unbounded<Req>()
+        let inbox = std.sync.Channel.unbounded<Msg>()
+        let a = opened()
+        write(mut a, "precious")
+        let _ = press(mut a, terminal.KEY_ENTER)
+        let _ = inbox.send(.Hurry)
+        let began = std.sys.Clock.now()
+        assert finish(mut a, inbox, { mut x => post(mut x, true, reads, writes) }, 20_000_000_000) == ["precious"]
+        assert std.sys.Clock.now() - began < 5_000_000_000
+        // While the screen is open it only means to quit.
+        let b = opened()
+        assert b.on(.Hurry) == .Quit
+        std.sync.Channel.release(move inbox)
+        std.sync.Channel.release(move reads)
+        std.sync.Channel.release(move writes)
+    }
+}
+
+test "a long prompt that was not sent is kept in a file for its writer only" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ocb-unsent")?
+        defer std.r#test.TempDir.close(move t) ?? ()
+        let data = t.join("share/ocb")?
+        let text = std.text.repeat("precious words ", 1000)
+        provide { std.sys.Stdio.Capture } {
+            tell_unsent("short", "No credit", data)
+            tell_unsent(text, "", data)
+            let said = std.sys.Stdio.Capture.stderr_text()?
+            assert said.contains("ocb: this prompt may not have been sent (No credit):\n\nshort")
+            assert said.contains("ocb: this prompt may not have been sent. It is in $data/unsent-")
+            assert !said.contains("precious")
+        }
+        let files = std.sys.Fs.list(data)?
+        assert files.len() == 1
+        let file = "$data/${files[0].name}"
+        assert std.sys.Fs.read_text(file)? == text
+        assert std.sys.Fs.stat(file)?.mode.to_u32() & 0o777 == 0o600
+        assert std.sys.Fs.stat(data)?.mode.to_u32() & 0o777 == 0o700
+    }
+}
+
+test "line ends in a paste do not change what a key next to it means" {
+    // Ctrl+J starts a new line, also when a paste with carriage returns came in the same read.
+    for all in ["a\n\u{1b}[200~b\rc\u{1b}[201~", "a\n\u{1b}[200~b\rc\u{1b}[201~d", "a\n\u{1b}[200~b\rc"] {
+        let a = opened()
+        feed(mut a, all, [])
+        assert a.outbox.is_empty()
+        assert a.input.text().starts_with("a\n")
+    }
+    // And Enter sends, whatever is pasted right after or before it.
+    let b = opened()
+    feed(mut b, "send me\r\u{1b}[200~x\ny\u{1b}[201~", [])
+    assert b.outbox.len() == 1 && b.outbox[0].about == "send me"
+    assert b.input.text() == "x\ny"
+    let c = opened()
+    feed(mut c, "\u{1b}[200~x\ny\u{1b}[201~\r", [])
+    assert c.outbox.len() == 1 && c.outbox[0].about == "x\ny"
+}
+
+test "a frame that changes nothing about a big prompt does not copy it" {
+    let a = typing_all()
+    paste(mut a, std.text.repeat("some words to make it long\n", 100_000))
+    let first = screen(mut a, 100, 30)
+    let before = std.perf.heap_bytes()
+    for _ in 0..5 { assert screen(mut a, 100, 30) == first }
+    assert std.perf.heap_bytes() - before < 2_000_000
+    // The caret, the text and the window all count as changes.
+    let _ = press(mut a, terminal.KEY_UP)
+    write(mut a, "HERE")
+    assert screen(mut a, 100, 30).contains("HEREsome words")
+    assert screen(mut a, 20, 30).contains("HEREsome")
+    a.fill_input("other")
+    assert screen(mut a, 100, 30).contains("other")
+}

@@ -1,0 +1,236 @@
+namespace ocb
+
+test "a read that hangs cannot hold up an interrupt" {
+    let a = running()
+    a.load_chat()
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    let reads = std.sync.Channel.unbounded<Req>()
+    let writes = std.sync.Channel.unbounded<Req>()
+    post(mut a.outbox, true, reads, writes)
+    assert a.outbox.is_empty()
+    for r in std.sync.Channel.into_vec(move reads) { assert r.method == .Get }
+    let out = std.sync.Channel.into_vec(move writes)
+    assert out.len() == 1
+    assert out[0].path == "/api/session/ses_1/interrupt?resume=true"
+}
+
+test "nothing but a port may follow this machine's name" {
+    assert parse_registration(r#"{"url":"http://localhost:4096","password":"p"}"#).is_some()
+    for url in ["http://127.0.0.1:x@evil.example", "http://127.0.0.1:1@evil.example", "http://localhost:80.evil.example", "http://127.0.0.1:", "http://127.0.0.1:0", "http://127.0.0.1:99999", "http://127.0.0.1:80/x"] {
+        assert parse_registration("{\"url\":${quote(url)},\"password\":\"p\"}").is_none()
+    }
+}
+
+/// Answers `count` connections with 401.
+priv fn refuse(listener: std.os.Fd, count: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    for _ in 0..count {
+        let fd = std.os.accept(listener)?
+        defer std.os.close_quiet(move fd)
+        let seen: [u8; 4096] = [0; 4096]
+        let _ = std.os.read(fd, mut seen)?
+        std.os.write_all(fd, "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")?
+    }
+}
+
+test "the server's refusal stays on screen" {
+    provide {
+        std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks,
+        http.DnsLookup, http.TlsNone, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+        let listener = std.os.tcp_listen(0x7f000001, 0, 8)?
+        defer std.os.close_quiet(move listener)
+        let dir = std.r#test.TempDir.with_prefix("ocb")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("service.json")?
+        std.sys.write_text(file, "{\"url\":\"http://127.0.0.1:${std.os.port_of(listener)?}\",\"password\":\"p\"}")?
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let inbox = std.sync.Channel.new<Msg>(16)
+        defer std.sync.Channel.release(move inbox)
+        let said: Vec<str> = []
+        scope {
+            let server = fork { refuse(listener, 2) ?? () }
+            let events = fork { follow(file, inbox, waker) }
+            for _ in 0..2 {
+                let m = inbox.recv() ?? break
+                if m is .Offline { why } { said.push(why.clone()) }
+            }
+            std.sync.Channel.close(inbox)
+            std.tasks.Task.cancel(move events)
+            std.tasks.Task.cancel(move server)
+        }
+        assert said == ["The server answered 401", "The server answered 401"]
+    }
+}
+
+/// Answers one request with a list of `count` messages that each carry a picture of `size` bytes.
+priv fn serve_pictures(listener: std.os.Fd, count: u64, size: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.accept(listener)?
+    defer std.os.close_quiet(move fd)
+    let seen: [u8; 4096] = [0; 4096]
+    let _ = std.os.read(fd, mut seen)?
+    let picture = std.text.repeat("A", size)
+    let out: Vec<str> = []
+    for i in 0..count { out.push("{\"id\":\"m$i\",\"type\":\"user\",\"text\":\"number $i\",\"files\":[{\"uri\":\"data:$picture\"}]}") }
+    let body = "{\"data\":[${std.text.join(out, ",")}],\"cursor\":{\"previous\":null,\"next\":\"older\"}}"
+    std.os.write_all(fd, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n$body")?
+}
+
+test "a chat with many megabytes of pictures in it can be read" {
+    provide {
+        std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, http.DnsLookup, http.TlsNone,
+    } {
+        let listener = std.os.tcp_listen(0x7f000001, 0, 8)?
+        defer std.os.close_quiet(move listener)
+        let s = Server { url: "http://127.0.0.1:${std.os.port_of(listener)?}", auth: "Basic x" }
+        let read: u64 = 0
+        let next = ""
+        scope {
+            let server = fork { serve_pictures(listener, 9, 1_048_576) ?? () }
+            let m = answer(s, Req { tag: .History, method: .Get, path: "/m", about: "ses_1" }) ?? .Missed
+            if m is .Listed { tag, about, found } {
+                assert tag == .History
+                assert about == "ses_1"
+                read = found.view().past.messages.len()
+                next = found.view().past.next.clone()
+            }
+            std.tasks.Task.cancel(move server)
+        }
+        assert read == 9
+        assert next == "older"
+    }
+}
+
+/// Takes one prompt and answers as the server does, with all of it.
+priv fn repeat_prompt(listener: std.os.Fd, size: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.accept(listener)?
+    defer std.os.close_quiet(move fd)
+    let seen: [u8; 4096] = [0; 4096]
+    let _ = std.os.read(fd, mut seen)?
+    let body = "{\"data\":{\"id\":\"msg_1\",\"payload\":{\"text\":\"${std.text.repeat("A", size)}\"}}}"
+    std.os.write_all(fd, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n$body")?
+}
+
+test "a prompt of many megabytes is not given back once the server has it" {
+    provide {
+        std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, http.DnsLookup, http.TlsNone,
+    } {
+        let listener = std.os.tcp_listen(0x7f000001, 0, 8)?
+        defer std.os.close_quiet(move listener)
+        let s = Server { url: "http://127.0.0.1:${std.os.port_of(listener)?}", auth: "Basic x" }
+        let took = false
+        scope {
+            let server = fork { repeat_prompt(listener, 9_000_000) ?? () }
+            let m = answer(s, Req { tag: .Sent, method: .Post, path: "/p", body: "{}", about: "hello" }) ?? .Missed
+            took = m is .Reply { tag: .Sent, status: 200, about: "hello", .. }
+            std.tasks.Task.cancel(move server)
+        }
+        assert took
+    }
+}
+
+test "the state directory can be moved" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        assert state_file("model.json") == "/home/me/.local/state/opencode/model.json"
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        assert state_file("model.json") == "/state/opencode/model.json"
+    }
+}
+
+test "only a directory can be opened as a project" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ocb")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("notes.txt")?
+        std.sys.write_text(file, "x")?
+        assert project_dir(dir.path()).is_some()
+        assert project_dir(file).is_none()
+        assert project_dir("$file.missing").is_none()
+    }
+}
+
+test "copying on another machine goes through the terminal" {
+    // The process layer refuses to start anything, so a test never reaches the real clipboard.
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        assert put_on_clipboard("hello")
+        assert std.sys.Stdio.Capture.stdout_text()? == "\u{1b}]52;c;aGVsbG8=\u{7}"
+        std.sys.Env.Test.set("SSH_CONNECTION", "1.2.3.4 5 6.7.8.9 22")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert put_on_clipboard("hello")
+        assert std.sys.Stdio.Capture.stdout_text()? == "\u{1b}]52;c;aGVsbG8=\u{7}"
+    }
+}
+
+test "a burst longer than the queue wakes the screen" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let out = std.sync.Channel.new<engine.Out>(256)
+        defer std.sync.Channel.release(move out)
+        let inbox = std.sync.Channel.new<Msg>(16)
+        defer std.sync.Channel.release(move inbox)
+        let waiting = std.sync.Mutex.new(Vec.new<(u64, Tag, str)>())
+        defer { let _ = std.sync.Mutex.into_inner(move waiting) }
+        let calls = std.sync.Channel.unbounded<engine.Call>()
+        defer std.sync.Channel.release(move calls)
+        let ears = std.sync.Channel.new<std.sys.Poller>(1)
+        defer std.sync.Channel.release(move ears)
+        let beside = std.sync.Channel.unbounded<Req>()
+        defer std.sync.Channel.release(move beside)
+        let bell = open_ears(ears)?
+        defer std.sys.Waker.release(move bell)
+        for _ in 0u64..200 { let _ = out.send(.Event { json: r#"{"type":"session.text.delta"}"# }) }
+        let got: u64 = 0
+        scope {
+            let hearing = fork { hear_local(waiting, out, ears, beside, -1, -1, calls, inbox, waker, engine.Logbook {}) }
+            // The screen sleeps until it is woken, and then takes all there is.
+            while got < 200 && wake.wait(-1, -1, 2_000_000_000) == terminal.WAIT_WAKE { while inbox.try_recv() is .Ok(_) { got += 1 } }
+            std.sync.Channel.close(inbox)
+            std.sync.Channel.close(out)
+            bell.wake()
+            std.tasks.Task.join_ok(move hearing)
+        }
+        assert got == 200
+    }
+}
+
+priv fn a_request(path: str) -> Req { Req { tag: .Done, method: .Post, path: path.clone(), about: path.clone() } }
+
+test "requests go to the engine in order, each with a number that no other one on its way has" {
+    let calls = std.sync.Channel.unbounded<engine.Call>()
+    let waiting = std.sync.Mutex.new(Vec.new<(u64, Tag, str)>())
+    let box: Vec<Req> = [a_request("/a"), a_request("/b")]
+    ask_engine(mut box, waiting, calls)
+    assert box.is_empty()
+    let first = calls.recv() ?? engine.Call { number: 0, method: "", path: "", body: "" }
+    assert first.path == "/a" && first.method == "POST" && said_locally(waiting, .Reply { number: first.number, status: 204, body: "" }) is .Some(.Reply { about, .. }) && about == "/a"
+    box = [a_request("/c")]
+    ask_engine(mut box, waiting, calls)
+    let (b, c) = (calls.recv() ?? first.clone(), calls.recv() ?? first.clone())
+    assert b.path == "/b" && c.path == "/c" && b.number != c.number && b.number > 0
+    let _ = std.sync.Mutex.into_inner(move waiting)
+    std.sync.Channel.release(move calls)
+}
+
+test "a server's address is a host and a port, and its password goes with nothing else" {
+    for (text, url) in [("http://box:4096", "http://box:4096"), ("localhost:4096", "http://localhost:4096"), ("http://10.0.0.7/", "http://10.0.0.7"), ("127.0.0.1", "http://127.0.0.1"), ("http://[::1]:80", "http://[::1]:80")] {
+        assert server_address(text) is .Ok(got) && got == url
+    }
+    for bad in ["https://box", "box", "localhost.example", "127.0.0.1.example:80", "http://", "http://a@b", "http://good.example@evil.example", "http://box:80/x", "http://box:x", "http://box:0", "http://box:99999", "http://box?x", "http://box#x", "http://bo x", "http://[::1", "http://[::1]x", "ftp://box", "http://box\n", "http://box:"] { assert server_address(bad).is_err() }
+    provide { std.sys.Host } {
+        let s = find_server(named_server("http://box:4096", "secret")) ?? Server { url: "", auth: "" }
+        assert s.url == "http://box:4096" && s.auth == basic_auth("opencode", "secret")
+        let open = find_server(named_server("http://box:4096", "")) ?? Server { url: "", auth: "x" }
+        assert open.auth.is_empty()
+    }
+}
+
+test "plugins are listed in columns" {
+    assert plugin_table([]) == ""
+    let list: Vec<AddonRow> = [AddonRow { from: "z-pack", id: "zed", version: "1.2.3" }, AddonRow { from: "/p/one.js", id: "one", local: true }, AddonRow { from: "github:me/x", version: "0123456789abcdef0123456789abcdef01234567" }]
+    assert plugin_table(list) == "ID   VERSION  SOURCE\n-    0123456  github:me/x\none  local    /p/one.js\nzed  1.2.3    z-pack\n"
+}

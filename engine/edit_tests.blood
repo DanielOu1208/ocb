@@ -1,0 +1,99 @@
+namespace engine
+
+/// Edits a file holding `before` and answers what it holds then, or why nothing changed.
+priv fn after_edit(before: [u8], old: str, new: str, every: bool) -> str {
+    let p = ToolPath { asked: "f", real: "/f", shown: "f", inside: true }
+    let args = json_of("{\"oldString\":${ocb.quote(old)},\"newString\":${ocb.quote(new)},\"replaceAll\":$every}")
+    try {
+        let plan = plan_edit(p, Original { bytes: bytes_from(before), mode: 0o644 }, args, true)?
+        std.text.from_utf8_lossy(plan.bytes.view_of())
+    } catch {
+        ToolFault { text, .. } => text,
+    }
+}
+
+priv fn bytes_from(d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(d)
+    out
+}
+
+test "edit replaces and reports as the recorded turn does" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("edit")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        let root = place.root
+        std.sys.write_text("$root/notes.txt", "hello world\n")?
+        let _ = std.sys.Process.run(command_of("chmod", ["755", "$root/notes.txt"]))?
+        let o = call("edit", edit_args("notes.txt", "hello world", "hello blood"), place)
+        assert o.text == "Edited notes.txt (1 replacement)"
+        let want = ""
+        for line in std.sys.Fs.read_text("testdata/events.jsonl")?.lines() {
+            let data = std.json.Value.parse(line)?.get("data")?
+            if data.get_view("metadata") is .Some(meta) && meta.get_view("files").is_some() { want = meta.encode() }
+        }
+        assert o.metadata == want
+        assert std.sys.Fs.read_text("$root/notes.txt")? == "hello blood\n"
+        assert std.sys.Fs.stat("$root/notes.txt")?.mode & 0o777 == 0o755
+        assert refusal("edit", edit_args("gone", "a", "b"), place) == "File not found: gone"
+        assert refusal("edit", edit_args("src", "a", "b"), place) == "Path is a directory, not a file: src"
+        assert refusal("edit", r#"{"path":"a.txt","oldString":"one"}"#, place) == "Invalid arguments for edit: \"newString\" must be a string"
+    }
+}
+
+test "the text must be unique unless every match is meant" {
+    assert after_edit(b"a b a", "a", "c", false) == "Found 2 matches for oldString, but expected exactly one. Add more surrounding context to make oldString unique, or set replaceAll to true to replace every occurrence."
+    assert after_edit(b"a b a", "a", "c", true) == "c b c"
+    assert after_edit(b"aaa", "aa", "b", true) == "ba"
+    assert after_edit(b"a", "a", "a", false) == "No changes to apply: oldString and newString are identical."
+    assert after_edit(b"a", "", "b", false) == "oldString must not be empty. Use write to create or overwrite a file."
+    assert after_edit(b"\xFFa", "a", "b", false).contains("file is not valid UTF-8")
+}
+
+test "typographic characters and trailing spaces are forgiven, nothing else" {
+    assert after_edit(std.bytes.of_str("say “hi” — it’s ok"), "\"hi\" - it's", "bye", false) == "say bye ok"
+    assert after_edit(b"say \"hi\"", "“hi”", "x", false) == "say x"
+    assert after_edit(b"if a:  \n\treturn\t\nend\n", "if a:\n\treturn\n", "pass\n", false) == "pass\nend\n"
+    assert after_edit(b"x\nif a:  \n\treturn\t\nend\n", "if a: \n\treturn", "pass", false) == "x\npass\nend\n"
+    // Indentation, case, spacing and blank lines all count.
+    for old in ["  a = 1", "A = 1", "a  = 1", "a=1", "a = 1\n\nb"] { assert after_edit(b"\ta = 1\nb\n", old, "z", false).starts_with("Could not find oldString") }
+    // An exact match is preferred, so the forgiving ways do not make it ambiguous.
+    assert after_edit(std.bytes.of_str("'a' ‘a’"), "'a'", "b", false) == "b ‘a’"
+}
+
+test "line endings follow the file" {
+    assert after_edit(b"a\r\nb\r\nc\r\n", "a\nb\n", "x\ny\nz\n", false) == "x\r\ny\r\nz\r\nc\r\n"
+    assert after_edit(b"a\r\nb\r\n", "b", "b\nc", false) == "a\r\nb\r\nc\r\n"
+    assert after_edit(b"a\nb\n", "a\r\nb", "x\r\ny", false) == "x\ny\n"
+    // In a mixed file every kept line keeps its own ending.
+    assert after_edit(b"a\r\nb\nc\r\nd\n", "a\nb\nc\nd\n", "a\nB\nc\nnew\nd\n", false) == "a\r\nB\nc\r\nnew\nd\n"
+    // Texts that differ only in carriage returns change the endings themselves.
+    assert after_edit(b"a\r\nb\r\n", "a\r\nb\r\n", "a\nb\n", false) == "a\nb\n"
+    assert after_edit(b"a\nb\n", "a\n", "a\r\n", false) == "a\r\nb\n"
+    assert after_edit(b"a\r\n", "a\n", "a\r\n", false).starts_with("Could not find oldString")
+}
+
+test "a byte-order mark stays and is never matched" {
+    assert after_edit(b"\xEF\xBB\xBFa b", "a", "c", false) == "\u{feff}c b"
+    assert after_edit(b"\xEF\xBB\xBFa", "\u{feff}a", "c", false).starts_with("Could not find oldString")
+}
+
+test "a miss points at the closest lines" {
+    let file = b"fn main() {\n    let total = 1\n    print(total)\n}\n"
+    let near = after_edit(file, "fn main() {\n  let total = 1\n  show(total)\n}", "x", false)
+    assert near == "Could not find oldString in f. It must match exactly, including whitespace and indentation.\n\nThe closest lines in the file:\n1: fn main() {\n2:     let total = 1\n3:     print(total)\n4: }"
+    assert after_edit(file, "nothing like it", "x", false).ends_with("whitespace and indentation.")
+    assert after_edit(file, "let total = 2", "    let total = 1\n    print(total)", false).ends_with("newString is already in the file, so this edit may already be applied.")
+}
+
+test "a miss in a file with secrets does not quote it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("edit")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        std.sys.write_text("${place.root}/.env", "KEY=made-up\nPORT=1\n")?
+        let why = refusal("edit", edit_args(".env", "PORT=1\nOTHER=2", "x"), place)
+        assert why == "Could not find oldString in .env. It must match exactly, including whitespace and indentation."
+    }
+}

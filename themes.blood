@@ -1,0 +1,306 @@
+namespace ocb
+
+// Themes: every `Palette` there is to choose from, the menu for choosing one, and what follows the
+// terminal. "blood" is there from the start and needs nothing of this.
+
+/// The theme that is on when nobody chose one. A file cannot take its place.
+priv const USUAL: str = "blood"
+/// The theme made of the terminal's own colours.
+priv const OF_TERMINAL: str = "system"
+
+pub struct Looks {
+    /// The theme that was chosen, and the one on the screen: another one while the menu is open.
+    pub name: str = USUAL
+    pub shown: str = USUAL
+    /// Whether it was chosen here. Otherwise OpenCode's settings name it, or nobody did.
+    pub chosen: bool = false
+    /// `theme.mode` in OpenCode's settings: `dark`, `light`, or anything else to follow the terminal.
+    pub mode: str = ""
+    /// Whether the terminal is a light one, once that is known.
+    pub light: Option<bool> = .None
+    /// The terminal's background, its text and its 16 colours, as far as it has told them.
+    pub told: Vec<u32> = []
+    /// Themes from files, by name and path. Of two with one name the later counts.
+    pub files: Vec<(str, str)> = []
+    /// The file that was read last.
+    pub drawn: Drawn = Drawn {}
+    /// What is wrong with the theme on the screen, or what of it is not used.
+    pub hint: str = ""
+    /// Where the choice is kept, or nothing when there is no place for it.
+    pub data: str = ""
+    /// Something to tell once the screen is there.
+    pub news: str = ""
+    /// Whether something was typed in the menu when it was last looked at.
+    sought: bool = false
+    // What has to be done with files and the terminal: see `App.tend_looks`.
+    /// The theme file to read, and the theme to go back to when it is of no use.
+    want: str = ""
+    back: str = USUAL
+    scan: bool = false
+    ask: bool = false
+    save: bool = false
+}
+
+fn App.theme_names(a: App) -> Vec<str> {
+    let out: Vec<str> = [USUAL, OF_TERMINAL]
+    for n in THEMES { out.push(n.clone()) }
+    for f in a.looks.files { if !out.contains(f.0) { out.push(f.0.clone()) } }
+    out.sort()
+    out
+}
+
+fn App.themes_opened(mut a: App) {
+    a.looks.scan = true
+    a.looks.sought = false
+    a.at = a.theme_names().find_index({ n => n == a.looks.name }) ?? 0
+}
+
+fn App.theme_items(a: App) -> Vec<Item> { [Item { key: n.clone(), label: n.clone(), end: if n == a.looks.name { "current" } else { "" } } for n in a.theme_names()] }
+
+/// Shows the highlighted theme at once. An emptied search goes back to where it began, as in OpenCode.
+fn App.theme_moved(mut a: App) {
+    let sought = !a.filter.text().trim().is_empty()
+    if a.looks.sought && !sought { a.at = a.items.find_index({ i => i.key == a.looks.name }) ?? 0 }
+    a.looks.sought = sought
+    if a.at < a.items.len() { a.try_on(a.items[a.at].key.clone()) }
+}
+
+/// Puts a theme on that somebody picked, and asks the terminal for its colours if the theme needs them.
+fn App.try_on(mut a: App, name: str) {
+    a.wear(name)
+    if name == OF_TERMINAL { a.looks.ask = true }
+}
+
+fn App.theme_picked(mut a: App, key: str) {
+    a.looks.back = a.looks.name.clone()
+    a.looks.name = key.clone()
+    a.looks.chosen = true
+    a.looks.save = true
+    a.try_on(key)
+    a.back_to_settings()
+}
+
+/// Goes back to the box with the settings when the list was opened from there.
+priv fn App.back_to_settings(mut a: App) { if std.mem.replace(mut a.words.from_settings, false) { a.show_settings("theme.name") } }
+
+/// Goes back to the theme there was.
+fn App.themes_left(mut a: App) {
+    a.wear(a.looks.name.clone())
+    a.back_to_settings()
+}
+
+/// A line below the list.
+fn App.looks_look(a: App) -> ListLook { ListLook { title: "Themes", hint: "Search themes", in_title: true, foot: a.looks.hint.clone() } }
+
+fn App.looks_run(mut a: App, id: str) -> Option<tui.Action> {
+    if id == "theme.switch_mode" { a.set_option("theme.mode", .Str(if a.looks.is_dark() { "light" } else { "dark" })); return .Some(.Redraw) }
+    if id != "theme.switch" { return .None }
+    a.words.from_settings = false
+    a.show(.Themes)
+    .Some(.Redraw)
+}
+
+// --- Putting one on ---
+
+fn Looks.is_dark(l: Looks) -> bool { match l.mode { "dark" => true, "light" => false, _ => !(l.light ?? false) } }
+
+/// What the terminal has told under a number of `told`.
+priv fn Looks.heard(l: Looks, i: u64) -> Option<u32> { if i < l.told.len() && !is_clear(l.told[i]) { .Some(l.told[i]) } else { .None } }
+
+/// The terminal's background, or what it most likely is.
+priv fn Looks.behind(l: Looks) -> u32 { l.heard(0) ?? (if l.is_dark() { 0x0a0a0a } else { 0xffffff }) }
+
+/// Puts a theme on. One from a file that was not read yet has to wait for `App.tend_looks`, which comes
+/// before the next frame.
+fn App.wear(mut a: App, name: str) {
+    a.board.there = false
+    a.looks.shown = name.clone()
+    a.looks.hint = if (name == USUAL || name == OF_TERMINAL) && a.looks.files.any({ f => f.0 == name }) { "$name.json is not used: ocb has this theme itself." } else { "" }
+    a.looks.want = ""
+    if name == USUAL { a.colors = Palette.blood(); return }
+    let dark = a.looks.is_dark()
+    if name == OF_TERMINAL {
+        // Until the terminal has told its colours OpenCode shows its own theme as well.
+        if a.looks.of_terminal(dark) is .Some(row) { a.colors = Palette.of(name, row, a.looks.behind()); return }
+    }
+    if name != OF_TERMINAL && a.looks.files.any({ f => f.0 == name }) {
+        if a.looks.drawn.name != name { a.looks.want = name.clone(); return }
+        a.looks.hint = a.looks.drawn.rest.clone()
+        a.colors = Palette.of(name, if dark { a.looks.drawn.dark } else { a.looks.drawn.light }, a.looks.behind())
+        return
+    }
+    let of = if name == OF_TERMINAL { "opencode" } else { name.clone() }
+    let at = (THEMES.find_index({ t => t == of }) ?? return) * 2 + (if dark { 0 } else { 1 })
+    a.colors = Palette.of(name, TABLE[at * ROW..(at + 1) * ROW], a.looks.behind())
+}
+
+/// Something the terminal said about its colours. Only a theme that depends on them changes.
+fn App.terminal_told(mut a: App, ev: terminal.Event) -> tui.Action {
+    match ev {
+        .Background { light, rgb } => {
+            let turned = a.looks.light != .Some(light)
+            a.looks.light = .Some(light)
+            // Terminals that switch between day and night say only which it is, not the new colours.
+            if rgb is .Some(c) { a.looks.note(0, c) } else if a.colors.page.is_default() { a.looks.ask = true }
+            if a.looks.name != USUAL && turned { a.looks.save = true }
+        },
+        .Foreground { rgb } => a.looks.note(1, rgb),
+        .Palette { slot, rgb } => if slot < 16 { a.looks.note(slot.to_u64() + 2, rgb) },
+        _ => return .None,
+    }
+    if a.looks.shown == USUAL { return .None }
+    let old = a.colors.clone()
+    a.wear(a.looks.shown.clone())
+    if a.colors == old { .None } else { .Redraw }
+}
+
+priv fn Looks.note(mut l: Looks, at: u64, rgb: u32) {
+    if l.told.is_empty() { l.told = Vec.filled<u32>(18, CLEAR) }
+    if l.told[at] == rgb { return }
+    l.told[at] = rgb
+    if l.name == OF_TERMINAL { l.save = true }
+}
+
+/// The colours OpenCode makes of the terminal's own, as a row. Nothing before it is known which the text
+/// and the background are.
+fn Looks.of_terminal(l: Looks, dark: bool) -> Option<[u32; 23]> {
+    let bg = l.heard(0) ?? l.heard(2) ?? return .None
+    let fg = l.heard(1) ?? l.heard(9) ?? return .None
+    let c = [l.heard(i + 2) ?? numbered(i) for i in 0u64..16]
+    let (red, green, yellow, blue, magenta, cyan) = (c[1], c[2], c[3], c[4], c[5], c[6])
+    let part: u32 = if dark { 56 } else { 36 }
+    let (panel, field, muted) = (gray(bg, dark, 2), gray(bg, dark, 3), quiet(bg, dark))
+    .Some([
+        fg, fg, muted, cyan, red, yellow, blue, green, magenta, fg, cyan, yellow, cyan, c[10], c[9], blue,
+        CLEAR, panel, field, mix(bg, green, part), mix(bg, red, part), field, bg,
+    ])
+}
+
+/// How bright a colour is as OpenCode counts it for this, from 0 to 255.
+priv fn plain_light(c: u32) -> f64 { 0.299 * ((c >> 16) & 255).to_f64() + 0.587 * ((c >> 8) & 255).to_f64() + 0.114 * (c & 255).to_f64() }
+
+/// Step `i` of 12 from the background towards gray.
+priv fn gray(bg: u32, dark: bool, i: u64) -> u32 {
+    let far = i.to_f64() / 12.0 * 0.4
+    let light = plain_light(bg)
+    if dark && light < 10.0 { return (far * 255.0).to_u32() * 0x010101 }
+    if !dark && light > 245.0 { return (255.0 - far * 255.0).to_u32() * 0x010101 }
+    let by = (if dark { light + (255.0 - light) * far } else { light * (1.0 - far) }) / std.num.max(light, 1.0)
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] { out = (out << 8) | std.num.clamp(((bg >> shift) & 255).to_f64() * by, 0.0, 255.0).to_u32() }
+    out
+}
+
+/// The gray of text that matters less.
+priv fn quiet(bg: u32, dark: bool) -> u32 {
+    let light = plain_light(bg)
+    let g = if dark { if light < 10.0 { 180.0 } else { std.num.min(160.0 + light * 0.3, 200.0) } }
+        else { if light > 245.0 { 75.0 } else { std.num.max(100.0 - (255.0 - light) * 0.2, 60.0) } }
+    g.to_u32() * 0x010101
+}
+
+// --- Files and the terminal ---
+
+/// Asks a terminal for its text, its background and its 16 colours.
+priv fn questions() -> str {
+    let out = "\u{1b}]10;?\u{1b}\\\u{1b}]11;?\u{1b}\\"
+    for i in 0..16 { out.push("\u{1b}]4;$i;?\u{1b}\\") }
+    out
+}
+
+/// Does what has to be done with files and the terminal. Nothing at all unless a theme needs it.
+fn App.tend_looks(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if a.looks.scan {
+        a.looks.scan = false
+        a.looks.files = theme_files(engine.settings_folders(a.cwd, std.sys.Env.var("HOME") ?? "", std.sys.Env.snapshot()))
+        if a.menu == .Themes { a.refill() }
+    }
+    if !a.looks.want.is_empty() { a.read_wanted() }
+    if a.looks.ask {
+        a.looks.ask = false
+        std.sys.Stdio.write_out(questions()) ?? ()
+    }
+    if a.looks.save {
+        a.looks.save = false
+        // Only a convenience, so nobody needs to hear when it cannot be saved.
+        if !a.looks.data.is_empty() { engine.write_private("${a.looks.data}/theme.json", std.bytes.of_str(a.looks.kept())) ?? () }
+    }
+}
+
+/// The themes in the `themes` folders of these settings folders, in the order they count.
+priv fn theme_files(folders: Vec<(str, engine.Voice)>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for f in folders {
+        let names = [e.name.clone() for e in (std.sys.Fs.list("${f.0}/themes") ?? []) if e.kind != .Dir && e.name.ends_with(".json")]
+        names.sort()
+        for n in names { out.push((n[..n.len() - 5].clone(), "${f.0}/themes/$n")) }
+    }
+    out
+}
+
+/// Reads the theme file that is wanted and puts the theme on, or says why that cannot be.
+fn App.read_wanted(mut a: App) needs { std.sys.Fs } {
+    let name = std.mem.take(mut a.looks.want)
+    let path = ""
+    for f in a.looks.files { if f.0 == name { path = f.1.clone() } }
+    let text = engine.read_small(path)
+    let read: Result<Drawn, ThemeFault> = if text is .Some(t) { try read_theme(name, t) } else { .Err(ThemeFault { text: "it cannot be read" }) }
+    match move read {
+        .Ok(d) => {
+            a.looks.drawn = d
+            a.wear(name)
+        },
+        .Err(e) => {
+            // What is quoted from the file can be any length.
+            let why = "$name.json cannot be used: ${fit(tidy(e.text), 120)} ($path)"
+            if a.looks.name == name {
+                a.looks.name = a.looks.back.clone()
+                a.looks.news = why.clone()
+                if a.online { a.tell(.Info, tidy(why)) }
+                a.wear(a.looks.name.clone())
+            } else { a.looks.hint = why }
+        },
+    }
+}
+
+/// What `theme.json` keeps: the choice, and what the terminal was like, so that the next start does not
+/// have to wait for its answer to show the right colours.
+fn Looks.kept(l: Looks) -> str {
+    let out = "{\"name\":${quote(if l.chosen { l.name } else { "" })}"
+    if l.light is .Some(light) { out.push(",\"light\":$light") }
+    if l.name == OF_TERMINAL && !l.told.is_empty() { out.push(",\"colors\":[${std.text.join(["$c" for c in l.told], ",")}]") }
+    out.push("}\n")
+    out
+}
+
+/// Reads what was chosen here and puts it on before the first frame. From OpenCode's `cli.json` come
+/// light or dark and the tabs, but not the name of a theme: without a choice here, this is red.
+fn App.read_looks(mut a: App, env: std.sys.EnvMap, home: str) needs { std.sys.Fs } {
+    let kept = std.json.Value.parse(engine.read_small("${a.looks.data}/theme.json") ?? "") ?? std.json.Value.Null
+    let name = text_at(kept, "name")
+    a.looks.chosen = !name.is_empty()
+    if name.is_empty() || name == USUAL { return }
+    if kept.get_view("light") is .Some(x) { a.looks.light = x.as_bool() }
+    if kept.get_view("colors") is .Some(list) { a.looks.told = [(if list.at_view(i) is .Some(c) { c.as_u64() ?? 0xff000000 } else { 0xff000000 }).to_u32() for i in 0u64..18] }
+    if name != OF_TERMINAL {
+        // A name is not a path that leads out of the folders for themes.
+        for f in (if name.contains("/") { [] } else { engine.settings_folders(a.cwd, home, env) }) {
+            let file = "${f.0}/themes/$name.json"
+            if std.sys.Fs.exists(file) ?? false { a.looks.files.push((name.clone(), file)) }
+        }
+        if a.looks.files.is_empty() && THEMES.find_index({ t => t == name }).is_none() {
+            a.looks.news = "There is no theme \"$name\" any more, so this is $USUAL"
+            return
+        }
+    }
+    a.looks.name = name.clone()
+    a.try_on(name)
+    if !a.looks.want.is_empty() { a.read_wanted() }
+}
+
+/// Tells what there was to tell from before the screen was there.
+fn App.tell_news(mut a: App) {
+    if a.looks.news.is_empty() { return }
+    a.tell(.Warning, tidy(a.looks.news))
+    a.looks.news = ""
+}

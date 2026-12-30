@@ -1,0 +1,98 @@
+namespace ocb
+
+// What the terminal around the app is told: the title of the window, the form of the caret, and notices while
+// nobody looks at it.
+
+/// A notice for the desktop.
+@derive(Eq, Show)
+pub struct Alert { pub title: str, pub text: str }
+
+/// The longest title of a window, and the most letters of a notice, as in OpenCode.
+priv const TITLE_LONG: u64 = 40
+priv const ALERT_TITLE: u64 = 80
+priv const ALERT_TEXT: u64 = 240
+
+/// The first letters of a text.
+priv fn first_letters_of(text: str, most: u64) -> str {
+    let (at, n) = (0u64, 0u64)
+    while at < text.len() && n < most { at = std.text.next_grapheme(text, at); n += 1 }
+    text[..at].clone()
+}
+
+/// What the window is called now. Empty when it keeps its own name.
+fn App.window_title(a: App) -> str {
+    if !a.options.title { return "" }
+    if a.menu == .Stats { return "OC | stats" }
+    let title = tidy(a.chat.title)
+    if a.chat.sid.is_empty() || title.is_empty() || title.starts_with("New session") { return "OpenCode" }
+    let short = first_letters_of(title, TITLE_LONG)
+    if short.len() == title.len() { "OC | $title" } else { "OC | ${first_letters_of(title, TITLE_LONG - 3)}…" }
+}
+
+/// Notes what somebody who looks elsewhere has to hear of. `d` is about any session.
+fn App.note_alert(mut a: App, kind: str, d: std.json.Value) {
+    if a.options.sound && !a.compose.silent && kind is "form.created" | "permission.asked" | "session.execution.succeeded" {
+        // Once, when there would have been the first one.
+        a.compose.silent = true
+        a.tell(.Info, "Sounds are not supported yet, so attention.sound does nothing")
+    }
+    if !a.options.notifications || !a.compose.blurred { return }
+    let form = if d.get_view("form") is .Some(f) { f.to_owned() } else { std.json.Value.Null }
+    let sid = if kind == "form.created" { text_at(form, "sessionID") } else { text_at(d, "sessionID") }
+    // A subagent reports to its session, not to the person.
+    if !a.parent_of(sid).is_empty() { return }
+    let text = match kind {
+        "form.created" => "Input needs response",
+        "permission.asked" => "Permission needs input",
+        "session.execution.interrupted" => "Session done",
+        // The report of a subagent that still works wakes it again.
+        "session.execution.succeeded" => if a.book.children(sid).any({ k => k.busy }) { return } else { "Session done" },
+        "session.execution.failed" => if d.get_view("error") is .Some(e) { text_at(e, "message") } else { return },
+        _ => return,
+    }
+    let title = if kind == "form.created" { text_at(form, "title") } else { "" }
+    if title.is_empty() { title = if sid == a.chat.sid { a.chat.title.clone() } else if a.book.get(sid) is .Some(k) { k.title.clone() } else { "" } }
+    let alert = Alert { title: first_letters_of(tidy(if title.is_empty() { "OpenCode" } else { title }), ALERT_TITLE), text: first_letters_of(tidy(text), ALERT_TEXT) }
+    if !alert.text.is_empty() { a.compose.alerts.push(alert) }
+}
+
+/// Gives the terminal what has changed.
+fn App.tend_terminal(mut a: App) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    // Whoever gets the terminal for a while sets a title of its own.
+    if !(a.away is .None) || a.again { a.compose.titled = ""; a.compose.caret = "" } else {
+        let title = a.window_title()
+        if title != a.compose.titled { terminal.write_title(mut out, title); a.compose.titled = title }
+        let caret = caret_code(a.options.cursor, a.options.cursor_blinks)
+        if caret != a.compose.caret { out.push_str(if caret.is_empty() { "\u{1b}[0 q" } else { caret }); a.compose.caret = caret }
+    }
+    if !a.compose.alerts.is_empty() {
+        let env = std.sys.Env.snapshot()
+        for n in std.mem.take(mut a.compose.alerts) {
+            match engine.outside(env, engine.STAND_IN_NOTIFY) {
+                .Off => {},
+                .StandIn { at } => { let _ = give_to(at, "${n.title}\n${n.text}\n") ?? false },
+                .Real => {
+                    let caps = terminal.caps_from_env()
+                    a.compose.told += 1
+                    let _ = terminal.write_notification(mut out, caps.notify, caps.mux, n.title, n.text, a.compose.told)
+                },
+            }
+        }
+    }
+    if !out.is_empty() { std.sys.Stdio.write_out(out.view_of()) ?? () }
+}
+
+/// Gives the window and the caret back as they were.
+fn App.leave_terminal(a: App) needs { std.sys.Stdio } {
+    let out = if a.options.title { "\u{1b}]2;\u{1b}\\" } else { "" }
+    if !a.compose.caret.is_empty() { out.push("\u{1b}[0 q") }
+    if !out.is_empty() { std.sys.Stdio.write_out(out) ?? () }
+}
+
+/// What makes the caret look as the settings want it. Empty for a block that blinks, which is what terminals have,
+/// and for `default`.
+priv fn caret_code(style: str, blinks: bool) -> str {
+    let n: u8 = match style { "underline" => 3, "line" => 5, "block" => 1, _ => return "" }
+    if n == 1 && blinks { "" } else { "\u{1b}[${if blinks { n } else { n + 1 }} q" }
+}

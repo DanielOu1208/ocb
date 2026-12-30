@@ -1,0 +1,464 @@
+namespace ocb
+
+// Questions the agent asks. OpenCode calls them forms: a few fields, answered one at a time.
+
+@derive(Copy, Eq, Show)
+pub enum Sort { Text, Number, Integer, YesNo, Choice, Many, Link }
+
+/// One answer to pick. Values are JSON everywhere here, so they can be compared and sent as they are.
+@derive(Eq, Show)
+pub struct Choice {
+    pub value: str
+    pub label: str
+    pub note: str = ""
+}
+
+/// Shows a field only while an earlier answer is, or is not, `value`.
+@derive(Eq, Show)
+pub struct When {
+    pub key: str
+    pub same: bool
+    pub value: str
+}
+
+@derive(Show)
+pub struct Field {
+    pub key: str
+    pub sort: Sort
+    pub title: str
+    pub note: str = ""
+    pub hint: str = ""
+    pub required: bool = false
+    pub hidden: bool = false
+    /// Whether an answer outside `choices` is allowed.
+    pub custom: bool = false
+    pub choices: Vec<Choice> = []
+    pub when: Vec<When> = []
+    /// The smallest and largest number, text length or count of picks allowed.
+    pub least: Option<f64> = .None
+    pub most: Option<f64> = .None
+    /// The answers so far. Only a multiselect has more than one.
+    pub picked: Vec<str> = []
+    /// The answer of one's own to a field with choices, as it was typed last.
+    pub own: str = ""
+}
+
+@derive(Show)
+pub struct Form {
+    pub id: str
+    pub sid: str
+    pub title: str
+    pub note: str = ""
+    pub fields: Vec<Field> = []
+    /// The field on screen. Past the last one comes the review.
+    pub at: u64 = 0
+    /// The highlighted row of a field with choices.
+    pub row: u64 = 0
+    /// Whether keys go to the text box, and what stood in it when the session was left.
+    pub typing: bool = false
+    typed: str = ""
+    pub error: str = ""
+    /// Set while the server decides, so a second Enter cannot answer twice.
+    pub sent: bool = false
+}
+
+/// A limit under whichever of three names the field's type uses.
+priv fn limit_at(d: std.json.Value, names: [str]) -> Option<f64> {
+    for key in names { if d.get_view(key) is .Some(v) { return v.as_f64() } }
+    .None
+}
+
+priv fn field_of(d: std.json.Value) -> Field {
+    let choices: Vec<Choice> = []
+    let listed = d.get_view("options")
+    if listed is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(o) = list.at_view(i) else { continue }
+            choices.push(Choice { value: quote(text_at(o, "value")), label: text_at(o, "label"), note: text_at(o, "description") })
+        }
+    }
+    let sort: Sort = match text_at(d, "type") {
+        "number" => .Number,
+        "integer" => .Integer,
+        "boolean" => .YesNo,
+        "multiselect" => .Many,
+        "external" => .Link,
+        _ => if listed.is_some() { .Choice } else { .Text },
+    }
+    if sort == .YesNo { choices = [Choice { value: "true", label: "Yes" }, Choice { value: "false", label: "No" }] }
+    if sort == .Link { choices = [Choice { value: "true", label: "I have done this" }] }
+    let when: Vec<When> = []
+    if d.get_view("when") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(w) = list.at_view(i) else { continue }
+            when.push(When { key: text_at(w, "key"), same: text_at(w, "op") != "neq", value: if w.get_view("value") is .Some(v) { v.encode() } else { "" } })
+        }
+    }
+    let picked: Vec<str> = []
+    if d.get_view("default") is .Some(v) {
+        if sort == .Many { for t in texts_at(d, "default") { picked.push(quote(t)) } } else { picked.push(v.encode()) }
+    }
+    let own = if flag_at(d, "custom") && sort == .Choice && !picked.is_empty() && !choices.any({ c => c.value == picked[0] }) { spoken(picked[0]) } else { "" }
+    let title = text_at(d, "title")
+    if title.is_empty() { title = if sort == .Link { "Open this link" } else { text_at(d, "key") } }
+    let note = text_at(d, "description")
+    if sort == .Link { note = "$note\n${text_at(d, "url")}".trim().clone() }
+    Field {
+        key: text_at(d, "key"), sort, title, note, hint: text_at(d, "placeholder"),
+        // The server refuses an answer without its link confirmed.
+        required: flag_at(d, "required") || sort == .Link,
+        hidden: flag_at(d, "hidden"), custom: flag_at(d, "custom"), choices, when,
+        least: limit_at(d, ["minimum", "minLength", "minItems"]), most: limit_at(d, ["maximum", "maxLength", "maxItems"]), picked, own,
+    }
+}
+
+pub fn form_of(d: std.json.Value) -> Form {
+    let f = Form { id: text_at(d, "id"), sid: text_at(d, "sessionID"), title: text_at(d, "title") }
+    if d.get_view("metadata") is .Some(m) { f.note = text_at(m, "message") }
+    if d.get_view("fields") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(x) { f.fields.push(field_of(x)) } }
+    }
+    f.show(f.step(0))
+    f
+}
+
+/// Compares two JSON values. A number can be written in more than one way.
+priv fn same_value(a: str, b: str) -> bool {
+    if a == b { return true }
+    let x = std.num.parse_f64(a) ?? return false
+    let y = std.num.parse_f64(b) ?? return false
+    x == y
+}
+
+/// Which fields apply, given the answers before each. A condition on a field that is itself out,
+/// or not answered, never holds.
+pub fn Form.active(f: Form) -> Vec<bool> {
+    let on: Vec<bool> = []
+    for q in f.fields {
+        let ok = true
+        for w in q.when {
+            let met = false
+            for i in 0..on.len() {
+                if f.fields[i].key != w.key || !on[i] || f.fields[i].picked.is_empty() { continue }
+                met = f.fields[i].picked.any({ v => same_value(v, w.value) }) == w.same
+            }
+            if !met { ok = false }
+        }
+        on.push(ok)
+    }
+    on
+}
+
+/// The fields a person goes through.
+pub fn Form.shown(f: Form) -> Vec<u64> {
+    let on = f.active()
+    let out: Vec<u64> = []
+    for i in 0..f.fields.len() { if on[i] && !f.fields[i].hidden { out.push(i) } }
+    out
+}
+
+/// The first shown field at or after `from`. Past the last one is the review.
+priv fn Form.step(f: Form, from: u64) -> u64 { let shown = f.shown(); let i = shown.find_index({ i => i >= from }) ?? return f.fields.len(); shown[i] }
+
+/// The field that Tab leads to, or back to. The review comes after the last one, and then the first again.
+priv fn Form.beside(f: Form, ahead: bool) -> u64 {
+    if f.single() { return f.at }
+    let shown = f.shown()
+    let n = shown.len() + 1
+    let now = shown.find_index({ i => i == f.at }) ?? shown.len()
+    let to = (now + (if ahead { 1 } else { n - 1 })) % n
+    if to < shown.len() { shown[to] } else { f.fields.len() }
+}
+
+pub fn Form.reviewing(f: Form) -> bool { f.at >= f.fields.len() }
+
+/// A form with nothing but one choice needs no review: picking is answering.
+pub fn Form.single(f: Form) -> bool {
+    let shown = f.shown()
+    shown.len() == 1 && f.fields[shown[0]].sort is .YesNo | .Choice
+}
+
+/// Whether the field on screen is only a text box.
+pub fn Form.is_text(f: Form) -> bool { !f.reviewing() && f.fields[f.at].sort is .Text | .Number | .Integer }
+
+/// The rows of the field on screen: its choices, and other answers that it came with.
+pub fn Form.rows(f: Form) -> Vec<Choice> {
+    if f.reviewing() || f.is_text() { return [] }
+    let q = f.fields[f.at]
+    let out = q.choices.clone()
+    if q.sort == .Many { for v in q.picked { if v != quote(q.own) && !q.choices.any({ c => c.value == v }) { out.push(Choice { value: v.clone(), label: spoken(v) }) } } }
+    out
+}
+
+/// Whether what was typed is among the answers.
+pub fn Field.has_own_picked(q: Field) -> bool { !q.own.is_empty() && q.picked.contains(quote(q.own)) }
+
+/// Whether the field on screen ends with a row for an answer of one's own.
+pub fn Form.has_own(f: Form) -> bool { !f.reviewing() && f.fields[f.at].custom && f.fields[f.at].sort is .Choice | .Many }
+
+/// A JSON value the way a person would write it.
+priv fn spoken(v: str) -> str {
+    let x = std.json.Value.parse(v) ?? return v.clone()
+    x.as_str() ?? v.clone()
+}
+
+/// What the text box starts with.
+pub fn Form.draft(f: Form) -> str { if f.reviewing() { "" } else if f.is_text() && f.fields[f.at].picked.len() > 0 { spoken(f.fields[f.at].picked[0]) } else { f.fields[f.at].own.clone() } }
+
+/// The answers to one field in words, for the review.
+pub fn Field.answer(q: Field) -> str {
+    let out: Vec<str> = []
+    for v in q.picked {
+        let label = spoken(v)
+        for c in q.choices { if c.value == v { label = c.label.clone() } }
+        out.push(label)
+    }
+    std.text.join(out, ", ")
+}
+
+/// Puts field `at` on screen, with its answer highlighted.
+priv fn Form.show(mut f: Form, at: u64) {
+    f.at = at
+    f.row = 0
+    f.error = ""
+    f.typing = f.is_text()
+    if f.reviewing() || f.fields[at].sort == .Many || f.fields[at].picked.is_empty() { return }
+    let rows = f.rows()
+    if f.has_own() && f.fields[at].has_own_picked() { f.row = rows.len() }
+    for i in 0..rows.len() { if rows[i].value == f.fields[at].picked[0] { f.row = i } }
+}
+
+/// What is wrong with a field's answers in OpenCode's words, or nothing.
+pub fn Field.problem(q: Field) -> str {
+    if q.picked.is_empty() {
+        if !q.required { return "" }
+        return match q.sort { .Many => "Select at least one option", .Link => "External action must be acknowledged", _ => "Answer required" }
+    }
+    let size = match q.sort {
+        .Number | .Integer => std.num.parse_f64(q.picked[0]) ?? 0.0,
+        .Many => q.picked.len().to_f64(),
+        .Text | .Choice => spoken(q.picked[0]).char_count().to_f64(),
+        _ => return "",
+    }
+    for (limit, word, past) in [(q.least, "at least", q.least is .Some(n) && size < n), (q.most, "at most", q.most is .Some(n) && size > n)] {
+        if !past { continue }
+        let n = shown_number(limit ?? 0.0)
+        return match q.sort { .Many => "Select $word $n", .Text | .Choice => "Must be $word $n characters", _ => "Must be $word $n" }
+    }
+    ""
+}
+
+fn shown_number(n: f64) -> str {
+    let out = std.json.Value.from_f64(n).encode()
+    if out.ends_with(".0") { out[..out.len() - 2].clone() } else { out }
+}
+
+/// Reads what was typed as this field's JSON value, or says why it cannot be.
+priv fn Field.read(q: Field, text: str) -> Result<str, str> {
+    match q.sort {
+        .Integer => {
+            let n = std.num.parse_i64(text) ?? return .Err("Expected an integer")
+            .Ok("$n")
+        },
+        .Number => {
+            let n = std.num.parse_f64(text) ?? return .Err("Expected a number")
+            if n - n != 0.0 { return .Err("Expected a number") }
+            .Ok(shown_number(n))
+        },
+        _ => .Ok(quote(text)),
+    }
+}
+
+/// Takes the typed text as the answer. False, with the reason on screen, when it does not fit.
+priv fn Form.take_text(mut f: Form, text: str) -> bool {
+    let q = f.fields[f.at].clone()
+    if q.sort == .Many {
+        q.picked.retain { v => v != quote(q.own) }
+        q.own = text.clone()
+        if !text.is_empty() && !q.picked.contains(quote(text)) { q.picked.push(quote(text)) }
+    } else {
+        q.picked = if text.is_empty() { [] } else { match q.read(text) { .Ok(v) => [v.clone()], .Err(why) => { f.error = why.clone(); return false } } }
+        let why = q.problem()
+        if !why.is_empty() { f.error = why; return false }
+        q.own = if q.choices.any({ c => c.value == quote(text) }) { "" } else { text.clone() }
+    }
+    f.fields[f.at] = q
+    f.error = ""
+    f.typing = f.is_text()
+    true
+}
+
+/// Picks or unpicks a row. True when that settles the field.
+priv fn Form.choose(mut f: Form, row: u64) -> bool {
+    let rows = f.rows()
+    let at = f.at
+    let many = f.fields[at].sort == .Many
+    f.row = row
+    f.error = ""
+    if row >= rows.len() && !(many && f.fields[at].has_own_picked()) {
+        f.typing = f.has_own()
+        return false
+    }
+    let v = if row < rows.len() { rows[row].value.clone() } else { quote(f.fields[at].own) }
+    if many {
+        if f.fields[at].picked.contains(v) { f.fields[at].picked.retain({ x => x != v }) } else { f.fields[at].picked.push(v) }
+        return false
+    }
+    f.fields[at].picked = [v]
+    true
+}
+
+/// The reply's body: every answer that applies, hidden defaults included.
+pub fn Form.body(f: Form) -> str {
+    let on = f.active()
+    let out = "{\"answer\":{"
+    let first = true
+    for i in 0..f.fields.len() {
+        let q = f.fields[i]
+        if !on[i] || q.picked.is_empty() { continue }
+        if !first { out.push(",") }
+        first = false
+        let value = if q.sort == .Many { "[${std.text.join(q.picked, ",")}]" } else { q.picked[0].clone() }
+        out.push("${quote(q.key)}:$value")
+    }
+    out.push("}}")
+    out
+}
+
+/// The first shown field with something wrong, if any.
+priv fn Form.unfinished(f: Form) -> Option<u64> {
+    for i in f.shown() { if !f.fields[i].problem().is_empty() { return .Some(i) } }
+    .None
+}
+
+/// Loads the text box for the field on screen.
+fn App.fill_box(mut a: App, at: u64) {
+    let typed = std.mem.take(mut a.chat.forms[at].typed)
+    a.box = tui.TextInputState.multiline().with_text(if typed.is_empty() { a.chat.forms[at].draft() } else { typed })
+}
+
+/// Keeps what is typed into a question for when its session is on the screen again.
+fn App.keep_answer(mut a: App) { if a.front() is .Form { at } && !a.box.is_empty() { a.chat.forms[at].typed = a.box.text().clone() } }
+
+/// Sends the answers, or says what is missing.
+fn App.answer_form(mut a: App, at: u64) {
+    if a.chat.forms[at].unfinished() is .Some(i) { a.chat.forms[at].error = a.chat.forms[at].fields[i].problem(); return }
+    let f = a.chat.forms[at]
+    let path = "/api/session/${f.sid}/form/${f.id}/reply${if f.sid == NO_SESSION { "?${a.here()}" } else { "" }}"
+    let body = f.body()
+    let id = f.id.clone()
+    a.chat.forms[at].sent = true
+    a.ask(.Answered, .Post, path, body, id)
+}
+
+fn App.cancel_form(mut a: App, at: u64) {
+    let f = a.chat.forms[at]
+    let path = "/api/session/${f.sid}/form/${f.id}${if f.sid == NO_SESSION { "?${a.here()}" } else { "" }}"
+    let id = f.id.clone()
+    a.chat.forms[at].sent = true
+    a.ask(.Answered, .Delete, path, "", id)
+}
+
+/// Goes on after a choice: to the next field, or straight to the answer when there is only one.
+fn App.after_choice(mut a: App, at: u64) {
+    if a.chat.forms[at].single() { a.answer_form(at); return }
+    a.turn(at, true)
+}
+
+/// Picks a row, as Enter, a digit or a click does.
+fn App.choose(mut a: App, at: u64, row: u64) {
+    if a.chat.forms[at].sent || row >= a.chat.forms[at].rows().len() + 1 { return }
+    if a.chat.forms[at].choose(row) { a.after_choice(at) } else { a.fill_box(at) }
+}
+
+fn App.on_form_key(mut a: App, at: u64, code: u32, mods: u8, kind: u8) -> tui.Action {
+    if code == terminal.KEY_PAGE_UP { a.scroll(a.leaf(), true); return .Redraw }
+    if code == terminal.KEY_PAGE_DOWN { a.scroll(a.leaf(), false); return .Redraw }
+    if a.chat.forms[at].sent || a.cramped { return .None }
+    if code == terminal.KEY_ESCAPE {
+        // Closes an answer of one's own first, and keeps it; the form itself goes with the next Escape.
+        if a.chat.forms[at].typing && !a.chat.forms[at].is_text() { a.close_own(at) } else { a.cancel_form(at) }
+        return .Redraw
+    }
+    if a.hold(tui.KeyEvent { code, mods, kind }) { return .None }
+    let back = code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0
+    if a.chat.forms[at].typing { return a.on_typed(at, tui.KeyEvent { code, mods, kind }, back) }
+    let own = a.chat.forms[at].has_own() && a.chat.forms[at].row >= a.chat.forms[at].rows().len()
+    // What is typed on the last row is an answer of one's own at once.
+    if own && code != ' ' && is_text_key(code, mods) && a.box.handle_key(tui.KeyEvent { code, mods, kind }) == .Changed { a.chat.forms[at].typing = true; return .Redraw }
+    let plain = mods == 0
+    if back || code == terminal.KEY_LEFT || (plain && code == 'h') { a.turn(at, false); return .Redraw }
+    if code == terminal.KEY_TAB || code == terminal.KEY_RIGHT || (plain && code == 'l') { a.turn(at, true); return .Redraw }
+    let (up, down) = (code == terminal.KEY_UP || (plain && code == 'k'), code == terminal.KEY_DOWN || (plain && code == 'j'))
+    if a.chat.forms[at].reviewing() {
+        if code == terminal.KEY_ENTER { a.answer_form(at) }
+        if up { a.ask_down -= std.num.min(1, a.ask_down) }
+        if down { a.ask_down += 1 }
+        return .Redraw
+    }
+    let n = a.chat.forms[at].rows().len() + (if a.chat.forms[at].has_own() { 1 } else { 0 })
+    if n == 0 { if code == terminal.KEY_ENTER { a.turn(at, true) }; return .Redraw }
+    let row = a.chat.forms[at].row
+    let many = a.chat.forms[at].fields[a.chat.forms[at].at].sort == .Many
+    if up { a.chat.forms[at].row = (row + n - 1) % n }
+    else if down { a.chat.forms[at].row = (row + 1) % n }
+    else if code == terminal.KEY_ENTER || (many && code == ' ') { a.choose(at, row) }
+    else if code >= '1' && code <= '9' && (code - '1').to_u64() < n { a.choose(at, (code - '1').to_u64()) }
+    else { return .None }
+    .Redraw
+}
+
+fn App.turn(mut a: App, at: u64, ahead: bool) {
+    let to = a.chat.forms[at].beside(ahead)
+    if to != a.chat.forms[at].at { a.ask_down = 0 }
+    a.chat.forms[at].show(to)
+    a.fill_box(at)
+}
+
+/// Goes back to the list with what was typed there.
+priv fn App.close_own(mut a: App, at: u64) {
+    if !a.chat.forms[at].take_text(a.box.text().trim().clone()) { a.chat.forms[at].error = "" }
+    a.chat.forms[at].typing = false
+}
+
+/// Keys for the text box.
+fn App.on_typed(mut a: App, at: u64, key: tui.KeyEvent, back: bool) -> tui.Action {
+    let up = key.code == terminal.KEY_UP
+    let own = !a.chat.forms[at].is_text()
+    if (up || key.code == terminal.KEY_DOWN) && key.mods == 0 {
+        let top = wrapped(a.box, a.room)
+        let _ = move_row(mut a.box, a.room, up, mut a.aim)
+        // From its first row it goes on to the one above in the list.
+        if own && up && top.row == 0 && a.chat.forms[at].row > 0 { a.close_own(at); a.chat.forms[at].row -= 1 }
+        return .Redraw
+    }
+    a.aim = .None
+    let tab = key.code == terminal.KEY_TAB
+    let did = if tab { tui.InputAction.Submit } else { a.box.handle_key(key) }
+    if did != .Submit {
+        if did == .Changed { a.chat.forms[at].error = "" }
+        return .Redraw
+    }
+    let text = a.box.text().trim().clone()
+    let taken = a.chat.forms[at].take_text(text)
+    if back { a.turn(at, false); return .Redraw }
+    if !taken { return .Redraw }
+    // Several may be picked, so an answer of one's own does not end the list. Nor does an empty one.
+    let stays = own && !tab && (a.chat.forms[at].fields[a.chat.forms[at].at].sort == .Many || text.is_empty())
+    if !stays { if tab || !own { a.turn(at, true) } else { a.after_choice(at) } }
+    .Redraw
+}
+
+/// Puts pasted text into the answer. False when the field on screen takes none.
+fn App.paste_answer(mut a: App, at: u64, text: str, over: bool) -> bool {
+    if a.chat.forms[at].sent { return true }
+    if !a.chat.forms[at].typing {
+        if !a.chat.forms[at].has_own() { return false }
+        a.chat.forms[at].row = a.chat.forms[at].rows().len()
+        a.chat.forms[at].typing = true
+    }
+    a.chat.forms[at].error = ""
+    if over || text.len() > MAX_ANSWER { a.chat.forms[at].error = "That is too long for an answer: ${size_of_paste(MAX_ANSWER)} is the most" }
+    else { let _ = a.box.insert(text) }
+    true
+}

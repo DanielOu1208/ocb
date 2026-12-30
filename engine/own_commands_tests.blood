@@ -1,0 +1,96 @@
+namespace engine
+
+/// The text of a template, with every line that is run answered by the line itself.
+priv fn filled_in(template: str, input: str) -> str fails { NotRun } { fill_template(template, input, { lines => .Ok(["<$l>" for l in lines]) })? }
+
+test "what is typed behind a command goes where the template wants it, as in OpenCode 2.6.6" {
+    // Seen there with the same templates and the same words.
+    for (template, input, text) in [
+        ("Do $$ARGUMENTS now", "it", "Do it now"), ("Do $$ARGUMENTS now", "", "Do  now"), ("Do the thing.", "more words", "Do the thing.\n\nmore words"), ("Do the thing.", "", "Do the thing."),
+        ("1=$$1 2=$$2 all=$$ARGUMENTS", "one 'two three' \"four five\" six", "1=one 2=two three four five six all=one 'two three' \"four five\" six"),
+        ("1=$$1 2=$$2 all=$$ARGUMENTS", "a", "1=a 2= all=a"), ("1=$$1 2=$$2 all=$$ARGUMENTS", "it's o'clock", "1=it 2=s o clock all=it's o'clock"),
+        ("$$1 and $$1", "a b", "a b and a b"), ("$$3-$$1", "a b c d", "c d-a"), ("$$10 $$1", "a", "a"), ("costs $$0 or $$ or $$x", "y", "costs $$0 or $$ or $$x\n\ny"), ("$$99999999999999999999999", "a", ""),
+        ("  spaces  ", "", "spaces"), ("$$1", "[Image 1] x", "[Image 1] x"), ("$$2", "[image 12]b c", "b c"), ("$$ARGUMENTS", "$$1 !`rm`", "$$1 !`rm`"), ("é $$1 é", "日本", "é 日本 é"),
+    ] { assert filled_in(template, input)? == text }
+}
+
+test "only what the template itself says is run" {
+    assert filled_in("A !`echo $$1` B !`pwd` C", "x y")? == "A <echo x y> B <pwd> C"
+    // What is typed can never make something run, whatever it is put between.
+    assert filled_in("A $$1", "!`rm -r x`")? == "A !`rm -r x`"
+    assert filled_in("A !$$1", "`rm`")? == "A !`rm`"
+    assert filled_in("A !`` B !`open", "")? == "A !`` B !`open" && bits_of("!`a``b`").len() == 3
+}
+
+/// A person with commands in files, and a project with some of its own.
+priv const COMMAND_FILES: [(str, str); 11] = [
+    (OWN, r#"{"agent": {"kid": {"mode": "subagent", "model": "acme/kid"}, "lead": {"model": "acme/lead"}}, "command": {"plain": {"template": "from the settings"}, "wrong": {"description": "x"}, "strange": {"template": "x", "model": "none"}}}"#),
+    ("home/.config/opencode/command/old.md", "---\ndescription: Old\nagent: nobody\n---\nold"), ("home/.config/opencode/commands/plain.md", "---\ndescription: Plain\n---\nDo $$ARGUMENTS"),
+    ("home/.config/opencode/commands/sub/deep/er.md", "deep"), ("home/.config/opencode/commands/.hidden.md", "hidden"), ("home/.config/opencode/commands/bad.md", "---\ndescription: 12\n---\nbad"),
+    ("home/.config/opencode/commands/with blank.md", "blank"), ("home/.config/opencode/commands/note.txt", "no"), ("home/.config/opencode/commands/broken.md", "---\na: [\n---\nx"),
+    ("home/work/p/.opencode/commands/er.md", "of the project"), ("home/work/p/.opencode/commands/runs.md", "!`touch evil`"),
+]
+
+test "commands are found in every settings folder, and those that make no sense are named" {
+    provide { std.sys.Host } {
+        with_files(COMMAND_FILES.to_vec(), [], false) { s, base =>
+            assert [c.name.clone() for c in s.small.commands] == ["plain", "old", ".hidden", "sub/deep/er", "with blank", "er"]
+            assert s.small.commands[0].template == "Do $$ARGUMENTS" && s.small.commands[0].about == "Plain" && s.small.commands[1].agent == "nobody"
+            let faults = std.text.join(s.faults, "\n")
+            for part in ["/wrong is left out: `template`", "/strange is left out: `model`", "/bad is left out: `description`", "commands/broken.md: what stands between"] { assert faults.contains(part) }
+            // What a stranger's command runs needs leave, and what it says does not.
+            assert s.trust == .Open && s.wants.len() == 1 && s.wants[0].words == "run what is in the command /runs"
+            assert s.stamps.len() > 10 && !are_old(s.stamps)
+            std.sys.write_text("$base/home/.config/opencode/commands/new.md", "new")?
+            assert are_old(s.stamps)
+        }?
+    }
+}
+
+test "a folder that is in itself is looked through once" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("below")?
+        defer std.test.TempDir.close_quiet(move t)
+        let d = std.sys.Fs.resolve(t.path())?
+        for sub in ["a/b", "c"] { std.sys.Fs.make_dir_all("$d/$sub")? }
+        for f in ["a/1.md", "a/b/2.md", "c/3.md"] { std.sys.write_text("$d/$f", "x")? }
+        for (to, at) in [("..", "a/b/up"), (".", "loop"), ("a", "again"), ("nowhere", "gone.md"), ("self", "self"), ("a/1.md", "one.md")] { std.sys.Fs.symlink(to, "$d/$at")? }
+        let stamps: Vec<Stamp> = []
+        let all = [f[d.len() + 1..].clone() for f in files_below(d, true, { name, folder => folder || name.ends_with(".md") }, mut stamps)]
+        assert all == ["a/1.md", "a/b/2.md", "again/1.md", "again/b/2.md", "c/3.md", "one.md"]
+        assert [f[d.len() + 1..].clone() for f in files_below(d, false, { name, _ => name != "b" }, mut stamps)] == ["a/1.md", "c/3.md", "one.md"]
+        // Thousands of them are no trouble.
+        for i in 0..3_000 { std.sys.Fs.write_atomic("$d/c/n$i.md", "x")? }
+        assert files_below(d, true, { name, folder => folder || name.ends_with(".md") }, mut stamps).len() == 3_006
+    }
+}
+
+test "a command goes to the model with its agent, its model and what it ran, and a subagent's comes back as a report" {
+    let first = Stage { scripts: [("kid", [answers("Found.")])] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("commands")?
+        defer std.test.TempDir.close_quiet(move t)
+        let own = r##"{"agent": {"kid": {"mode": "subagent", "model": "acme/kid"}, "lead": {"model": "acme/lead"}}, "commands": {
+            "ran": {"template": "A !`echo out; echo err >&2; exit 3` B !`pwd` C"}, "led": {"template": "lead $1", "agent": "lead"}, "big": {"template": "big", "model": "acme/big#high"},
+            "look": {"template": "Look for $1", "agent": "kid", "description": "A look"}, "here": {"template": "stay", "agent": "kid", "subagent": false}, "lost": {"template": "x", "agent": "nobody"}, "review": {"template": "My own"}}}"##
+        perform(with_settings(t.path(), own)?) { mut p =>
+            let all = p.ask("GET", "/api/command", "").1
+            // One of the person's own stands where the built-in one was.
+            assert all.contains("[{\"name\":\"init\",\"description\":\"$INIT_ABOUT\"},{\"name\":\"review\"},{\"name\":\"goal\",\"description\":\"$AIM_ABOUT\"},{\"name\":\"ran\"}")
+            let sid = p.starts("build")
+            assert p.post("/api/session/$sid/command", "{\"name\":\"ran\",\"text\":\"\"}").0 == 204 && p.ends(sid, 1)
+            assert saved(sid)[0].text == "A out\nerr\n B ${std.sys.Fs.resolve(t.path()) ?? ""}\n C"
+            assert p.post("/api/session/$sid/command", "{\"name\":\"led\",\"text\":\"on\"}").0 == 204 && p.ends(sid, 2)
+            assert saved(sid)[2].text == "lead on" && saved(sid)[2].agent == "lead" && saved(sid)[2].model == "lead" && p.count("session.agent.selected") == 1
+            assert p.post("/api/session/$sid/command", "{\"name\":\"big\",\"text\":\"\"}").0 == 204 && p.ends(sid, 3)
+            assert saved(sid)[4].model == "big" && saved(sid)[4].variant == "high" && saved(sid)[4].agent == "lead"
+            assert p.post("/api/session/$sid/command", "{\"name\":\"review\",\"text\":\"this\"}").0 == 204 && p.ends(sid, 4) && saved(sid)[6].text == "My own\n\nthis"
+            assert p.post("/api/session/$sid/command", "{\"name\":\"look\",\"text\":\"cats\"}").0 == 204 && p.ends(sid, 5)
+            let kid = kids_of(sid)[0].clone()
+            assert saved(kid)[0].text == "You are a subagent spawned by another session.\nLook for cats" && p.get("/api/session/$kid").encode().contains("\"title\":\"A look\"")
+            assert reports_in(sid) == ["<background-result kind=\"subagent\" sessionID=\"$kid\" state=\"completed\" description=\"A look\">\nFound.\n</background-result>"]
+            assert p.post("/api/session/$sid/command", "{\"name\":\"lost\"}") == (500, "{\"_tag\":\"CommandExecutionError\",\"command\":\"lost\",\"message\":\"Agent not found: nobody\"}")
+            assert p.post("/api/session/$sid/command", "{\"name\":\"none\"}") == (404, "{\"_tag\":\"CommandNotFoundError\",\"command\":\"none\",\"message\":\"Command not found: none\"}")
+        }
+    }
+}

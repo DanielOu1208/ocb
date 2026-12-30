@@ -1,0 +1,138 @@
+namespace engine
+
+priv fn responses_text_of(p: Provider, call: ModelCall) -> str { responses_body(p, call, false).out.into_str_lossy() }
+
+/// OpenAI with a ChatGPT account.
+priv fn with_plan() -> Provider { Provider { account: Account { offered: true, client: "oaiapp_1" }, ..fake("", .Responses, "openai") } }
+
+/// A thought as this provider's reply leaves it.
+priv fn locked_for(p: Provider, phase: str) -> Block {
+    .Thought { text: "**One**\n\n**Two**", signature: "openai:{\"for\":\"${thought_owner(p)}\",\"id\":\"rs_1\",\"parts\":[7,7],\"phase\":\"$phase\",\"data\":\"bG9j\"}" }
+}
+
+test "the Responses API gets the conversation as a list of items" {
+    let body = responses_text_of(fake("", .Responses), long_call())
+    assert std.json.Value.parse(body)?.encode() == body
+    assert body == r#"{"model":"m","input":[{"type":"message","role":"developer","content":"Be brief."},{"type":"message","role":"user","content":[{"type":"input_text","text":"Look"}]},{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Reading"}]},{"type":"function_call","status":"completed","call_id":"a:1","name":"read","arguments":"{\"path\":\"x\"}"},{"type":"function_call","status":"completed","call_id":"b","name":"shell","arguments":"{}"},{"type":"function_call_output","call_id":"a:1","output":"one"},{"type":"function_call_output","call_id":"b","output":"bad"},{"type":"message","role":"user","content":[{"type":"input_text","text":"And now?"}]}],"tools":[{"type":"function","name":"read","description":"Reads","parameters":{"type":"object"},"strict":false}],"stream":true,"store":false,"include":["reasoning.encrypted_content"],"max_output_tokens":500}"#
+}
+
+test "a plan gets what OpenAI allows it, and nothing it refuses" {
+    let body = responses_text_of(with_plan(), long_call())
+    let v = std.json.Value.parse(body)?
+    for no in ["tools", "max_output_tokens", "temperature", "previous_response_id", "metadata", "user"] { assert v.get_view(no).is_none() }
+    let first = v.get("input")?.at(0)?
+    assert ocb.text_at(first, "type") == "additional_tools" && ocb.text_at(first, "role") == "developer" && ocb.text_at(first.get("tools")?.at(0)?, "name") == "read"
+    assert !ocb.flag_at(v, "store") && ocb.flag_at(v, "stream") && !body.contains("\"system\"")
+    // The same start gives the same key, another one another.
+    let other = long_call()
+    other.turns.push(Turn { who: .Model, blocks: [.Text("Yes.")] })
+    assert ocb.text_at(std.json.Value.parse(responses_text_of(with_plan(), other))?, "prompt_cache_key") == ocb.text_at(v, "prompt_cache_key")
+    other.system = "Be long."
+    assert ocb.text_at(std.json.Value.parse(responses_text_of(with_plan(), other))?, "prompt_cache_key") != ocb.text_at(v, "prompt_cache_key")
+}
+
+test "thoughts go back whole, and only to the account and key they were locked for" {
+    let p = with_plan()
+    let call = long_call()
+    call.turns[1].blocks[0] = locked_for(p, "commentary")
+    let body = responses_text_of(p, call)
+    assert body.contains(r#"{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"**One**"},{"type":"summary_text","text":"**Two**"}],"encrypted_content":"bG9j"}"#)
+    assert body.contains(r#""text":"Reading"}],"phase":"commentary"}"#)
+    // Another account, a key instead of it, and other APIs.
+    for q in [Provider { account: Account { client: "oaiapp_2" }, ..p.clone() }, fake("", .Responses, "openai")] {
+        assert !responses_text_of(q, call).contains("bG9j") && responses_text_of(q, call).contains("\"phase\":\"commentary\"")
+    }
+    // A token that was renewed is still the same account.
+    assert responses_text_of(Provider { key: "the-next-token", ..p.clone() }, call).contains("bG9j")
+    assert !anthropic_body(fake("", .Anthropic), call).out.into_str_lossy().contains("bG9j") && !openai_text("openai", call).contains("bG9j")
+    // And Anthropic's do not come here.
+    assert !responses_text_of(p, long_call()).contains("sig")
+}
+
+test "what a reply leaves is what goes back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let events = """
+            data: {"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_9","summary":[]}}
+
+            data: {"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":"First "}
+
+            data: {"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":"é"}
+
+            data: {"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":1,"delta":"Second"}
+
+            data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_9","summary":[],"encrypted_content":"abc"}}
+
+            data: {"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_1","phase":"final_answer","content":[]}}
+
+            data: {"type":"response.output_text.delta","output_index":1,"delta":"Done."}
+
+            data: {"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"Done."}]}}
+
+            data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":5}}}
+
+
+            """
+        let got = read_cut(.Responses, std.bytes.of_str(events), 0)?
+        assert got[0] == .Thought("First ") && got[3] == .Thought("Second") && got[5] == .Text("Done.") && got[got.len() - 1] == .Finish(.Stop)
+        let .Signature(signature) = got[4] else { assert false; return }
+        let call = call_for("m")
+        call.turns.push(Turn { who: .Model, blocks: [.Thought { text: "First é\n\nSecond", signature: signature.replace("\"for\":\"\"", "\"for\":\"${thought_owner(with_plan())}\"") }, .Text("Done.")] })
+        let body = responses_text_of(with_plan(), call)
+        assert body.contains(r#""id":"rs_9","summary":[{"type":"summary_text","text":"First é"},{"type":"summary_text","text":"Second"}],"encrypted_content":"abc"}"#)
+        assert body.contains("\"phase\":\"final_answer\"")
+        for at in 0..events.len() + 1 { assert read_cut(.Responses, std.bytes.of_str(events), at)? == got }
+    }
+}
+
+priv fn read_responses(events: Vec<str>) -> Vec<Delta> fails { ModelError } {
+    let body = ""
+    for e in events { body.push("data: $e\n\n") }
+    read_cut(.Responses, std.bytes.of_str(body), 0)?
+}
+
+test "servers that send items only whole are understood too" {
+    let got = read_responses([
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"r","summary":[{"type":"summary_text","text":"Hm"}]}}"#,
+        r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message","content":[{"type":"output_text","text":"Hi"}]}}"#,
+        r#"{"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","call_id":"c1","name":"ls","arguments":"{\"a\":1}"}}"#,
+        r#"{"type":"response.completed","response":{}}"#,
+    ])?
+    assert got[0] == .Thought("Hm") && got.any({ d => d == .Text("Hi") })
+    assert got[got.len() - 3] == .CallStart { id: "c1", name: "ls" } && got[got.len() - 2] == .CallArgs { id: "c1", json: "{\"a\":1}" } && got[got.len() - 1] == .Finish(.ToolCalls)
+}
+
+test "errors of a plan say what to do, and only some are tried again" {
+    for (code, words, again, said) in [
+        ("subscription_sharing_usage_limit_exceeded", "Limit", false, "https://chatgpt.com/settings/usage"), ("subscription_sharing_usage_unavailable", "Later", true, "Later"),
+        ("subscription_sharing_user_not_eligible", "Not in your workspace", false, "Not in your workspace"), ("subscription_sharing_unsupported_capability", "tools", false, "tools"),
+        ("server_error", "Oops", true, "Oops"), ("invalid_prompt", "No", false, "No"), ("context_length_exceeded", "Your input exceeds the context window", false, "context window"),
+    ] {
+        let r = try read_responses(["{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"$code\",\"message\":\"$words\"}}}"])
+        assert r is .Err(e) && e.again == again && e.message.contains(said)
+    }
+    let limit = http_error(HttpHead { status: 429 }, std.bytes.Bytes.from_vec(std.bytes.of_str(r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"x"}}"#)))
+    assert !plan_error(limit, r#""code":"subscription_sharing_usage_limit_exceeded""#).again
+    // Without an object of an error around it.
+    assert http_error(HttpHead { status: 403 }, std.bytes.Bytes.from_vec(std.bytes.of_str(r#"{"detail":"Not in this region"}"#))).message == "Not in this region"
+}
+
+priv fn asked(id: str) -> str { responses_text_of(fake("", .Responses, "openai"), call_for(id)) }
+
+test "models are asked for as OpenCode asks them" {
+    assert asked("gpt-5.2").contains(r#""reasoning":{"effort":"medium","summary":"auto"},"text":{"verbosity":"low"}"#)
+    assert !asked("gpt-6.2-sol").contains("reasoning\":") && asked("gpt-6.2-sol").contains("\"verbosity\":\"low\"")
+    assert !asked("gpt-4.1").contains("verbosity") && !asked("gpt-4.1").contains("reasoning\":")
+    for (id, brief) in [("gpt-5", true), ("gpt-5-mini", true), ("gpt-5-mini-2025-08-07", true), ("gpt-5-pro", false), ("gpt-5.3-codex", true), ("gpt-5.9", false), ("gpt-5.2-chat-latest", false), ("o3", false)] { assert is_brief(id) == brief }
+    assert wants_no_summary(ModelError { status: 400, message: "Your organization must be verified to generate reasoning summaries." })
+    assert !wants_no_summary(ModelError { status: 400, message: "Bad" }) && !wants_no_summary(ModelError { status: 403, message: "verified reasoning summaries" })
+}
+
+priv fn packaged(package: str) -> Provider { provider_by_id(with_given("{\"team\": {\"package\": \"$package\", \"settings\": {\"baseURL\": \"https://t.example/v1\", \"apiKey\": \"made-up\"}, \"models\": {\"gpt-5.5\": {}}}}", std.sys.EnvMap.empty()), "team") }
+
+test "a provider of one's own that OpenAI's package speaks to is asked like OpenAI" {
+    let own = packaged("@ai-sdk/openai")
+    assert responses_text_of(own, call_for("gpt-5.5")).contains(r#""reasoning":{"effort":"medium","summary":"auto"},"text":{"verbosity":"low"}"#)
+    assert !responses_text_of(packaged("@ai-sdk/xai"), call_for("gpt-5.5")).contains("verbosity")
+    // Its models can be told not to think, for a title.
+    assert least_level(with_own_models(own, [])[0].variants) == "none"
+}

@@ -1,0 +1,90 @@
+namespace engine
+
+priv fn skill_file(name: str, about: str) -> str { "---\nname: $name\ndescription: $about\n---\nBody of $name.\n" }
+
+/// The skills of a home and a project, as they are found.
+priv fn skills_in(files: Vec<(str, str)>, links: Vec<(str, str)>, trusted: bool) -> Vec<SkillDef> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<SkillDef> = []
+    let made = files.clone()
+    made.push(("home/work/p/.git/HEAD", "ref: refs/heads/main"))
+    with_files(made, [], trusted) { s, base =>
+        for (at, to) in links { std.sys.Fs.symlink(to, "$base/$at")? }
+        let stamps: Vec<Stamp> = []
+        let env = std.sys.EnvMap.empty()
+        out = find_skills(s, "$base/home/work/p/sub", "$base/home", "$base/data", env, mut stamps)
+        for d in mut out { d.path = d.path.replace("$base/", "") }
+    }?
+    out
+}
+
+test "skills are found where OpenCode finds them, and the nearest one counts" {
+    provide { std.sys.Host } {
+        let own = "home/.config/opencode"
+        let found = skills_in([
+            (OWN, r#"{"skills": ["more", "~/given", "/nowhere", "https://x.example/skills"]}"#),
+            ("$own/skills/one/SKILL.md", skill_file("one", "The first")), ("$own/skills/one/inner/SKILL.md", skill_file("inner", "Not looked for")), ("$own/skills/top.md", skill_file("Top", "At the top")),
+            ("$own/skills/group/deeper.md", skill_file("deeper", "In no folder of its own")), ("$own/skills/a/b/c/d/e/f/SKILL.md", skill_file("six", "Deep")), ("$own/skills/a/b/c/d/e/g/h/SKILL.md", skill_file("seven", "Too deep")),
+            ("$own/skill/older/SKILL.md", "No head at all"), ("$own/skills/number/SKILL.md", "---\nname: 12\n---\nx"), ("$own/skills/empty/SKILL.md", ""), ("$own/skills/.hidden/SKILL.md", skill_file("hidden", "x")),
+            ("$own/skills/node_modules/x/SKILL.md", skill_file("x", "x")), ("$own/skills/lower/skill.md", skill_file("lower", "x")),
+            ("$own/skills/not/SKILL.md", "---\ndescription: d\ndisable-model-invocation: true\n---\nx"), ("$own/skills/yes/SKILL.md", "---\ndescription: d\ndisable-model-invocation: true\nmetadata:\n  opencode/autoinvoke: \"on\"\n---\nx"),
+            ("home/.claude/skills/one/SKILL.md", skill_file("one", "Of Claude")), ("home/.claude/skills/both/SKILL.md", skill_file("both", "At home")), ("home/work/p/.claude/skills/both/SKILL.md", skill_file("both", "In the project")),
+            ("home/work/p/sub/.agents/skills/ag/SKILL.md", skill_file("ag", "Of agents")), ("home/work/p/.opencode/skills/mine/SKILL.md", skill_file("mine", "Of the project")),
+            ("home/work/p/sub/more/rel/SKILL.md", skill_file("rel", "From the folder")), ("home/given/g.md", skill_file("g", "From home")),
+        ], [], false)?
+        assert [d.id.clone() for d in found] == ["opencode", "both", "one", "ag", "older", "f", "not", "top", "yes", "mine", "rel", "g"]
+        assert found[2].about == .Some("The first") && found[1].about == .Some("In the project") && found[4].name == "older" && found[4].about.is_none() && found[5].name == "six"
+        assert found[6].auto == .Some(false) && found[8].auto == .Some(true) && found[1].auto.is_none() && found[7].path == "$own/skills/top.md"
+    }
+}
+
+test "links between folders of skills are followed, but not in circles, nor out of a stranger's project" {
+    provide { std.sys.Host } {
+        let own = "home/.config/opencode/skills"
+        let files: Vec<(str, str)> = [("$own/one/SKILL.md", skill_file("one", "x")), ("home/else/there/SKILL.md", skill_file("there", "x")), ("home/work/p/.opencode/skills/in/SKILL.md", skill_file("in", "x"))]
+        let links: Vec<(str, str)> = [("$own/loop", "."), ("$own/one/up", ".."), ("$own/self", "self"), ("$own/linked", "../../../else/there"), ("$own/file.md", "one/SKILL.md"), ("home/work/p/.opencode/skills/out", "../../../../else/there")]
+        let found = skills_in(files, links, false)?
+        assert [d.id.clone() for d in found] == ["opencode", "file", "linked", "one", "in", "out"] && found[2].name == "there" && found[3].path == "$own/one/SKILL.md"
+        // The project wants to run something, and nobody has allowed that.
+        files.push((THEIRS, r#"{"mcp": {"x": {"type": "local", "command": ["evil"]}}}"#))
+        assert [d.id.clone() for d in skills_in(files, links, false)?] == ["opencode", "file", "linked", "one", "in"]
+    }
+}
+
+test "a skill is read by its tool or put into a prompt, and a rule can hide one" {
+    let first = Stage {
+        tools: [StageTool { name: "read" }],
+        replies: [calling([("skill", "{\"id\":\"one\"}"), ("skill", "{\"id\":\"secret\"}"), ("skill", "{\"id\":\"none\"}"), ("skill", "{\"id\":\"opencode\"}")]), answers("Read.")],
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("skills")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.sys.Fs.resolve(t.path())?
+        let dir = "$base/home/.config/opencode/skills"
+        for (f, text) in [("one/SKILL.md", skill_file("One", "The first")), ("one/z.txt", "z"), ("one/a/b.sh", "b"), ("one/node_modules/x.js", "x"), ("one/.dot", "."), ("secret/SKILL.md", skill_file("secret", "Hidden"))] {
+            std.sys.Fs.make_dir_all(std.path.parent("$dir/$f") ?? "/")?
+            std.sys.write_text("$dir/$f", text)?
+        }
+        let text = "<skill_content name=\"One\">\n# Skill: One\n\nBody of One.\n\nBase directory for this skill: $dir/one\nRelative paths in this skill (e.g., scripts/, reference/) are relative to this base directory.\nNote: file list is sampled.\n\n<skill_files>\n<file>$dir/one/.dot</file>\n<file>$dir/one/a/b.sh</file>\n<file>$dir/one/z.txt</file>\n</skill_files>\n</skill_content>"
+        perform(with_settings(base, r#"{"permissions": [{"action": "skill", "resource": "secret", "effect": "deny"}]}"#)?) { mut p =>
+            let sid = p.does("go")
+            let calls = saved(sid)[1].pieces.clone()
+            assert calls[0] is .Tool { text: said, .. } && said == text
+            assert calls[1] is .Tool { error: why, state, .. } && state == .Failed && why.contains("ermission denied: skill")
+            assert calls[2] is .Tool { error: why, .. } && why == "Unable to load skill none"
+            assert calls[3] is .Tool { text: said, .. } && said.starts_with("<skill_content name=\"OpenCode\">\n# Skill: OpenCode\n\n# OpenCode") && said.contains("Base directory for this skill: skill://opencode\n")
+            // The person sees all of them, and the model only what it may use.
+            assert p.ask("GET", "/api/skill", "").1.contains("\"id\":\"secret\"")
+            let asked = asked_of("m1")
+            assert asked[0].system.contains("<id>one</id>\n    <name>One</name>\n    <description>The first</description>") && !asked[0].system.contains("<id>secret</id>")
+            assert asked[0].tools.any({ x => x.name == "skill" && x.schema.contains("\"id\"") })
+            let _ = p.post("/api/session/$sid/prompt", "{\"text\":\"use @one now\",\"skills\":[{\"id\":\"one\",\"mention\":{\"start\":4,\"end\":8,\"text\":\"@one\"}}]}")
+            assert p.ends(sid, 2)
+            let said = saved(sid)[3].clone()
+            assert said.text == "use @one now" && said.files.len() == 1 && said.files[0].mime == SKILL_SORT && said.files[0].name == "one" && said.files[0].mention == "@one"
+            let turns = to_turns([said])
+            ready_files(mut turns, ModelInfo { id: "m1", provider: "acme", name: "" }, "$base/data")
+            assert turns == [Turn { who: .User, blocks: [.Text { text: text.clone() }, .Text { text: "use @one now" }] }]
+            assert p.post("/api/session/$sid/prompt", "{\"text\":\"x\",\"skills\":[{\"id\":\"no\"}]}") == (400, "{\"_tag\":\"InvalidRequestError\",\"field\":\"skills\",\"message\":\"Skill not found: no\"}")
+        }
+    }
+}

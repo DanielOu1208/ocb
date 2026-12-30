@@ -1,0 +1,280 @@
+namespace ocb
+
+// How well a name fits what is typed into a list. This is fuzzysort's way, which OpenCode uses, so that
+// the same letters have the same entry on top in both: letters may be left out, and what begins with the
+// letters, or has a word that does, goes before what only has them somewhere.
+
+/// Where the next word of a name begins, for each place in it. A word begins at a sign, after one, and with
+/// a capital after a small letter.
+priv fn next_words(target: str) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    let (was_upper, was_word) = (false, false)
+    for i in 0..target.len() {
+        let c = target.byte(i)
+        let upper = c >= 'A' && c <= 'Z'
+        // Letters outside ASCII are letters too.
+        let word = std.text.is_ascii_alnum(c) || c >= 128
+        if (upper && !was_upper) || !was_word || !word { starts.push(i) }
+        was_upper = upper
+        was_word = word
+    }
+    let out: Vec<u64> = []
+    let k: u64 = 0
+    for i in 0..target.len() {
+        while k < starts.len() && starts[k] <= i { k += 1 }
+        out.push(if k < starts.len() { starts[k] } else { target.len() })
+    }
+    out
+}
+
+priv fn stands_at(d: [u8], q: [u8], at: u64) -> bool { at + q.len() <= d.len() && d[at..at + q.len()] == q }
+
+/// How often a letter is moved on in search of a better place for all of them.
+priv const MOST_MOVES: u64 = 200
+
+/// Places for the letters that are next to each other or begin a word, or nothing.
+priv fn strict_places(d: [u8], q: [u8], next: Vec<u64>, first: u64) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    let at = if first == 0 { 0 } else { next[first - 1] }
+    let moves: u64 = 0
+    if at == d.len() { return .None }
+    while true {
+        if at >= d.len() {
+            moves += 1
+            if out.is_empty() || moves > MOST_MOVES { return .None }
+            at = next[out.pop() ?? return .None]
+        } else if d[at] == q[out.len()] {
+            out.push(at)
+            if out.len() == q.len() { return .Some(out) }
+            at += 1
+        } else { at = next[at] }
+    }
+    .None
+}
+
+/// The score of what does not fit.
+priv const NOT_AT_ALL: f64 = -1.0e300
+
+/// Where the letters of `q` stand best in `d`, and the score of that. Both are in small letters.
+priv fn best_places(d: [u8], q: [u8], next: Vec<u64>) -> Option<(f64, Vec<u64>)> {
+    if q.len() == 0 || q.len() > d.len() { return .None }
+    let loose: Vec<u64> = []
+    let at: u64 = 0
+    for c in q {
+        at = std.bytes.find_byte(d, at, d.len(), c)
+        if at == d.len() { return .None }
+        loose.push(at)
+        at += 1
+    }
+    let strict = strict_places(d, q, next, loose[0])
+    // Whether the letters stand there in one piece, and whether a word begins with them.
+    let piece = if q.len() < 2 { d.len() } else { std.bytes.find(d, loose[0], d.len(), q) }
+    let whole = piece < d.len()
+    let begins = whole && (piece == 0 || next[piece - 1] == piece)
+    if whole && !begins {
+        let i: u64 = 0
+        while i < d.len() && !begins { if i > piece && stands_at(d, q, i) { piece = i; begins = true } else { i = next[i] } }
+    }
+    let run = [piece + i for i in 0..q.len()]
+    let places = if strict is .Some(s) && !begins { s.clone() } else if whole { run } else { loose }
+    .Some((score_of(places, next, d.len(), strict.is_some(), whole, begins), places))
+}
+
+/// The score of several words, which have to come in the same order to count in full. `each` gets what every
+/// word adds to it.
+priv fn words_score(d: [u8], words: Vec<str>, all: [u8], next: Vec<u64>, mut each: Vec<f64>) -> Option<f64> {
+    let (sum, seen, any, begins) = (0.0f64, 0u64, false, next.clone())
+    let count = words.len().to_f64()
+    for i in 0..words.len() {
+        each[i] = NOT_AT_ALL
+        let .Some((score, places)) = best_places(d, words[i], begins) else { continue }
+        any = true
+        let last = places[places.len() - 1]
+        if i + 1 < words.len() && last - places[0] == places.len() - 1 {
+            // What follows a word that fits counts as the beginning of one.
+            let (old, k) = (begins[last], last + 1)
+            while k > 0 && begins[k - 1] == old { begins[k - 1] = last + 1; k -= 1 }
+        }
+        sum += score / count
+        each[i] = score / count
+        if places[0] < seen { sum -= (seen - places[0]).to_f64() * 2.0 }
+        seen = places[0]
+    }
+    if !any { return .None }
+    if best_places(d, all, next) is .Some((whole, _)) && whole > sum {
+        for e in mut each { e = whole / count }
+        return .Some(whole)
+    }
+    .Some(sum)
+}
+
+/// The places of the best entries for `search`, the best first. `texts` has what is searched of each entry, and
+/// `score` makes one number of how well each of those fits and how well all of them do together. Entries
+/// below `least` are left out, and `limit` is the most there can be. The same as `fuzzysort.go`, also in the
+/// order of what fits equally well.
+pub fn best_fits(search: str, texts: Vec<Vec<str>>, least: f64, limit: u64, score: (u64, Vec<f64>, f64) -> f64) -> Vec<u64> {
+    let all = lower(search.trim())
+    let words: Vec<str> = []
+    if all.contains(" ") { for w in all.split(" ") { let w = w.clone(); if !w.is_empty() && !words.contains(w) { words.push(w) } } }
+    let heap = Heap {}
+    let floor = uneven(least)
+    if all.is_empty() { return [] }
+    for at in 0..texts.len() {
+        let results: Vec<f64> = []
+        let best = Vec.filled<f64>(words.len(), NOT_AT_ALL)
+        for t in texts[at] {
+            if words.is_empty() {
+                results.push(if best_places(lower(t), all, next_words(t)) is .Some((s, _)) { s } else { NOT_AT_ALL })
+                continue
+            }
+            let each = Vec.filled<f64>(words.len(), NOT_AT_ALL)
+            let .Some(s) = words_score(lower(t), words, all, next_words(t), mut each) else { results.push(NOT_AT_ALL); continue }
+            results.push(s)
+            for i in 0..words.len() { best[i] = together(best[i], each[i]) }
+        }
+        let whole = if words.is_empty() { results.fold(NOT_AT_ALL, { sum, r => together(sum, r) }) } else { best.fold(0.0, { sum, r => if sum == NOT_AT_ALL || r == NOT_AT_ALL { NOT_AT_ALL } else { sum + r } }) }
+        if whole == NOT_AT_ALL { continue }
+        let total = score(at, [even(r) for r in results], even(whole))
+        if total == 0.0 || uneven(total) < floor { continue }
+        heap.offer((uneven(total), at), limit)
+    }
+    let out: Vec<u64> = []
+    while heap.poll() is .Some(x) { out.push(x.1) }
+    out.reverse()
+    out
+}
+
+/// The better of two scores, and a little more when both count.
+priv fn together(a: f64, b: f64) -> f64 {
+    let sum = if b > -1000.0 && a > NOT_AT_ALL && (a + b) / 4.0 > a { (a + b) / 4.0 } else { a }
+    if b > sum { b } else { sum }
+}
+
+/// The entries found so far, the worst on top. It is built as fuzzysort's is, for the same order among equals.
+priv struct Heap { items: Vec<(f64, u64)> = [] }
+
+priv fn Heap.offer(mut h: Heap, x: (f64, u64), limit: u64) {
+    if h.items.len() >= limit {
+        if x.0 > h.items[0].0 { h.items[0] = x; h.sift() }
+        return
+    }
+    h.items.push(x)
+    h.rise(h.items.len() - 1, x)
+}
+
+/// Moves `x` up from `at` to where it belongs.
+priv fn Heap.rise(mut h: Heap, from: u64, x: (f64, u64)) {
+    let at = from
+    while at > 0 && x.0 < h.items[(at - 1) / 2].0 { h.items[at] = h.items[(at - 1) / 2]; at = (at - 1) / 2 }
+    h.items[at] = x
+}
+
+/// Moves the first one down to where it belongs.
+priv fn Heap.sift(mut h: Heap) {
+    let (n, at, c) = (h.items.len(), 0u64, 1u64)
+    let x = h.items[0]
+    while c < n {
+        at = if c + 1 < n && h.items[c + 1].0 < h.items[c].0 { c + 1 } else { c }
+        h.items[(at - 1) / 2] = h.items[at]
+        c = 2 * at + 1
+    }
+    h.rise(at, x)
+}
+
+priv fn Heap.poll(mut h: Heap) -> Option<(f64, u64)> {
+    let last = h.items.pop() ?? return .None
+    if h.items.is_empty() { return .Some(last) }
+    let top = h.items[0]
+    h.items[0] = last
+    h.sift()
+    .Some(top)
+}
+
+/// The score as fuzzysort counts it: 0 is best, and it goes down from there.
+priv fn score_of(places: Vec<u64>, next: Vec<u64>, len: u64, strict: bool, whole: bool, begins: bool) -> f64 {
+    let n = places.len()
+    let score = 0.0
+    let gaps: u64 = 0
+    for i in 1..n { if places[i] != places[i - 1] + 1 { score -= places[i].to_f64(); gaps += 1 } }
+    score -= (12 + places[n - 1] - places[0] - (n - 1)).to_f64() * gaps.to_f64()
+    score -= places[0].to_f64() * places[0].to_f64() * 0.2
+    if !strict { score *= 1000.0 } else {
+        let words: u64 = 1
+        let i = next[0]
+        while i < len { words += 1; i = next[i] }
+        if words > 24 { score *= ((words - 24) * 10).to_f64() }
+    }
+    let rest = (len - n).to_f64() / 2.0
+    score -= rest
+    let bonus = (1 + n * n).to_f64()
+    if whole { score /= bonus }
+    if begins { score /= bonus }
+    score - rest
+}
+
+/// A score between 0 and 1: `e ^ -2((1 - score) ^ 0.04307 - 1)`.
+priv fn even(score: f64) -> f64 { if score == NOT_AT_ALL { 0.0 } else if score > 1.0 { score } else { exp_of(2.0 - 2.0 * exp_of(0.04307 * ln_of(1.0 - score))) } }
+
+/// The score that `even` makes into `x`.
+priv fn uneven(x: f64) -> f64 { if x == 0.0 { NOT_AT_ALL } else if x > 1.0 { x } else { 1.0 - exp_of(ln_of(1.0 - ln_of(x) / 2.0) / 0.04307) } }
+
+/// The natural logarithm.
+priv fn ln_of(x: f64) -> f64 {
+    if x < 1.0 { return 0.0 - ln_of(1.0 / x) }
+    let (rest, out): (f64, f64) = (x, 0.0)
+    while rest > 1.5 { rest /= 2.0; out += 0.6931471805599453 }
+    let y = (rest - 1.0) / (rest + 1.0)
+    let power = y
+    for k in 0u64..12 { out += 2.0 * power / (2 * k + 1).to_f64(); power *= y * y }
+    out
+}
+
+priv fn exp_of(x: f64) -> f64 {
+    let small = x / 64.0
+    let (out, part): (f64, f64) = (1.0, 1.0)
+    for k in 1u64..10 { part *= small / k.to_f64(); out += part }
+    for _ in 0u64..6 { out *= out }
+    out
+}
+
+/// How well a command has to fit in Ctrl+P. The settings and the sessions are searched there too.
+const LEAST_FIT: f64 = 0.7
+
+/// The entries of a list that fit what is typed. The name counts twice, then the heading and the other words
+/// that find it. With `ranked` the best come first.
+fn fit_list(move items: Vec<Item>, needle: str, ranked: bool, least: f64) -> Vec<Item> {
+    if needle.trim().is_empty() { return items }
+    let found = best_fits(needle, [[i.label.clone(), i.group.clone(), i.search.clone()] for i in items], least, std.u64.MAX, { _, r, _ => r[0] * 2.0 + r[1] + r[2] })
+    if !ranked { found.sort_by { x, y => x.cmp(y) } }
+    [items[i].clone() for i in found]
+}
+
+/// How many entries the menus above the prompt show for what is typed.
+const MOST_FOUND: u64 = 10
+
+/// The other name of a command that begins with what is typed, when its own does not.
+priv fn other_name(i: Item, typed: str) -> Option<str> {
+    if i.search.is_empty() || i.label.starts_with("/$typed") { return .None }
+    let names = [n.clone() for n in i.search.split(" ")]
+    if names.contains(typed) { return .Some(typed.clone()) }
+    names.find({ n => n.starts_with(typed) })
+}
+
+/// The entries of the slash menu that fit `typed`, which begins with the slash. They go by their names, by what
+/// they do and by their other names, and the one that fitted is shown.
+fn fit_slash(move items: Vec<Item>, typed: str) -> Vec<Item> {
+    let needle = if typed.is_empty() { "" } else { typed[1..].trim().clone() }
+    if needle.is_empty() { return items }
+    let found = best_fits(needle, [[i.label.clone(), i.note.clone(), i.search.clone()] for i in items], 0.0, MOST_FOUND, { at, _, all =>
+        // The whole name goes before the other name of something else, as with ocb's own /project and /projects.
+        if items[at].label == "/$needle" { all * 4.0 } else if items[at].label.starts_with("/$needle") || other_name(items[at], needle).is_some() { all * 2.0 } else { all }
+    })
+    [if other_name(items[i], needle) is .Some(n) { Item { label: "/$n", ..items[i].clone() } } else { items[i].clone() } for i in found]
+}
+
+/// The skills, references and agents that fit the word behind an `@`, the best first. One letter somewhere in the middle is not enough.
+fn fit_named(all: Vec<Item>, query: str) -> Vec<Item> {
+    if query.is_empty() { return all.clone() }
+    let found = best_fits(query, [[i.label.clone()] for i in all], 0.5, MOST_FOUND, { at, _, sum => if all[at].label[1..].starts_with(query) { sum * 2.0 } else { sum } })
+    [all[i].clone() for i in found]
+}

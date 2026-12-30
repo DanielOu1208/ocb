@@ -1,0 +1,364 @@
+namespace ocb
+
+// Back and forward in a session, copies of it, its name, and moving it elsewhere. What it is saved as is in
+// `exports.blood`, the worktrees are in `worktrees.blood`.
+
+/// What this part keeps.
+pub struct PastState {
+    /// The prompt that is being taken back, and how often more was asked for meanwhile.
+    pub undoing: Option<Message> = .None
+    pub more: u64 = 0
+    /// What `Menu.Sure` asks.
+    pub sure: Sure = Sure {}
+    /// The prompts' times as `Menu.Fork` and `Menu.Timeline` show them, by the messages' IDs. `past_tend` finds them out.
+    pub times: Map<str, str> = Map.new()
+    pub export: ExportState = ExportState {}
+    pub trees: TreesState = TreesState {}
+    /// Sessions that a model is finding a new title for.
+    pub naming: Vec<str> = []
+    /// Whether it was said that the sessions of OpenCode cannot be read.
+    pub told: bool = false
+}
+
+/// A question with one thing to say yes to. `what` tells which: `keep files` or `delete worktree`.
+@derive(Eq, Show)
+pub struct Sure {
+    pub what: str = ""
+    pub about: str = ""
+    pub title: str = ""
+    pub text: str = ""
+    pub names: Vec<str> = []
+    /// The key for yes, and what it does.
+    pub key: str = ""
+    pub does: str = ""
+}
+
+/// Runs one of this part's commands. `None` when it does nothing.
+fn App.past_run(mut a: App, id: str, text: str) -> Option<tui.Action> {
+    match id {
+        "session.undo" => a.undo_last(),
+        "session.redo" => a.ask_past(.Delete, "/revert", "", "redo"),
+        "session.fork" => if text.is_empty() { a.show(.Fork) } else { a.fork_before(text) },
+        "session.rename" => a.rename(text),
+        "session.copy.id" => a.copy_text(a.chat.sid.clone(), "Session ID copied to clipboard!"),
+        "session.copy" => a.want_export(.Transcript),
+        "session.export" => { a.past.export = ExportState {}; a.show(.Export) },
+        "session.move" => a.show(.Worktrees),
+        "dialog.move_session.new" => a.show(.WorktreeName),
+        "dialog.worktree.generate" => { a.filter = tui.TextInputState.single_line().with_text(a.past.trees.idea.clone()); a.past.trees.idea = "" },
+        "dialog.move_session.move" => return .Some(a.move_to_tree()),
+        "dialog.move_session.delete" => a.delete_tree(),
+        "dialog.move_session.refresh" => a.refresh_trees(),
+        _ => return .None,
+    }
+    .Some(.Redraw)
+}
+
+/// Whether one of this part's commands can be used now.
+fn App.past_ready(a: App, id: str) -> bool {
+    let open = !a.chat.sid.is_empty()
+    match id {
+        "session.undo" | "session.fork" | "session.copy" | "session.copy.id" | "session.export" => open && (a.menu is .None | .Commands | .Slash),
+        "session.redo" => open && a.chat.revert.is_some() && (a.menu is .None | .Commands | .Slash),
+        // In a list of sessions that is for the highlighted one, and belongs to the list.
+        "session.rename" => open && (a.menu is .None | .Commands | .Slash),
+        "session.move" => a.menu is .None | .Commands | .Slash,
+        "dialog.worktree.generate" => a.menu == .WorktreeName,
+        "dialog.move_session.new" | "dialog.move_session.refresh" => a.menu == .Worktrees && !a.past.trees.waits(),
+        "dialog.move_session.move" => a.menu == .Worktrees && open && !a.past.trees.waits(),
+        "dialog.move_session.delete" => a.menu == .Worktrees && !a.past.trees.waits(),
+        _ => false,
+    }
+}
+
+/// The title of a command when it says more than the table, such as "Hide sidebar".
+fn App.past_title(a: App, id: str) -> Option<str> { .None }
+
+fn App.past_look(a: App, m: Menu) -> ListLook {
+    match m {
+        .Fork => ListLook { title: "Fork session", wide: 88 },
+        .Worktrees => a.trees_look(),
+        _ => ListLook { title: "" },
+    }
+}
+
+fn App.past_items(a: App, m: Menu) -> Vec<Item> {
+    match m {
+        .Fork => {
+            let out: Vec<Item> = [Item { key: "all", label: "Full session" }]
+            // The newest first.
+            let i = a.chat.end_of_shown()
+            while i > 0 {
+                i -= 1
+                let x = a.chat.messages[i]
+                if x.role == .User && !x.queued { out.push(Item { key: x.id.clone(), label: x.text.replace("\n", " "), end: a.past.times.lookup(x.id) ?? "" }) }
+            }
+            out
+        },
+        .Worktrees => a.tree_items(),
+        _ => [],
+    }
+}
+
+/// A menu of this part has just opened.
+fn App.past_opened(mut a: App, m: Menu) {
+    match m {
+        .Rename => { a.filter = tui.TextInputState.single_line().with_text(a.chat.title.clone()) },
+        .Worktrees => a.trees_opened(),
+        .WorktreeName => { a.past.trees.idea = "" },
+        _ => {},
+    }
+}
+
+/// Another entry of the open menu is highlighted now.
+fn App.past_moved(mut a: App, m: Menu) {
+    if m == .Worktrees && !a.past.trees.doomed.is_empty() { a.past.trees.doomed = ""; a.refill() }
+}
+
+/// An entry was chosen, or a text was typed in a box that asks for one. The menu is closed already.
+fn App.past_picked(mut a: App, m: Menu, key: str) -> tui.Action {
+    match m {
+        .Fork => a.fork_before(if key == "all" { "" } else { key }),
+        .Rename => if key.trim().is_empty() { a.menu = .Rename } else { a.rename(key) },
+        .Worktrees => a.go_to_folder(key),
+        .WorktreeName => a.make_tree(key),
+        _ => {},
+    }
+    .Redraw
+}
+
+/// The menu was left without choosing anything.
+fn App.past_left(mut a: App, m: Menu) {
+    a.past.trees.doomed = ""
+    if m == .Sure && a.past.sure.what == "keep files" { a.past.sure = Sure {} }
+    if m == .Sure && a.past.sure.what == "delete worktree" { a.past.trees.removing = ""; a.show(.Worktrees) }
+    if m == .WorktreeName { a.show(.Worktrees) }
+}
+
+/// A key in an open menu, before those of the table. `None` leaves it to them, and then to the text box.
+fn App.past_key(mut a: App, m: Menu, code: u32, mods: u8, kind: u8) -> Option<tui.Action> {
+    match m {
+        .Export => a.on_export_key(code, mods),
+        .Exported => a.on_exported_key(code, mods),
+        .Sure => {
+            if code == terminal.KEY_ESCAPE { return .None }
+            if is_key(code, mods, a.past.sure.key) { a.menu = .None; a.sure_of_it() }
+            .Some(.Redraw)
+        },
+        _ => .None,
+    }
+}
+
+/// A paste into a menu that is not a list, `over` when it was too large to keep. False leaves it to the text box.
+fn App.past_paste(mut a: App, m: Menu, text: str, over: bool) -> bool { m is .Export | .Exported | .Sure }
+
+/// Draws a menu that is not a list.
+fn App.past_page(mut a: App, m: Menu, cols: u64, rows: u64, mut v: tui.View<Msg>) {
+    match m {
+        .Rename => draw_name_box(mut a, "Rename session", "Session title", "submit enter", cols, mut v),
+        .WorktreeName => draw_name_box(mut a, "Name worktree", "Worktree name", "generate name ${a.shown_keys("dialog.worktree.generate")}   submit enter", cols, mut v),
+        .Export => a.draw_export(cols, mut v),
+        .Exported => a.draw_exported(cols, mut v),
+        .Sure => a.draw_sure(cols, rows, mut v),
+        _ => {},
+    }
+}
+
+/// The answer to what `ask_part` asked. `ok` is false when it was refused, and `body` says why.
+fn App.past_replied(mut a: App, what: str, ok: bool, body: str, about: str) {
+    match what {
+        "undo" | "interrupt" | "wait" => a.undo_replied(what, ok, body, about),
+        "redo" => if ok { if a.chat.sid == about { a.take_put_back() } } else { a.tell(.Error, why_of(body)) },
+        "fork" => a.forked(ok, body, about),
+        "rename" => {
+            a.past.naming.retain { s => s != about }
+            if !ok { a.tell(.Error, "Failed to rename session: ${why_of(body)}") }
+        },
+        "export" => a.export_came(ok, body),
+        _ => a.tree_replied(what, ok, body, about),
+    }
+}
+
+/// An event of the server, about any session. `d` is its data.
+fn App.past_event(mut a: App, kind: str, d: std.json.Value) {
+    if kind == "session.foreign.failed" && !a.past.told { a.past.told = true; a.tell(.Warning, text_at(d, "message")) }
+    if kind == "worktree.updated" && a.menu == .Worktrees && (a.own.is_some() || text_at(d, "projectID") == a.past.trees.project) { a.load_trees() }
+}
+
+/// Notes for the row under the prompt, the most urgent first.
+fn App.past_notes(a: App) -> Vec<Note> {
+    if !a.past.trees.making.is_empty() { return [Note { text: a.past.trees.making.clone() }] }
+    if a.past.naming.contains(a.chat.sid) { [Note { text: "Naming the session" }] } else { [] }
+}
+
+/// A time that `wake_in` asked for has come.
+fn App.past_rang(mut a: App, alarm: Alarm) {}
+
+/// After every message and key: what has to be done outside the program.
+fn App.past_tend(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if !a.past.export.raw.is_empty() { a.tend_export() }
+    if a.menu == .WorktreeName && a.past.trees.idea.is_empty() { a.past.trees.idea = new_slug(std.sys.Clock.wall().ns.to_u64()) }
+    if !(a.menu is .Fork | .Timeline) { if !a.past.times.is_empty() { a.past.times.clear() }; return }
+    let had = a.past.times.len()
+    for m in a.chat.messages { if m.role == .User && m.created > 0 && a.past.times.lookup(m.id).is_none() { a.past.times.insert(m.id.clone(), clock_time(m.created)) } }
+    if a.past.times.len() > had { a.refill() }
+}
+
+/// A time of the day as OpenCode writes it: `9:05 AM`.
+pub fn clock_time(ms: u64) -> str needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }
+    half_day(std.time.local(t) ?? std.time.utc(t), false)
+}
+
+pub fn half_day(t: std.time.DateTime, seconds: bool) -> str {
+    let two = "${t.time.minute.to_u64() + 100}"
+    let more = if seconds { ":${"${t.time.second.to_u64() + 100}"[1..]}" } else { "" }
+    let hour = t.time.hour.to_u64()
+    "${if hour % 12 == 0 { 12 } else { hour % 12 }}:${two[1..]}$more ${if hour < 12 { "AM" } else { "PM" }}"
+}
+
+/// Asks something of the open session.
+priv fn App.ask_past(mut a: App, method: http.Method, path: str, body: str, what: str) { a.ask_part(.Past, method, "/api/session/${a.chat.sid}$path", body, what, a.chat.sid) }
+
+// --- Undo ---
+
+/// Where the messages end that are not undone.
+pub fn Chat.end_of_shown(c: Chat) -> u64 { if c.revert is .Some(r) { c.find(r.message) ?? c.messages.len() } else { c.messages.len() } }
+
+/// Takes back the last prompt that is not undone yet: stops the work, waits for its end, and sets the files back.
+fn App.undo_last(mut a: App) {
+    if a.past.undoing.is_some() { a.past.more += 1; return }
+    let i = a.chat.end_of_shown()
+    while i > 0 && !(a.chat.messages[i - 1].role == .User && !a.chat.messages[i - 1].text.trim().is_empty()) { i -= 1 }
+    if i == 0 { a.tell(.Error, "Nothing to undo", ms: 3_000); return }
+    a.undo_to(a.chat.messages[i - 1].clone(), true)
+}
+
+/// The newest prompt on the screen that was not only put in the queue.
+priv fn App.last_prompt(a: App) -> str {
+    let i = a.chat.messages.len()
+    while i > 0 { i -= 1; let m = a.chat.messages[i]; if m.role == .User && !m.queued { return m.id.clone() } }
+    ""
+}
+
+/// Takes back a prompt and all after it, with the files as they were before, or without them.
+fn App.undo_to(mut a: App, m: Message, files: bool) {
+    if a.past.undoing.is_some() { return }
+    a.past.sure = if files { Sure {} } else { Sure { what: "keep files", about: m.id.clone() } }
+    // One that nobody has seen yet is only taken out of the queue.
+    if m.queued { a.cancel_waiting(m.id, true); return }
+    a.past.undoing = .Some(m.clone())
+    a.ask_past(.Post, "/interrupt", "", "interrupt")
+}
+
+fn App.undo_replied(mut a: App, what: str, ok: bool, body: str, sid: str) {
+    let m = a.past.undoing.clone() ?? return
+    // Somebody who went to another session meanwhile did not want that there.
+    if ok && what == "interrupt" { a.ask_part(.Past, .Post, "/api/experimental/session/$sid/wait", "", "wait", sid); return }
+    if ok && what == "wait" { a.ask_part(.Past, .Post, "/api/session/$sid/revert/stage", "{\"messageID\":${quote(m.id)}${if a.own.is_some() { ",\"seen\":${quote(a.last_prompt())}" } else { "" }}${if a.past.sure.what == "keep files" && a.past.sure.about == m.id { ",\"files\":false" } else { "" }}}", "undo", sid); return }
+    let again = a.past.more
+    a.past.undoing = .None
+    a.past.more = 0
+    if !ok && text_at(std.json.Value.parse(body) ?? std.json.Value.Null, "_tag") == "SessionWentOnError" && a.chat.sid == sid { a.load_chat() }
+    if !ok { a.undo_refused(m, body); return }
+    a.past.sure = Sure {}
+    // The next prompt takes the message away for good, and its pictures with it.
+    a.compose.chores.push(.Keep { draft: a.draft_from(m) })
+    a.give_message(sid, m)
+    if what == "undo" {
+        let d = (std.json.Value.parse(body) ?? std.json.Value.Null).get("data") ?? std.json.Value.Null
+        // The event says the same, and may come later.
+        if a.chat.sid == sid { a.chat.revert = reverted_of(d); a.chat.weigh_up(); a.chat.touched = 0; a.chat.rev += 1 }
+        let left = text_at(d, "left")
+        if !left.is_empty() { a.tell(.Warning, "Files stay as they are: $left", title: "Undo", ms: 10_000) }
+    }
+    if again > 0 && a.chat.sid == sid { a.past.more = again - 1; a.undo_last() }
+}
+
+/// Files that somebody else changed are not touched. The messages can go without them.
+fn App.undo_refused(mut a: App, m: Message, body: str) {
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    let names: Vec<str> = []
+    if v.get_view("files") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(f) { names.push(f.as_str() ?? "") } } }
+    if names.is_empty() || a.menu != .None { a.tell(.Error, why_of(body)); return }
+    a.past.sure = Sure { what: "keep files", about: m.id.clone(), title: "Undo without the files?", text: "${why_of(body)}. The messages can be undone alone, and the files stay as they are.", names, key: "m", does: "undo messages only" }
+    a.show(.Sure)
+}
+
+fn App.sure_of_it(mut a: App) {
+    match a.past.sure.what {
+        "keep files" => {
+            let .Some(i) = a.chat.find(a.past.sure.about) else { return }
+            a.undo_to(a.chat.messages[i].clone(), false)
+        },
+        "delete worktree" => a.delete_tree_now(true),
+        _ => {},
+    }
+}
+
+// --- Names and copies ---
+
+/// Names the session, has a model do that when `text` is only a space, or opens a box to type a name.
+fn App.rename(mut a: App, text: str) {
+    if text.is_empty() { a.show(.Rename); return }
+    let sid = a.chat.sid.clone()
+    if text.trim().is_empty() {
+        if a.past.naming.contains(sid) { return }
+        a.past.naming.push(sid.clone())
+    }
+    a.ask_past(.Patch, "", "{\"title\":${quote(text.trim())}}", "rename")
+}
+
+fn App.fork_before(mut a: App, id: str) { a.ask_part(.Past, .Post, "/api/session/${a.chat.sid}/fork", if id.is_empty() { "{}" } else { "{\"before\":${quote(id)}}" }, "fork", "${a.chat.sid}\n$id") }
+
+fn App.forked(mut a: App, ok: bool, body: str, about: str) {
+    if !ok { a.tell(.Error, why_of(body)); return }
+    let end = about.find("\n") ?? return
+    let id = text_at((std.json.Value.parse(body) ?? std.json.Value.Null).get("data") ?? std.json.Value.Null, "id")
+    if id.is_empty() { return }
+    // The prompt before which it was cut is there to be asked in another way.
+    let m: Option<Message> = if a.chat.sid == about[..end] { if a.chat.find(about[end + 1..]) is .Some(i) { .Some(a.chat.messages[i].clone()) } else { .None } } else { .None }
+    a.go_tab(id)
+    if m is .Some(x) { a.put_back(x) }
+    a.tell(.Success, "Forked session", ms: 4_000)
+}
+
+// --- Boxes ---
+
+/// A box that asks for one line of text.
+fn draw_name_box(mut a: App, title: str, hint: str, foot: str, cols: u64, mut v: tui.View<Msg>) {
+    let wide = std.num.min(60, if cols > 4 { cols - 4 } else { cols })
+    v.overlay("name", tui.Overlay { width: cells(wide), background: a.colors.panel, padding: .xy(2, 1), backdrop_alpha: a.colors.veil() }) { mut v =>
+        draw_title(a.colors, title, mut v)
+        a.filter.sync_scroll((if wide > 5 { wide - 5 } else { 1 }).to_u16(), 1)
+        tui.text_input(mut v, "filter", mut a.filter, hint, .{ foreground: a.colors.ink(.Base), background: a.colors.panel, placeholder_color: a.colors.ink(.Muted) })
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        v.text(foot, .{ foreground: a.colors.ink(.Muted), width: .Fill })
+    }
+}
+
+/// The first line of a box, and an empty one.
+fn draw_title(p: Palette, title: str, mut v: tui.View<Msg>) {
+    v.row(tui.Box { width: .Fill }) { mut v =>
+        v.text(title, .{ foreground: p.ink(.Base), bold: true })
+        v.spacer(.Fill, .Hug)
+        v.text("esc", .{ foreground: p.ink(.Muted) })
+    }
+    v.spacer(.Hug, .Fixed { cells: 1 })
+}
+
+fn App.draw_sure(a: App, cols: u64, rows: u64, mut v: tui.View<Msg>) {
+    let s = a.past.sure
+    let p = a.colors
+    let wide = std.num.min(64, if cols > 4 { cols - 4 } else { cols })
+    v.overlay("sure", tui.Overlay { width: cells(wide), background: p.panel, padding: .xy(2, 1), backdrop_alpha: p.veil() }) { mut v =>
+        draw_title(p, s.title, mut v)
+        v.text(tidy(s.text), .{ foreground: p.ink(.Muted), wrap: true, width: .Fill })
+        if !s.names.is_empty() { v.spacer(.Hug, .Fixed { cells: 1 }) }
+        let most = std.num.min(8, if rows > 16 { rows - 14 } else { 2 })
+        for i in 0..std.num.min(most, s.names.len()) { v.text(tidy(s.names[i]), .{ foreground: p.ink(.Base), width: .Fill }) }
+        if s.names.len() > most { v.text("and ${s.names.len() - most} more", .{ foreground: p.ink(.Muted) }) }
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        v.text("cancel esc   ${s.does} ${s.key}", .{ foreground: p.ink(.Muted), width: .Fill })
+    }
+}

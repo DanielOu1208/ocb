@@ -1,0 +1,695 @@
+namespace engine
+
+// `ocb run`: one prompt without a screen, as OpenCode's `run`. The answers go to standard output, each part once it
+// is finished. What is done for them goes to standard error, so that the answers can be piped on by themselves.
+// With `--format json` everything goes to standard output, one object on each line.
+
+/// How the refusals that nobody could decide on are explained to the model, in OpenCode's words.
+priv const NOBODY_ALLOWS: str = "This non-interactive run cannot ask the user for permission, so the request was rejected. Continue without this action."
+priv const NOBODY_ANSWERS: str = "This non-interactive run cannot ask the user questions, so the question was cancelled. Continue without an answer; make reasonable assumptions and state them."
+
+/// How often Ctrl-C is looked for while the engine is silent.
+priv const RUN_POLL_NS: u64 = 100_000_000
+priv const UNREAD: str = "Standard output was closed"
+/// What fits in a pipe that is ready to take more, as macOS and Linux both promise.
+priv const PIPE_PIECE: u64 = 512
+/// How long something that is neither a pipe nor a file may take to say its first word.
+priv const PIPED_MS: i32 = 1_000
+/// The largest file that is attached.
+priv const ATTACH_MOST: u64 = 10_485_760
+
+// OpenCode's colours, which it writes whoever reads them.
+priv const DIM: str = "\u{1b}[90m"
+priv const PLAIN_INK: str = "\u{1b}[0m"
+priv const WARNED: str = "\u{1b}[93m\u{1b}[1m"
+priv const FAILED: str = "\u{1b}[91m\u{1b}[1m"
+
+/// What the command line asks for.
+@derive(Eq, Show)
+pub struct RunAsk {
+    pub provider: str = ""
+    pub model: str = ""
+    pub variant: str = ""
+    pub agent: str = ""
+    /// A session to go on with, or the ID for a new one. `last` goes on with the newest of the folder.
+    pub session: str = ""
+    pub last: bool = false
+    pub fork_it: bool = false
+    /// Whether to work in a new worktree, and its name when it was given.
+    pub worktree: Option<str> = .None
+    pub title: Option<str> = .None
+    pub archived: bool = false
+    pub json: bool = false
+    pub thinking: bool = false
+    pub auto: bool = false
+    pub prompt: str = ""
+    /// Files to attach, as they were named.
+    pub files: Vec<str> = []
+    /// Those that go along as they are, by their whole path. Texts are in the prompt already.
+    pub pictures: Vec<str> = []
+}
+
+/// Why a run did not end well, in words for the person.
+@derive(Eq, Show)
+pub struct RunFault {
+    pub text: str
+    /// The session it is about, and the error as JSON with all that is known of it.
+    pub sid: str = ""
+    pub json: str = ""
+}
+
+/// Takes `provider/model#variant`. The provider ends at the first slash: some names of models have slashes of their own.
+pub fn RunAsk.read_model(mut ask: RunAsk, text: str) fails { RunFault } {
+    let at = text.find("/") ?? 0
+    let end = text.find("#") ?? text.len()
+    if at == 0 || end <= at + 1 { fail RunFault { text: "Invalid model reference: $text" } }
+    ask.provider = text[..at].clone()
+    ask.model = text[at + 1..end].clone()
+    ask.variant = if end < text.len() { text[end + 1..].clone() } else { "" }
+}
+
+/// Where the engine keeps sessions and keys: `$XDG_DATA_HOME/ocb`, or `~/.local/share/ocb`.
+pub fn data_dir(env: std.sys.EnvMap) -> Option<str> {
+    let base = env.get("XDG_DATA_HOME") ?? ""
+    if base.starts_with("/") { return .Some("$base/ocb") }
+    let home = env.get("HOME") ?? ""
+    if home.starts_with("/") { .Some("$home/.local/share/ocb") } else { .None }
+}
+
+/// The engine for a command in the current folder.
+pub fn setup_here(auto: bool, only: str, move env: std.sys.EnvMap) -> Setup needs { std.sys.Fs } fails { RunFault } {
+    let .Some(data) = data_dir(env) else { fail RunFault { text: "HOME is not set, so there is no place to keep the session" } }
+    let root = std.sys.Fs.resolve(".") ?? fail RunFault { text: "The current directory cannot be read" }
+    Setup { place: Place { root, home: env.get("HOME") ?? "", data: data.clone() }, env, auth_file: "$data/auth.json", auto, only: only.clone() }
+}
+
+/// The provider that a run needs, so that no others are asked for their models. Nothing when that is not known.
+priv fn RunAsk.only_provider(ask: RunAsk, env: std.sys.EnvMap) -> str needs { std.sys.Fs } {
+    if !ask.provider.is_empty() || ask.session.is_empty() { return ask.provider.clone() }
+    if session_info(data_dir(env) ?? "", ask.session) is .Some(s) { s.provider.clone() } else { "" }
+}
+
+// --- What goes in ---
+
+/// What is piped in. With a prompt on the command line only a pipe or a file is read whole, however slow it is: a
+/// program that starts this one may have left something open that never says anything.
+priv fn piped(prompted: bool) -> str needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } {
+    if std.sys.Stdio.is_tty(0) { return "" }
+    let sure = if std.sys.Stdio.stdin_stat() is .Some(st) { (st.mode & 0o170000) is 0o010000 | 0o100000 } else { false }
+    if prompted && !sure {
+        let wait = std.os.poll_batch(0, std.os.POLLIN)
+        if (std.os.Libc.poll(mut wait, std.ffi.CNfds.from_u64(1), PIPED_MS) ?? 1) == 0 { return "" }
+    }
+    let all: Option<std.bytes.Bytes> = (try std.sys.Stdio.read_all_bytes(std.u64.MAX)).ok()
+    if all is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" }
+}
+
+/// Whether bytes are no text: a zero, or too many signs that no text has.
+priv fn is_binary(b: [u8]) -> bool {
+    let odd: u64 = 0
+    for c in b { if c == 0 { return true }; if c < 9 || (c > 13 && c < 32) { odd += 1 } }
+    odd * 10 > b.len() * 3
+}
+
+/// Reads the files of `--file`: what is text goes into the prompt, and the others along with it.
+fn RunAsk.take_files(mut ask: RunAsk, root: str) needs { std.sys.Fs } fails { RunFault } {
+    let texts: Vec<str> = [ask.prompt.clone()]
+    for named in ask.files.clone() {
+        let path = std.path.normalize(if named.starts_with("/") { named } else { "$root/$named" })
+        let st = std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? path) catch { _ => fail RunFault { text: "File not found: $named" } }
+        if !(st.kind is .File) || st.len > ATTACH_MOST { fail RunFault { text: "Cannot attach a directory, special file, or file larger than 10 MiB: $named" } }
+        let end = std.text.ascii_lower_str(path[(path.rfind(".") ?? path.len())..].clone())
+        let bytes = std.sys.Fs.read(path) catch { _ => fail RunFault { text: "File not found: $named" } }
+        let looked_at = end is ".png" | ".jpg" | ".jpeg" | ".gif" | ".webp" | ".bmp" | ".svg" | ".avif" | ".heic" | ".ico" | ".tif" | ".tiff" | ".pdf"
+        if looked_at || is_binary(bytes) { ask.pictures.push(path); continue }
+        texts.push("<file name=\"${leaf_of(path)}\">\n${std.text.from_utf8_lossy(bytes)}\n</file>")
+    }
+    ask.prompt = std.text.join(texts, "\n\n")
+}
+
+/// Runs the command and gives its exit status: 0 when the model finished its turn, otherwise 1.
+pub fn run_main(move ask: RunAsk, move env: std.sys.EnvMap) -> u8 needs { Io, std.sys.Stdio, std.sys.Signals, std.os.Libc } {
+    try {
+        if ask.fork_it && !ask.last && ask.session.is_empty() { fail RunFault { text: "--fork requires --continue or --session" } }
+        if ask.worktree.is_some() && (ask.last || !ask.session.is_empty()) { fail RunFault { text: "--worktree starts a new session and cannot be combined with --continue or --session" } }
+        if !ask.session.is_empty() && !ask.session.starts_with("ses") { fail RunFault { text: "Expected a string starting with \"ses\"\n  at [\"sessionID\"]" } }
+        let more = piped(!ask.prompt.is_empty())
+        ask.prompt = if ask.prompt.is_empty() { more } else if more.is_empty() { ask.prompt.clone() } else { "${ask.prompt}\n$more" }
+        if ask.prompt.trim().is_empty() { fail RunFault { text: "You must provide a message" } }
+        let only = ask.only_provider(env)
+        let setup = setup_here(ask.auto, only, move env)?
+        ask.take_files(setup.place.root)?
+        run_prompt(setup, ask)?
+        0
+    } catch {
+        RunFault { text, sid, json } => {
+            // The person may have left while nobody reads this either.
+            if ask.json { if is_ready(1, 1_000) { std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("{\"type\":\"error\",\"timestamp\":${now_ms()},\"sessionID\":${ocb.quote(sid)},\"error\":${if json.is_empty() { error_json("unknown", text) } else { json }}}\n")) ?? () } }
+            else if is_ready(2, 1_000) { std.sys.Stdio.write_err_bytes_no_sigpipe(error_line(text)) ?? () }
+            1
+        },
+    }
+}
+
+/// An error as OpenCode's command line writes it.
+pub fn error_line(text: str) -> str {
+    let words = harmless(text.trim())
+    "${FAILED}Error: $PLAIN_INK${if words.starts_with("Error: ") { words[7..].clone() } else { words }}\n"
+}
+
+priv fn run_prompt(setup: Setup, ask: RunAsk) needs { Io, std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { RunFault } {
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup]) catch { _ => fail RunFault { text: "Ctrl-C cannot be watched for" } }
+    defer { std.sys.Signals.close(move watcher) ?? () }
+    // Without a limit: many subagents ask at once, and what is waiting for the engine here must not wait
+    // for it to take a call.
+    let calls = std.sync.Channel.new<Call>(0)
+    defer std.sync.Channel.release(move calls)
+    let out = std.sync.Channel.new<Out>(256)
+    defer std.sync.Channel.release(move out)
+    let fault: Option<RunFault> = .None
+    scope {
+        let engine = fork { run_engine(setup, calls, out) }
+        let r = Runner { calls, out, watcher, json: ask.json, thinking: ask.thinking, screen: std.sys.Stdio.is_tty(1), root: setup.place.root.clone(), log: Logbook.open(setup.env, setup.place.data) }
+        r.note(r.log.write(.Info, "started", [("version", ocb.VERSION.clone()), ("command", "run")]))
+        try { r.go(ask)? } catch { e => { fault = .Some(e) } }
+        // This stops what still runs, and the engine waits for it.
+        std.sync.Channel.close(calls)
+        std.tasks.Task.join_ok(move engine)
+    }
+    if fault is .Some(e) { fail e.clone() }
+}
+
+// --- The run ---
+
+/// A call of a tool so far.
+priv struct ToolCall { part: str, name: str, input: str = "{}", raw: str = "", began: u64, metadata: str = "{}" }
+
+/// Stands in for the person: sends the calls, prints what comes back, and refuses what is asked.
+pub struct Runner {
+    pub calls: view std.sync.Channel<Call>
+    pub out: view std.sync.Channel<Out>
+    pub watcher: view std.sys.SignalWatcher
+    pub json: bool = false
+    pub thinking: bool = false
+    /// Whether standard output is a terminal, and the folder that paths are shown from.
+    pub screen: bool = false
+    pub root: str = ""
+    pub log: Logbook = Logbook {}
+    pub sid: str = ""
+    pub number: u64 = 0
+    /// The calls of tools so far, by the message and the call's ID, and where texts began.
+    pub tools: Map<str, ToolCall> = Map.new()
+    pub begun: Map<str, (str, u64)> = Map.new()
+    /// The messages that were introduced.
+    pub steps: Set<str> = Set.new()
+    /// Whether the one empty line was printed that stands before everything on standard error.
+    pub spaced: bool = false
+    /// Signals so far. The first stops the turn, the second leaves without waiting for its end.
+    pub signals: u64 = 0
+    /// Nobody reads the reply any more.
+    pub unread: bool = false
+    /// Output could not be written when the person wanted to stop, so no more is tried.
+    pub muted: bool = false
+    /// How the run ended: `""` when it went well, otherwise why not.
+    pub end: Option<str> = .None
+    /// The first turn that failed, in its words. Subagents that are at work are waited for all the same.
+    pub fault: str = ""
+    pub fault_json: str = ""
+    /// Whether a turn is over, so that it is time to look whether anything is still to come.
+    pub over: bool = false
+    /// Whether the session only waits for its subagents, and how many the person was told of.
+    pub waits: bool = false
+    pub told: u64 = 0
+}
+
+pub fn Runner.go(mut r: Runner, ask: RunAsk) needs { std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc } fails { RunFault } {
+    r.choose_session(ask)?
+    if r.signals > 0 { fail RunFault { text: "Interrupted" } }
+    if r.unread { fail RunFault { text: UNREAD } }
+    let files = std.text.join(["{\"uri\":${ocb.quote("file://${ocb.encoded(p).replace("%2F", "/")}")},\"name\":${ocb.quote(leaf_of(p))},\"inline\":true}" for p in ask.pictures], ",")
+    let _ = r.ask("POST", "/api/session/${r.sid}/prompt", "{\"text\":${ocb.quote(ask.prompt)}${if files.is_empty() { "" } else { ",\"files\":[$files]" }}}")?
+    while r.end.is_none() {
+        if std.mem.replace(mut r.over, false) { r.look_for_more()?; continue }
+        // Nothing else would tell that the session was stopped while it did nothing.
+        if r.waits && (r.signals > 0 || r.unread) { break }
+        let .Some(said) = r.hear() else { break }
+        if said is .Event { json } { r.on_event(json) }
+    }
+    if ask.title.is_none() && r.end == .Some("") { r.await_title(ask.prompt)? }
+    // An answer that was not written whole is no answer, although the model is done.
+    let why = if r.unread { UNREAD } else if r.muted { "Interrupted" } else { r.end.clone() ?? "Interrupted" }
+    if !why.is_empty() { fail RunFault { sid: r.sid.clone(), json: if why == r.fault { r.fault_json.clone() } else if why == "Interrupted" { error_json("aborted", why) } else { "" }, text: why } }
+}
+
+/// How long to wait for the session's title, and how long there is between two looks.
+priv const TITLE_NS: u64 = 5_000_000_000
+priv const TITLE_REST_MS: i64 = 20
+
+/// Waits a little for the title of the session, which a model writes meanwhile and which would be lost with this program.
+/// When it does not come, the first words of the prompt are one.
+priv fn Runner.await_title(mut r: Runner, prompt: str) needs { std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Process, std.sys.Fs, std.os.Libc } fails { RunFault } {
+    let until = std.sys.Clock.now() + TITLE_NS
+    while std.sys.Clock.now() < until {
+        if r.signals > 0 || r.unread { return }
+        if !ocb.flag_at(std.json.Value.parse(r.ask("GET", "/api/experimental/job?sessionID=${r.sid}", "")?) ?? std.json.Value.Null, "naming") { return }
+        std.sys.Clock.sleep(std.time.millis(TITLE_REST_MS))
+    }
+    let _ = r.ask("PATCH", "/api/session/${r.sid}", "{\"title\":${ocb.quote(run_title(prompt))}}")?
+}
+
+/// Finds or makes the session, as `resolveSessionTarget` of OpenCode's does.
+priv fn Runner.choose_session(mut r: Runner, ask: RunAsk) needs { std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { RunFault } {
+    r.check_model(ask)?
+    let model = if ask.model.is_empty() { "" } else { "\"model\":${model_json_with(ask.provider, ask.model, ask.variant)}" }
+    let known = ""
+    if ask.last {
+        let list = data_of(r.ask("GET", "/api/session?directory=${ocb.encoded(r.root)}&parentID=null&archived=false&order=desc&limit=1", "")?)
+        if list.at_view(0) is .Some(s) { known = ocb.text_at(s, "id") }
+    } else if !ask.session.is_empty() && r.knows(ask.session)? { known = ask.session.clone() }
+    if ask.fork_it && known.is_empty() { fail RunFault { text: if ask.session.is_empty() { "No session to fork" } else { "Session not found: ${ask.session}" } } }
+    if ask.fork_it {
+        known = ocb.text_at(data_of(r.ask("POST", "/api/session/$known/fork", "{}")?), "id")
+        if ask.title.is_some() || ask.archived { let _ = r.ask("PATCH", "/api/session/$known", "{${if ask.title is .Some(t) { "\"title\":${ocb.quote(titled(t, ask.prompt))}${if ask.archived { "," } else { "" }}" } else { "" }}${if ask.archived { "\"archived\":true" } else { "" }}}")? }
+    }
+    if !known.is_empty() {
+        r.sid = known
+        if !ask.agent.is_empty() { let _ = r.ask("POST", "/api/session/${r.sid}/agent", "{\"agent\":${ocb.quote(ask.agent)}}")? }
+        if !model.is_empty() { let _ = r.ask("POST", "/api/session/${r.sid}/model", "{$model}")? }
+        return
+    }
+    let dir = ""
+    if ask.worktree is .Some(name) {
+        let p = project_of(r.root)
+        let made = std.json.Value.parse(r.ask("POST", "/api/worktree", "{\"projectID\":${ocb.quote(p.id)},\"from\":${ocb.quote(p.top)}${if name.is_empty() { "" } else { ",\"name\":${ocb.quote(name)}" }}}")?) ?? std.json.Value.Null
+        let top = if made.get_view("data") is .Some(d) { ocb.text_at(d, "directory") } else { ocb.text_at(made, "directory") }
+        // In the same folder of it as here, when the new one has that.
+        let below = if path_within(p.top, r.root) { rest_after(r.root, p.top.len()) } else { "" }
+        dir = if !below.is_empty() && is_folder("$top/$below") { "$top/$below" } else { top.clone() }
+        r.say("${DIM}worktree ${harmless(top)}$PLAIN_INK")
+    }
+    let more: Vec<str> = if ask.title is .Some(t) { ["\"title\":${ocb.quote(titled(t, ask.prompt))}"] } else { [] }
+    if !model.is_empty() { more.push(model) }
+    if !ask.agent.is_empty() { more.push("\"agent\":${ocb.quote(ask.agent)}") }
+    if !ask.session.is_empty() { more.push("\"id\":${ocb.quote(ask.session)}") }
+    if ask.archived { more.push("\"archived\":true") }
+    if !dir.is_empty() { more.push("\"location\":{\"directory\":${ocb.quote(dir)}}") }
+    r.sid = ocb.text_at(data_of(r.ask("POST", "/api/session", "{${std.text.join(more, ",")}}")?), "id")
+}
+
+/// What a reply is about.
+pub fn data_of(reply: str) -> std.json.Value {
+    let v = std.json.Value.parse(reply) ?? return .Null
+    if v.get_view("data") is .Some(d) { d.to_owned() } else { .Null }
+}
+
+/// Whether there is such a session.
+priv fn Runner.knows(mut r: Runner, sid: str) -> bool needs { std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { RunFault } {
+    try { let _ = r.ask("GET", "/api/session/$sid", "")?; true } catch { RunFault { text, .. } => if text.contains("not found") { false } else { fail RunFault { text } } }
+}
+
+/// Fails when the provider does not have the model that was asked for, or that does not have the variant. Without a list of
+/// its models the provider has to say so itself.
+priv fn Runner.check_model(mut r: Runner, ask: RunAsk) needs { std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { RunFault } {
+    if ask.model.is_empty() { return }
+    let state = ""
+    // The list is read from the disk most of the time. One that takes long is not waited for.
+    for _ in 0..60 {
+        let all = data_of(r.ask("GET", "/api/integration", "")?)
+        state = ""
+        for i in 0..all.len() { if all.at_view(i) is .Some(p) && ocb.text_at(p, "id") == ask.provider { state = ocb.text_at(p, "models") } }
+        if state != "loading" || r.signals > 0 { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    let list = data_of(r.ask("GET", "/api/model", "")?)
+    for i in 0..list.len() {
+        let .Some(m) = list.at_view(i) else { continue }
+        if ocb.text_at(m, "providerID") != ask.provider || ocb.text_at(m, "id") != ask.model { continue }
+        if ask.variant is "" | "default" { return }
+        if m.get_view("variants") is .Some(all) && all.encode().contains("\"id\":${ocb.quote(ask.variant)}") { return }
+        fail RunFault { text: "Variant unavailable for ${ask.provider}/${ask.model}: ${ask.variant}" }
+    }
+    if state is "" | "ready" { fail RunFault { text: "Model unavailable: ${ask.provider}/${ask.model}" } }
+}
+
+/// The title of a new session: the one that was given, or the first words of the prompt.
+priv fn titled(title: str, prompt: str) -> str { if title.is_empty() { run_title(prompt) } else { title.clone() } }
+
+/// The first words of a prompt, as OpenCode's own `run --title ''` names a session.
+priv fn run_title(prompt: str) -> str {
+    let line = std.text.join([w.clone() for w in prompt.replace("\n", " ").split(" ") if !w.is_empty()], " ")
+    if line.len() <= 50 { line } else { "${line[..line.floor_char_boundary(50)]}..." }
+}
+
+/// Ends the run once nothing works any more. Subagents that do report to the session, and it answers
+/// that in another turn.
+priv fn Runner.look_for_more(mut r: Runner) needs { std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { RunFault } {
+    let v = std.json.Value.parse(r.ask("GET", "/api/experimental/job?sessionID=${r.sid}&descendants=true", "")?) ?? std.json.Value.Null
+    let list = v.get_view("data")
+    let left = if list is .Some(l) { l.len() } else { 0 }
+    let busy = ocb.flag_at(v, "busy")
+    r.waits = left > 0 && !busy
+    if left == 0 && !busy && r.end.is_none() { r.end = .Some(r.fault.clone()) }
+    if r.waits && left != r.told {
+        r.told = left
+        if r.json { if list is .Some(l) { r.tell_json("background_wait", now_ms(), "\"jobs\":[${std.text.join([if l.at_view(i) is .Some(x) { "{${std.text.join(["\"$k\":${ocb.quote(ocb.text_at(x, k))}" for k in ["id", "kind", "title"]], ",")}}" } else { "null" } for i in 0..left], ",")}]") } } else { r.say("${DIM}waiting for $left background job${if left == 1 { "" } else { "s" }}$PLAIN_INK") }
+    }
+}
+
+/// Counts the signals that came. The first stops the turn.
+priv fn Runner.look_for_signals(mut r: Runner) needs { std.sys.Signals, std.sys.Process } {
+    while (std.sys.Signals.try_recv(r.watcher) ?? .None) is .Some(sig) {
+        if sig is .Hup && hangup_is_ignored() { continue }
+        r.signals += 1
+        if r.signals == 1 { r.interrupt() }
+    }
+}
+
+/// Whether this program was started to live through a hangup, as `nohup` does. Watching for the
+/// signal hides that here, but a child still inherits it: one that hangs up on itself then lives.
+priv fn hangup_is_ignored() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "kill -HUP $$$$; exit 0"]
+    let out = std.sys.Process.run_status(cmd) ?? return false
+    out.status is .Code { code: 0 }
+}
+
+/// What the engine says next, or nothing when it is gone or the person will not wait for it.
+priv fn Runner.hear(mut r: Runner) -> Option<Out> needs { std.sys.Signals, std.sys.Process, std.os.Libc } {
+    while true {
+        r.look_for_signals()
+        if r.signals > 1 { return .None }
+        // An answer is only written when it is whole. A reader that left must not be found out as late as that.
+        if !r.unread && is_left(1) { r.unread = true; r.interrupt() }
+        match r.out.recv_timeout(RUN_POLL_NS) {
+            .Ok(said) => return .Some(said),
+            .Err(e) => if r.out.is_closed() { return .None },
+        }
+    }
+    .None
+}
+
+priv fn Runner.send(mut r: Runner, method: str, path: str, body: str) {
+    r.number += 1
+    let _ = r.calls.send(Call { number: r.number, method: method.clone(), path: path.clone(), body: body.clone() })
+}
+
+/// Stops the turn. What the engine has to say about that still comes.
+priv fn Runner.interrupt(mut r: Runner) { if !r.sid.is_empty() { r.send("POST", "/api/session/${r.sid}/interrupt", "") } }
+
+/// Sends a call and waits for its reply, while events go on being printed.
+priv fn Runner.ask(mut r: Runner, method: str, path: str, body: str) -> str needs { std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { RunFault } {
+    r.send(method, path, body)
+    let mine = r.number
+    while r.hear() is .Some(said) {
+        match said {
+            .Event { json } => r.on_event(json),
+            .Reply { number, status, body: reply } => {
+                if number != mine { continue }
+                if status < 400 { return reply.clone() }
+                fail RunFault { text: ocb.text_at(std.json.Value.parse(reply) ?? std.json.Value.Null, "message") }
+            },
+        }
+    }
+    fail RunFault { text: "Interrupted" }
+}
+
+/// A part's ID, made from that of the event that began it.
+priv fn part_of(event: str) -> str { "prt_${if event.starts_with("evt_") { event[4..].clone() } else { event }}" }
+
+pub fn Runner.on_event(mut r: Runner, json: str) needs { std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let v = std.json.Value.parse(json) ?? return
+    let .Some(d) = v.get_view("data") else { return }
+    let kind = ocb.text_at(v, "type")
+    r.note(r.log.event(kind, json))
+    // Every session that works here belongs to this run: it is its own or one of its subagents'.
+    if kind == "form.created" { if d.get_view("form") is .Some(f) { r.dismiss(f) } }
+    if kind == "permission.asked" { r.refuse(d) }
+    if kind.starts_with("project.settings.") {
+        for fault in ocb.texts_at(d, "faults") { r.warn(fault) }
+        if ocb.text_at(d, "trust") == "open" {
+            let why = if ocb.texts_at(d, "news").is_empty() { "this project has settings that run programs or use keys. They were left out, because nobody has allowed them" } else { "the settings of this project changed since they were allowed. What needs leave was left out" }
+            r.warn("$why. Open ocb here to decide")
+        }
+        return
+    }
+    if kind == "mcp.status.changed" { if server_trouble(d) is .Some(text) { r.warn(text) }; return }
+    if kind == "plugin.updated" {
+        if d.get_view("news") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(n) { r.warn("plugin ${ocb.text_at(n, "plugin")}: ${ocb.text_at(n, "text")}") } } }
+        return
+    }
+    if ocb.text_at(d, "sessionID") != r.sid {
+        if r.waits && kind.starts_with("session.execution.") { r.over = true }
+        return
+    }
+    let (id, at) = (part_of(ocb.text_at(v, "id")), ocb.num_at(v, "created"))
+    let message = ocb.text_at(d, "assistantMessageID")
+    let part = "$message\0${ocb.text_at(d, "id")}"
+    match kind {
+        "session.step.started" => {
+            if !r.steps.insert(message.clone()) { return }
+            if r.json { r.tell_part("step_start", at, id, message, "\"type\":\"step-start\"${field_of(d, "snapshot")}"); return }
+            let model = if d.get_view("model") is .Some(m) { ocb.text_at(m, "id") } else { "" }
+            r.space()
+            r.say("> ${harmless(ocb.text_at(d, "agent"))} · ${harmless(model)}")
+        },
+        "session.step.ended" => if r.json { r.tell_part("step_finish", at, id, message, "\"type\":\"step-finish\",\"reason\":${ocb.quote(ocb.text_at(d, "finish"))}${field_of(d, "snapshot")}${field_of(d, "cost")}${field_of(d, "tokens")}") },
+        "session.text.started" | "session.reasoning.started" => { r.begun.insert("$kind $message ${ocb.num_at(d, "ordinal")}", (id, at)) },
+        "session.text.ended" | "session.reasoning.ended" => r.tell_text(d, kind == "session.reasoning.ended", message, id, at),
+        "session.tool.input.started" => { r.tools.insert(part, ToolCall { part: id, name: ocb.text_at(d, "name"), began: at }) },
+        "session.tool.input.ended" => if r.tools.lookup(part) is .Some(c) { r.tools.insert(part, ToolCall { raw: ocb.text_at(d, "text"), ..c.clone() }) },
+        "session.tool.called" => if r.tools.lookup(part) is .Some(c) { r.tools.insert(part, ToolCall { input: if d.get_view("input") is .Some(i) { i.encode() } else { "{}" }, began: at, ..c.clone() }) },
+        "session.tool.progress" => if r.tools.lookup(part) is .Some(c) { r.tools.insert(part, ToolCall { metadata: if d.get_view("metadata") is .Some(m) { m.encode() } else { "{}" }, ..c.clone() }) },
+        "session.tool.success" | "session.tool.failed" => { let c = r.tools.lookup(part) ?? ToolCall { part: id, name: "tool", began: at }; r.tell_tool(d, c, message, at) },
+        "session.instructions.updated" => r.warn(ocb.text_at(d, "text")),
+        "session.retry.scheduled" => {
+            let (what, why) = error_at(d)
+            if r.json { r.tell_json("retry", at, "\"messageID\":${ocb.quote(message)},\"attempt\":${ocb.num_at(d, "attempt")},\"nextRetryAt\":${ocb.num_at(d, "at")},\"error\":${error_json(what, why)}") } else { r.warn("retrying (attempt ${ocb.num_at(d, "attempt")}): $why") }
+        },
+        "session.execution.started" => { r.waits = false },
+        "session.execution.succeeded" => { r.over = true },
+        "session.execution.failed" => {
+            r.over = true
+            if r.fault.is_empty() { r.fault = error_at(d).1; r.fault_json = if d.get_view("error") is .Some(e) { e.encode() } else { "" } }
+        },
+        "session.execution.interrupted" => { r.end = .Some("Interrupted") },
+        _ => {},
+    }
+}
+
+/// A field as it goes on into another object, or nothing.
+priv fn field_of(d: std.json.Value, name: str) -> str { if d.get_view(name) is .Some(x) { ",\"$name\":${x.encode()}" } else { "" } }
+
+/// An error's kind and message.
+priv fn error_at(d: std.json.Value) -> (str, str) {
+    if d.get_view("error") is .Some(e) { (ocb.text_at(e, "type"), ocb.text_at(e, "message")) } else { ("", "") }
+}
+
+// --- What goes out ---
+
+/// An answer, or a thought when these are wanted.
+priv fn Runner.tell_text(mut r: Runner, d: std.json.Value, thought: bool, message: str, id: str, at: u64) needs { std.sys.Stdio, std.sys.Signals, std.sys.Process, std.os.Libc } {
+    if thought && !r.thinking { return }
+    let kind = if thought { "reasoning" } else { "text" }
+    let text = ocb.text_at(d, "text")
+    let (part, from) = r.begun.lookup("session.$kind.started $message ${ocb.num_at(d, "ordinal")}") ?? (id.clone(), at)
+    if r.json { r.tell_part(kind, at, part, message, "\"type\":\"$kind\",\"text\":${ocb.quote(text)}${if thought && d.get_view("native") is .Some(n) { ",\"metadata\":${n.encode()}" } else { "" }},\"time\":{\"start\":$from,\"end\":$at}"); return }
+    let words = harmless(text).trim().clone()
+    if words.is_empty() { return }
+    if !r.screen { r.print("${if thought { "Thinking: " } else { "" }}$words\n"); return }
+    // On a terminal it stands among the rest.
+    r.space()
+    r.say(if thought { "$DIM\u{1b}[3mThinking: $words\u{1b}[0m$PLAIN_INK" } else { words })
+}
+
+/// What came of a call.
+priv fn Runner.tell_tool(mut r: Runner, d: std.json.Value, c: ToolCall, message: str, at: u64) needs { std.sys.Stdio, std.sys.Signals, std.sys.Process, std.os.Libc } {
+    let failed = ocb.text_at(d, "type") == "error" || d.get_view("error").is_some()
+    let text = if d.get_view("content") is .Some(list) { if list.at_view(0) is .Some(x) { ocb.text_at(x, "text") } else { "" } } else { "" }
+    let metadata = if d.get_view("metadata") is .Some(m) { m.encode() } else { c.metadata.clone() }
+    let (_, why) = error_at(d)
+    // What the program adds for the model is not shown.
+    let note = ocb.text_at(d, "note")
+    let output = if !note.is_empty() && text.ends_with(note) { text[..text.len() - note.len()].clone() } else { text.clone() }
+    if r.json {
+        let raw = "\"providerCall\":{\"executed\":false},\"providerResult\":{\"executed\":false},\"rawInput\":${ocb.quote(c.raw)}"
+        let time = "\"time\":{\"start\":${c.began},\"end\":$at}"
+        // That is a part of its own.
+        let content = field_of(d, "content")
+        if output.len() < text.len() {
+            let first = ",\"content\":[{\"type\":\"text\",\"text\":${ocb.quote(text)}}"
+            content = "${content[..11]}[{\"type\":\"text\",\"text\":${ocb.quote(output)}},{\"type\":\"text\",\"text\":${ocb.quote(note.trim_start())}}${if content.starts_with(first) { content[first.len()..].clone() } else { "]" }}"
+        }
+        let state = if failed { "{\"status\":\"error\",\"input\":${c.input},\"error\":${ocb.quote(why)},\"metadata\":{$raw},$time}" }
+            else { "{\"status\":\"completed\",\"input\":${c.input},\"output\":${ocb.quote(output)},\"title\":${ocb.quote(c.name)},\"metadata\":{\"metadata\":$metadata$content,$raw},$time}" }
+        r.tell_json("tool_use", at, "\"part\":{\"partID\":${ocb.quote(c.part)},\"sessionID\":${ocb.quote(r.sid)},\"messageID\":${ocb.quote(message)},\"type\":\"tool\",\"id\":${ocb.quote(ocb.text_at(d, "id"))},\"tool\":${ocb.quote(c.name)},\"state\":$state}")
+        return
+    }
+    let line = tool_line(c.name, std.json.Value.parse(c.input) ?? .Null, std.json.Value.parse(metadata) ?? .Null, if c.name == "shell" { output } else { text }, r.root)
+    let title = shown_line(line.title)
+    if failed {
+        r.say("${PLAIN_INK}✗ $PLAIN_INK$title failed")
+        r.say_error(why)
+        return
+    }
+    if line.body is .Some(body) {
+        r.space()
+        r.say("$PLAIN_INK${line.icon} $PLAIN_INK$title")
+        if !body.trim().is_empty() { r.say(harmless(body)) }
+        return
+    }
+    r.say("$PLAIN_INK${line.icon} $PLAIN_INK$title ${if line.about.is_empty() { "" } else { "$DIM${shown_line(line.about)}$PLAIN_INK" }}")
+}
+
+/// A title on one line, in which nothing is hidden.
+priv fn shown_line(text: str) -> str { harmless(spelled_out(text)) }
+
+/// Nobody is there to allow anything. The model is told so, and goes on without.
+priv fn Runner.refuse(mut r: Runner, d: std.json.Value) needs { std.sys.Stdio, std.sys.Signals, std.sys.Process, std.os.Libc } {
+    r.warn("permission requested: ${ocb.text_at(d, "action")} (${std.text.join(ocb.texts_at(d, "resources"), ", ")}); auto-rejecting")
+    r.send("POST", "/api/session/${ocb.text_at(d, "sessionID")}/permission/${ocb.text_at(d, "id")}/reply", "{\"decision\":\"reject\",\"message\":${ocb.quote(NOBODY_ALLOWS)}}")
+}
+
+/// A question of the model is taken back with a reason, and the run goes on. Any other box is something that a run
+/// cannot do without a person, so it fails in the end.
+priv fn Runner.dismiss(mut r: Runner, form: std.json.Value) needs { std.os.Libc } {
+    let asked = form.get_view("metadata") is .Some(m) && ocb.text_at(m, "kind") == "question"
+    if !asked && r.fault.is_empty() { r.fault = "Cancelled a request for input this run cannot answer: ${ocb.text_at(form, "title")}" }
+    r.send("DELETE", "/api/session/${ocb.text_at(form, "sessionID")}/form/${ocb.text_at(form, "id")}${if asked { "?message=${ocb.encoded(NOBODY_ANSWERS)}" } else { "" }}", "")
+}
+
+/// Whether a write of up to `PIPE_PIECE` bytes would go through at once, waiting up to `ms` for that.
+/// A reader that pauses, such as a pager or a terminal after Ctrl-S, holds a write up for good.
+priv fn is_ready(fd: i32, ms: i32) -> bool needs { std.os.Libc } {
+    let wait = std.os.poll_batch(fd, std.os.POLLOUT)
+    // What cannot be polled is written to, and that reports what is wrong with it.
+    (std.os.Libc.poll(mut wait, std.ffi.CNfds.from_u64(1), ms) ?? 1) != 0
+}
+
+/// Whether nobody reads from a pipe any more. macOS tells that only to who asks for something.
+priv fn is_left(fd: i32) -> bool needs { std.os.Libc } {
+    let wait = std.os.poll_batch(fd, std.os.POLLOUT)
+    (std.os.Libc.poll(mut wait, std.ffi.CNfds.from_u64(1), 0) ?? 0) > 0 && (wait.items[0].revents & std.os.POLLHUP) != 0
+}
+
+/// Waits until output can be written, looking for signals meanwhile. False when the person wants to
+/// stop while it cannot.
+priv fn Runner.may_write(mut r: Runner, fd: i32) -> bool needs { std.sys.Signals, std.sys.Process, std.os.Libc } {
+    while !r.muted && !is_ready(fd, 100) {
+        r.look_for_signals()
+        if r.signals > 0 { r.muted = true }
+    }
+    !r.muted
+}
+
+/// Prints a piece of the reply. When nobody reads it any more, there is nothing left to do.
+priv fn Runner.print(mut r: Runner, text: str) needs { std.sys.Stdio, std.sys.Signals, std.sys.Process, std.os.Libc } {
+    if text.is_empty() || r.unread { return }
+    let b: [u8] = text
+    let at: u64 = 0
+    while at < b.len() && r.may_write(1) {
+        let end = std.num.min(at + PIPE_PIECE, b.len())
+        if (try std.sys.Stdio.write_out_no_sigpipe(b[at..end])).is_err() {
+            r.unread = true
+            r.interrupt()
+            return
+        }
+        at = end
+    }
+}
+
+/// Prints an object of `--format json`. `rest` is what it holds beside its kind.
+priv fn Runner.tell_json(mut r: Runner, kind: str, at: u64, rest: str) needs { std.sys.Stdio, std.sys.Signals, std.sys.Process, std.os.Libc } {
+    r.print("{\"type\":\"$kind\",\"timestamp\":$at,\"sessionID\":${ocb.quote(r.sid)},$rest}\n")
+}
+
+priv fn Runner.tell_part(mut r: Runner, kind: str, at: u64, id: str, message: str, rest: str) needs { std.sys.Stdio, std.sys.Signals, std.sys.Process, std.os.Libc } {
+    r.tell_json(kind, at, "\"part\":{\"id\":${ocb.quote(id)},\"sessionID\":${ocb.quote(r.sid)},\"messageID\":${ocb.quote(message)},$rest}")
+}
+
+/// Says something on standard error. What comes from elsewhere has to be harmless already.
+priv fn Runner.say(mut r: Runner, text: str) needs { std.sys.Stdio, std.sys.Signals, std.sys.Process, std.os.Libc } {
+    let line = "$text\n"
+    let b: [u8] = line
+    let at: u64 = 0
+    while at < b.len() && r.may_write(2) {
+        let end = std.num.min(at + PIPE_PIECE, b.len())
+        if (try std.sys.Stdio.write_err_bytes_no_sigpipe(b[at..end])).is_err() { return }
+        at = end
+    }
+}
+
+/// A line of the log, when it is to be printed.
+priv fn Runner.note(mut r: Runner, line: str) needs { std.sys.Stdio, std.sys.Signals, std.sys.Process, std.os.Libc } { if !line.is_empty() { r.say(line.trim_end()) } }
+
+/// The empty line before everything else.
+priv fn Runner.space(mut r: Runner) needs { std.sys.Stdio, std.sys.Signals, std.sys.Process, std.os.Libc } { if !std.mem.replace(mut r.spaced, true) { r.say(PLAIN_INK) } }
+
+/// Something the person should know, on one line.
+priv fn Runner.warn(mut r: Runner, text: str) needs { std.sys.Stdio, std.sys.Signals, std.sys.Process, std.os.Libc } { r.say("$WARNED! $PLAIN_INK${one_line(text)}") }
+
+priv fn Runner.say_error(mut r: Runner, text: str) needs { std.sys.Stdio, std.sys.Signals, std.sys.Process, std.os.Libc } {
+    let line = error_line(text)
+    r.say(line[..line.len() - 1].clone())
+}
+
+/// One line that shows all there is in a text.
+priv fn one_line(text: str) -> str { harmless(spelled_out(text.trim().replace("\n", " ⏎ ").replace("\t", " "))) }
+
+/// A command or a path that must look like what it is: its invisible characters are written as numbers,
+/// and so are its control characters but for line breaks and tabs. The screen drops those, and with some
+/// of them all the text that follows. The joiners U+200C and U+200D can stay as they are.
+pub fn spelled_out(text: str, joiners: bool = true) -> str {
+    let out = ""
+    let b: [u8] = text
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] >= ' ' && b[i] < 0x7F { i += 1; continue }
+        let c = std.text.decode_char(text, i)
+        if (is_control(c.c) && c.c != '\n' && c.c != '\t') || is_invisible(c.c) || (joiners && (c.c == 0x200C || c.c == 0x200D)) {
+            out.push(text[from..i])
+            out.push("\\u{${hex_of(c.c)}}")
+            from = i + c.len
+        }
+        i += c.len
+    }
+    out.push(text[from..])
+    out
+}
+
+priv fn hex_of(c: u32) -> str {
+    let out = if c >= 16 { hex_of(c / 16) } else { "" }
+    out.push("0123456789abcdef"[(c % 16).to_u64()..(c % 16).to_u64() + 1])
+    out
+}
+
+/// Characters that a terminal acts on instead of showing them. Those from 80 to 9F are often forgotten.
+priv fn is_control(c: u32) -> bool { c < ' ' || (c >= 0x7F && c <= 0x9F) }
+
+/// Characters that take no room or change the direction of the text around them, so that it looks
+/// like another text. The joiners U+200C and U+200D are left out: emoji and Persian need them.
+priv fn is_invisible(c: u32) -> bool {
+    c == 0xAD || c == 0x61C || c == 0x180E || c == 0x200B || c == 0x200E || c == 0x200F || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF
+        || (c >= 0xE0000 && c <= 0xE007F)
+}
+
+/// Text without control characters other than line breaks and tabs, and without invisible ones. A
+/// model repeats what it reads, and some sequences make a terminal rename its window or type for the
+/// person.
+pub fn harmless(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] < 0x80 {
+            if (b[i] >= ' ' && b[i] != 0x7F) || b[i] == '\n' || b[i] == '\t' { out.push_byte(b[i]) }
+            i += 1
+            continue
+        }
+        let c = std.text.decode_char(text, i)
+        // From 80 to 9F are control characters too.
+        if c.c >= 0xA0 && !is_invisible(c.c) { out.push_bytes(b[i..i + c.len]) }
+        i += c.len
+    }
+    out.into_str_lossy()
+}

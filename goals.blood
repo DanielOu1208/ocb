@@ -1,0 +1,71 @@
+namespace ocb
+
+// The goal of a session in a box of its own, which a click on it under the prompt opens.
+
+/// Half an hour after the last work for it the engine pauses a goal, and says so when it is asked. It is asked then, and
+/// now and then after that, because a subagent may still have worked.
+priv const REST_MS: u64 = 1_801_000
+priv const ASK_AGAIN_MS: u64 = 300_000
+
+priv fn goal_ink(g: Goal) -> Ink { match g.status { "paused" => .Warn, "complete" => .Added, _ => .Muted } }
+
+/// What stands under the prompt.
+fn App.goal_note(a: App) -> Option<Note> {
+    let g = a.chat.goal?
+    .Some(Note { text: match g.status { "paused" => "◎ goal paused", "complete" => "◎ goal met", _ => "◎ goal" }, ink: goal_ink(g), opens: .Goal })
+}
+
+fn App.goal_key(mut a: App, code: u32, mods: u8) -> Option<tui.Action> {
+    if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER { a.close_menu(); return .Some(.Redraw) }
+    let .Some(g) = a.chat.goal else { return .Some(.Redraw) }
+    let what = if mods != 0 { "" } else if code == 'p' && g.status == "active" { "pause" } else if code == 'r' && g.status == "paused" { "resume" } else if code == 'x' { "clear" } else { "" }
+    if !what.is_empty() {
+        if what == "clear" { a.close_menu() }
+        a.ask_part(.Choose, .Post, "/api/session/${a.chat.sid}/command", "{\"name\":\"goal\",\"text\":\"$what\"}", "goal")
+        return .Some(.Redraw)
+    }
+    a.choose.goal_down = scrolled(a.choose.goal_down, code)
+    .Some(.Redraw)
+}
+
+/// Draws the box: the whole objective, how it stands, and why.
+fn App.draw_goal(mut a: App, cols: u64, rows: u64, mut v: tui.View<Msg>) {
+    let .Some(g) = a.chat.goal else { return }
+    let wide = std.num.min(60, if cols > 4 { cols - 4 } else { cols })
+    let (page, f) = (Page.new(), Frame { width: if wide > 4 { wide - 4 } else { 1 } })
+    wrap(styled(clean(g.objective), .Base), f, mut page)
+    page.blank(f)
+    wrap(styled("◎ ${match g.status { "paused" => "Paused", "complete" => "Met", _ => "Active" }}", goal_ink(g)), f, mut page)
+    if !g.reason.is_empty() { wrap(styled(clean(g.reason), .Muted), f, mut page) }
+    let most = std.num.max(3, std.num.min(rows * 6 / 10, rows - std.num.min(rows, (rows + 3) / 4 + 8)))
+    let room = std.num.min(page.len(), most)
+    a.choose.goal_down = std.num.min(a.choose.goal_down, page.len() - room)
+    let from = a.choose.goal_down
+    v.overlay("goal", tui.Overlay { width: cells(wide), background: a.colors.panel, padding: .xy(2, 1), backdrop_alpha: a.colors.veil() }) { mut v =>
+        head_of(a.colors, "Goal", "", mut v)
+        let l = Line {}
+        for i in from..from + room {
+            page.read(i, mut l)
+            v.rich(.{ width: .Fill, height: .Fixed { cells: 1 } }) { mut v => draw_runs(a, l, l.indent, mut v) }
+        }
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        v.row(tui.Box { width: .Fill, gap: 3 }) { mut v =>
+            if g.status == "active" { draw_hint(a.colors, "pause", "p", mut v) } else if g.status == "paused" { draw_hint(a.colors, "resume", "r", mut v) }
+            draw_hint(a.colors, "clear", "x", mut v)
+        }
+    }
+}
+
+/// Has the app wake up when a goal may have waited for too long, but only while one waits.
+fn App.tend_goal(mut a: App) {
+    if a.menu == .Goal && a.chat.goal.is_none() { a.menu = .None }
+    let waits = a.chat.goal is .Some(g) && g.status == "active" && !a.busy()
+    if waits == a.alarms.list.any({ x => x.0 == .Goal }) { return }
+    if waits { a.wake_in(.Goal, if a.choose.goal_asked { ASK_AGAIN_MS } else { REST_MS }) } else { a.hush(.Goal); a.choose.goal_asked = false }
+}
+
+/// A goal has waited for so long that the engine is asked about it.
+fn App.goal_rang(mut a: App) {
+    a.choose.goal_asked = true
+    if !a.chat.sid.is_empty() { a.ask_part(.Choose, .Get, "/api/session/${a.chat.sid}", "", "rested") }
+}

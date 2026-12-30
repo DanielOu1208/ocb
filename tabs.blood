@@ -1,0 +1,481 @@
+namespace ocb
+
+// Tabs: sessions that stay at hand. `Book` knows what happens in them, and `App.visit` goes to one. Each
+// session that is opened gets one, and the strip is there from the second on.
+
+/// A tab that was closed, and where it was.
+@derive(Eq, Show)
+pub struct Closed { pub sid: str, pub title: str, pub at: u64 }
+
+/// What the tabs were last brought in step with.
+priv struct Step { sid: str = "", title: str = "", known: u64 = 0, parents: u64 = 0 }
+
+pub struct Tabs {
+    /// `tabs` in OpenCode's `cli.json`: whether there are any, whether they have numbers,
+    /// and whether all directories share them.
+    pub on: bool = true
+    pub numbers: bool = false
+    pub shared: bool = false
+    /// The sessions, from left to right. `App.book` has what is known of them.
+    pub list: Vec<str> = []
+    /// The open session and its title then, and how many sessions and parents were known.
+    seen: Step = Step {}
+    /// The tab on the screen, or nothing for a new session.
+    pub now: str = ""
+    /// The tabs that were on the screen, as they were gone to, and which of them is there now.
+    pub past: Vec<str> = []
+    pub past_at: u64 = 0
+    /// The tabs down the side.
+    pub rail: Rail = Rail {}
+    pub closed: Vec<Closed> = []
+    /// What was typed for a new session and not sent.
+    pub draft: str = ""
+    /// How the strip was laid out for the last frame, and the tab that is being dragged.
+    pub strip: Strip = Strip {}
+    pub held: str = ""
+    /// Where they are kept, and whether they changed since. Tabs closed here must not come back from there.
+    pub file: str = ""
+    pub changed: bool = false
+    /// Whether any of this place are in that file. With a single session there is no need to look.
+    pub saved: bool = false
+    pub gone: Vec<str> = []
+}
+
+priv const MOST_CLOSED: u64 = 25
+priv const MOST_PAST: u64 = 100
+/// Directories whose tabs are kept.
+priv const MOST_PLACES: u64 = 200
+const NEW_TAB: str = "New session"
+
+// --- Which there are ---
+
+/// Keeps the tabs in step with what is open. Called after everything that happens.
+fn App.follow_tabs(mut a: App) {
+    if !a.tabs.on { return }
+    // Nearly all that happens is more text in the open chat, thousands of times, and changes no tab.
+    let (known, parents) = (a.book.list.len(), a.chat.parents.len())
+    if a.tabs.seen.sid == a.chat.sid && a.tabs.seen.title == a.chat.title && a.tabs.seen.known == known && a.tabs.seen.parents == parents { return }
+    a.bring_in_step()
+    a.tabs.seen = Step { sid: a.chat.sid.clone(), title: a.chat.title.clone(), known: a.book.list.len(), parents: a.chat.parents.len() }
+}
+
+fn App.bring_in_step(mut a: App) {
+    let i: u64 = 0
+    while i < a.tabs.list.len() {
+        // Only a session that was deleted is forgotten while it is in a tab.
+        if a.book.find(a.tabs.list[i]).is_some() { i += 1 } else {
+            let sid = std.Vec.remove(mut a.tabs.list, i) ?? return
+            a.tabs.closed.retain({ c => c.sid != sid })
+            a.tabs.gone.push(sid)
+            a.tabs.changed = true
+        }
+    }
+    let sid = a.top_of(a.chat.sid)
+    if sid.is_empty() { a.tabs.now = ""; return }
+    // It was not known before whose subagent this is.
+    if sid != a.chat.sid && a.tabs.list.contains(a.chat.sid) { a.drop_tab(a.chat.sid.clone()) }
+    a.add_tab(sid, if sid == a.chat.sid { a.chat.title.clone() } else { "" })
+    if a.tabs.now == sid { return }
+    a.tabs.now = sid.clone()
+    a.note_past(sid)
+}
+
+/// Notes a tab that was gone to. One that was gone back to is there already, and stays where it is.
+priv fn App.note_past(mut a: App, sid: str) {
+    if a.tabs.past_at < a.tabs.past.len() { if a.tabs.past[a.tabs.past_at] == sid { return }; a.tabs.past.truncate(a.tabs.past_at + 1) }
+    a.tabs.past.push(sid.clone())
+    if a.tabs.past.len() > MOST_PAST { let _ = std.Vec.remove(mut a.tabs.past, 0) ?? return }
+    a.tabs.past_at = a.tabs.past.len() - 1
+}
+
+/// The place among them of the tab that was on the screen before, or after that one when somebody went back. From a new
+/// session it is the last one in both directions.
+priv fn App.past_tab(a: App, back: bool) -> Option<u64> {
+    let (here, n) = (a.tabs.past_at, a.tabs.past.len())
+    if here >= n { return .None }
+    if a.tabs.now.is_empty() { return if a.tabs.list.contains(a.tabs.past[here]) { .Some(here) } else { .None } }
+    for step in 1..n + 1 {
+        if if back { step > here } else { here + step >= n } { return .None }
+        let i = if back { here - step } else { here + step }
+        if a.tabs.past[i] != a.tabs.now && a.tabs.list.contains(a.tabs.past[i]) { return .Some(i) }
+    }
+    .None
+}
+
+/// Goes back or forward through the tabs that were on the screen. False when there is none.
+fn App.go_past(mut a: App, back: bool) -> bool {
+    let .Some(i) = a.past_tab(back) else { return false }
+    a.tabs.past_at = i
+    a.go_tab(a.tabs.past[i].clone())
+    true
+}
+
+/// Puts a session in a tab, or gives the tab it has its title.
+fn App.add_tab(mut a: App, sid: str, title: str) {
+    if !a.tabs.on { return }
+    let i = a.book.note(sid)
+    a.book.list[i].kept = true
+    if !title.is_empty() && a.book.list[i].title != title { a.book.list[i].title = title.clone(); a.tabs.changed = true }
+    if a.tabs.list.contains(sid) { return }
+    a.tabs.list.push(sid.clone())
+    a.tabs.gone.retain({ s => s != sid })
+    a.tabs.changed = true
+}
+
+/// Takes a session out of its tab. It goes on, and what was typed there is kept.
+fn App.drop_tab(mut a: App, sid: str) {
+    a.tabs.list.retain({ s => s != sid })
+    a.tabs.gone.push(sid.clone())
+    a.tabs.changed = true
+    if a.book.find(sid) is .Some(i) { a.book.list[i].kept = false }
+}
+
+/// Goes to a tab, or to a new session when `sid` is empty.
+fn App.go_tab(mut a: App, sid: str) {
+    if a.chat.sid.is_empty() && !sid.is_empty() {
+        a.tabs.draft = a.input.text().clone()
+        a.fill_input("")
+    }
+    // A request that was there before the session was opened has not been counted yet.
+    if a.book.find(a.tabs.now) is .Some(i) {
+        let state = a.tab_state(a.tabs.now)
+        if state is .Waiting | .Asking && a.book.list[i].waiting == 0 { a.book.list[i].waiting = 1; a.book.list[i].asking = state == .Asking }
+    }
+    a.visit(sid)
+    if sid.is_empty() && !a.tabs.draft.is_empty() { a.fill_input(std.mem.take(mut a.tabs.draft)) }
+    a.follow_tabs()
+}
+
+/// Goes to the next tab, or the one before. With `news`, to the next where something happened. False when
+/// there is none to go to.
+fn App.turn_tab(mut a: App, back: bool, news: bool) -> bool {
+    let n = a.tabs.list.len()
+    let here = a.tabs.list.find_index({ s => s == a.tabs.now })
+    // From a new session on, the first one is next, and the last one is before.
+    let at = here ?? (if back { 0 } else { n - std.num.min(n, 1) })
+    for step in 1..n + 1 {
+        let to = if back { (at + n - step) % n } else { (at + step) % n }
+        if a.tabs.list[to] == a.tabs.now { continue }
+        if news && a.tab_state(a.tabs.list[to]) is .Idle | .Busy { continue }
+        a.go_tab(a.tabs.list[to].clone())
+        return true
+    }
+    false
+}
+
+/// Closes a tab, or leaves a new session. What was on the screen before it comes back.
+fn App.close_tab(mut a: App, sid: str) {
+    let next = ""
+    if a.tabs.list.find_index({ s => s == sid }) is .Some(at) {
+        let title = if a.book.find(sid) is .Some(i) { a.book.list[i].title.clone() } else { "" }
+        a.tabs.closed.retain({ c => c.sid != sid })
+        a.tabs.closed.push(Closed { sid: sid.clone(), title, at })
+        if a.tabs.closed.len() > MOST_CLOSED { let _ = std.Vec.remove(mut a.tabs.closed, 0) ?? return }
+        a.drop_tab(sid)
+        if a.tabs.now != sid { return }
+        if !a.tabs.list.is_empty() { next = a.tabs.list[std.num.min(at, a.tabs.list.len() - 1)].clone() }
+    } else {
+        // Nothing to close, and nowhere to go.
+        if a.tabs.list.is_empty() || !a.tabs.now.is_empty() { return }
+        next = a.tabs.list[a.tabs.list.len() - 1].clone()
+    }
+    if !a.go_past(true) { a.go_tab(next) }
+}
+
+/// Opens the tab that was closed last where it was.
+fn App.reopen_tab(mut a: App) -> bool {
+    while !a.tabs.closed.is_empty() {
+        let c = a.tabs.closed.pop() ?? return false
+        if a.tabs.list.contains(c.sid) { continue }
+        a.add_tab(c.sid, c.title)
+        a.move_tab(c.sid, c.at)
+        a.go_tab(c.sid)
+        return true
+    }
+    false
+}
+
+fn App.move_tab(mut a: App, sid: str, to: u64) {
+    let from = a.tabs.list.find_index({ s => s == sid }) ?? return
+    let at = std.num.min(to, a.tabs.list.len() - 1)
+    if at == from { return }
+    let s = std.Vec.remove(mut a.tabs.list, from) ?? return
+    a.tabs.list.insert(at, s) ?? ()
+    a.tabs.changed = true
+}
+
+// --- Keys and commands ---
+
+fn App.tabs_ready(a: App, id: str) -> bool {
+    if !a.tabs.on { return false }
+    match id {
+        "session.tab.close" => !a.tabs.list.is_empty(),
+        "session.tab.reopen" => !a.tabs.closed.is_empty(),
+        "session.tab.history.back" | "session.tab.history.forward" => a.past_tab(id == "session.tab.history.back").is_some(),
+        _ => true,
+    }
+}
+
+fn App.tabs_run(mut a: App, id: str) -> Option<tui.Action> {
+    match id {
+        "session.tab.close" => a.close_tab(a.tabs.now.clone()),
+        "session.tab.reopen" => { let _ = a.reopen_tab() },
+        "session.tab.history.back" | "session.tab.history.forward" => { let _ = a.go_past(id == "session.tab.history.back") },
+        "session.tab.next" | "session.tab.previous" => { let _ = a.turn_tab(id == "session.tab.previous", false) },
+        "session.tab.next_unread" | "session.tab.previous_unread" => { let _ = a.turn_tab(id == "session.tab.previous_unread", true) },
+        _ => if id.starts_with(SELECT_TAB) { a.pick_tab((std.num.parse_u64(id[SELECT_TAB.len()..]) ?? return .None) - 1) } else { return .None },
+    }
+    .Some(.Redraw)
+}
+
+priv const SELECT_TAB: str = "session.tab.select."
+
+/// Goes to tab `i`.
+fn App.pick_tab(mut a: App, i: u64) {
+    if i < a.tabs.list.len() { a.go_tab(a.tabs.list[i].clone()) }
+}
+
+/// A click on a tab: `Msg.Tab`. Nothing stands for the plus sign.
+fn App.tab_clicked(mut a: App, sid: str) {
+    a.tabs.held = sid.clone()
+    if sid != a.tabs.now || sid.is_empty() { a.go_tab(sid) }
+}
+
+/// The mouse where nothing takes a click: dragging a tab along, and closing one with the middle button.
+fn App.on_tab_mouse(mut a: App, kind: u8, button: u8, col: u64, row: u64) -> bool {
+    if kind == terminal.MOUSE_RELEASE { a.tabs.held = ""; return false }
+    if a.tabs.strip.widths.is_empty() || a.menu != .None { return false }
+    if kind == terminal.MOUSE_DRAG && !a.tabs.held.is_empty() {
+        a.move_tab(a.tabs.held.clone(), std.num.min(a.tabs.strip.at(col), a.tabs.list.len() - 1))
+        return true
+    }
+    if kind != terminal.MOUSE_PRESS || button != 1 || row > 0 { return false }
+    let i = a.tabs.strip.at(col)
+    a.close_tab(if i < a.tabs.list.len() { a.tabs.list[i].clone() } else { "" })
+    true
+}
+
+// --- How they look ---
+
+/// What a tab says about its session.
+@derive(Copy, Eq, Show)
+pub enum TabState { Idle, Busy, Waiting, Asking, Finished, Failed }
+
+/// What goes on in a tab: in its session, or in a subagent of it.
+fn App.tab_state(a: App, sid: str) -> TabState {
+    let open = !sid.is_empty() && sid == a.tabs.now
+    if open { match a.front() { .Ask { .. } => return .Waiting, .Form { .. } => return .Asking, .Prompt => {} } }
+    for k in a.chat.asks { if a.top_of(k.sid) == sid { return .Waiting } }
+    for f in a.chat.forms { if a.top_of(f.sid) == sid { return .Asking } }
+    let busy = open && a.busy()
+    let news: News = .Nothing
+    for k in a.book.list {
+        if k.sid != sid && (k.parent.is_empty() || a.top_of(k.sid) != sid) { continue }
+        if k.waiting > 0 && !open { return if k.asking { .Asking } else { .Waiting } }
+        if k.busy { busy = true }
+        if k.sid == sid && !open { news = k.news }
+    }
+    if busy { return .Busy }
+    match news { .Nothing => .Idle, .Finished => .Finished, .Failed => .Failed }
+}
+
+/// Where the tabs are: how wide each one on the screen is, the first of them, and how many are left out
+/// on either side.
+@derive(Eq, Show)
+pub struct Strip {
+    pub from: u64 = 0
+    pub widths: Vec<u64> = []
+    pub before: u64 = 0
+    pub after: u64 = 0
+}
+
+priv const TAB_WIDTH: u64 = 22
+priv const TAB_MOST: u64 = 32
+priv const TAB_LEAST: u64 = 8
+/// The plus sign at the end.
+priv const PLUS_WIDTH: u64 = 3
+
+/// Columns for the number of tabs that are left out on a side, with its arrow.
+priv fn more_width(n: u64) -> u64 { if n == 0 { 0 } else { "$n".len() + 2 } }
+
+/// Lays `n` tabs out in `room` columns so that `open` is among them, starting from `from` when that works.
+/// The same as `adaptiveSessionTabLayout` in OpenCode.
+fn lay_tabs(n: u64, open: Option<u64>, room: u64, from: u64) -> Strip {
+    if n == 0 { return Strip {} }
+    let count = tabs_fit(n, open, room)
+    let start = from
+    for tries in 0..4 {
+        start = std.num.min(start, n - count)
+        if open is .Some(at) { if at < start { start = at } else if at >= start + count { start = at + 1 - count } }
+        let marks = more_width(start) + more_width(n - start - count)
+        let next = tabs_fit(n, open, room - std.num.min(room, marks))
+        if next == count || tries == 3 { break }
+        count = next
+    }
+    let marks = more_width(start) + more_width(n - start - count)
+    let wide = std.num.max(room - std.num.min(room, marks), 1)
+    let out = Strip { from: start, before: start, after: n - start - count }
+    let roomy = wide >= TAB_WIDTH * count
+    if roomy || open.is_none() {
+        let total = if roomy { std.num.min(wide, TAB_MOST * count) } else { wide }
+        for i in 0..count { out.widths.push(total / count + (if i < total % count { 1 } else { 0 })) }
+        return out
+    }
+    let other = if count == 1 { 0 } else { std.num.clamp((wide - std.num.min(TAB_WIDTH, wide)) / (count - 1), TAB_LEAST, TAB_WIDTH) }
+    for i in start..start + count { out.widths.push(if open == .Some(i) { wide - std.num.min(wide, other * (count - 1)) } else { other }) }
+    out
+}
+
+/// How many tabs fit when all but the open one are as narrow as they can be.
+priv fn tabs_fit(n: u64, open: Option<u64>, room: u64) -> u64 {
+    let fit = if open.is_none() { room / TAB_LEAST } else { 1 + (room - std.num.min(room, TAB_WIDTH)) / TAB_LEAST }
+    std.num.clamp(fit, 1, n)
+}
+
+/// The tab at a column of the screen, counted from the first of all.
+priv fn Strip.at(s: Strip, col: u64) -> u64 {
+    let edge = more_width(s.before)
+    for i in 0..s.widths.len() {
+        edge += s.widths[i]
+        if col < edge { return s.from + i }
+    }
+    s.from + s.widths.len()
+}
+
+/// Rows the strip of tabs takes at the top of a screen this big. 0 without tabs. Lays the strip out.
+fn App.tab_rows(mut a: App, cols: u64, rows: u64) -> u64 {
+    if a.tabs.rail.cols > 0 { a.tabs.strip = Strip {}; return 0 }
+    let n = a.tabs.list.len()
+    // As in OpenCode one is enough.
+    if n == 0 || cols < 32 || rows < 12 { a.tabs.strip = Strip {}; return 0 }
+    // A new session has a tab of its own at the end, in the place of the plus sign.
+    let fresh = a.tabs.now.is_empty()
+    let open: Option<u64> = if fresh { .Some(n) } else { a.tabs.list.find_index({ s => s == a.tabs.now }) }
+    let room = cols - (if fresh { 0 } else { PLUS_WIDTH })
+    a.tabs.strip = lay_tabs(if fresh { n + 1 } else { n }, open, room, a.tabs.strip.from)
+    1
+}
+
+fn App.draw_tabs(a: App, wide: u64, mut v: tui.View<Msg>) {
+    let s = a.tabs.strip
+    let total = a.tabs.list.len() + (if a.tabs.now.is_empty() { 1 } else { 0 })
+    let digits = std.num.max("$total".len(), 2)
+    v.row(tui.Box { width: cells(wide), height: .Fixed { cells: 1 }, clip: true }) { mut v =>
+        if s.before > 0 { v.text("‹${s.before} ", .{ foreground: a.colors.ink(.Muted) }) }
+        for i in 0..s.widths.len() {
+            let at = s.from + i
+            let sid = if at < a.tabs.list.len() { a.tabs.list[at].clone() } else { "" }
+            draw_tab(a, sid, at, s.widths[i], digits, mut v)
+        }
+        if s.after > 0 { v.text(" ${s.after}›", .{ foreground: a.colors.ink(.Muted) }) }
+        if !a.tabs.now.is_empty() {
+            v.box_keyed("tab+", tui.Box { width: cells(PLUS_WIDTH), height: .Fixed { cells: 1 }, hover_background: a.colors.raised }) { mut v =>
+                v.on_click(.Tab { sid: "" })
+                v.text(" + ", .{ foreground: a.colors.ink(.Muted) })
+            }
+        }
+    }
+}
+
+/// The sign or the number of a tab, and its colour.
+fn App.tab_mark(a: App, sid: str, at: u64) -> (str, Ink) {
+    let (on, state) = (sid == a.tabs.now, a.tab_state(sid))
+    let mark = if sid.is_empty() { "+" } else if a.tabs.numbers { "${at + 1}" } else {
+        match state { .Idle => "", .Busy => if on { spinner(a).clone() } else { SPINNER[0].clone() }, .Waiting => "!", .Asking => "?", .Finished | .Failed => "•" }
+    }
+    (mark, match state { .Waiting | .Asking => .Warn, .Failed => .Error, .Busy | .Finished => .Primary, .Idle => if on { .Base } else { .Muted } })
+}
+
+fn App.tab_title(a: App, sid: str) -> str {
+    let title = if a.book.find(sid) is .Some(i) { a.book.list[i].title.clone() } else { NEW_TAB }
+    if sid == a.tabs.now && !sid.is_empty() && !a.chat.title.is_empty() && sid == a.chat.sid { title = a.chat.title.clone() }
+    tidy(if title.is_empty() { NEW_TAB } else { title })
+}
+
+/// One tab: its mark or number, and as much of the title as fits.
+priv fn draw_tab(a: App, sid: str, at: u64, wide: u64, digits: u64, mut v: tui.View<Msg>) {
+    let on = sid == a.tabs.now
+    let (mark, ink) = a.tab_mark(sid, at)
+    v.row_keyed("tab$sid", tui.Box { width: cells(wide), height: .Fixed { cells: 1 }, background: if on { a.colors.raised } else { a.colors.page }, hover_background: a.colors.raised, clip: true }) { mut v =>
+        v.on_click(.Tab { sid: sid.clone() })
+        v.text("${std.text.repeat(" ", digits - std.num.min(digits, width_of(mark)))}$mark ", .{ foreground: a.colors.ink(ink), bold: on })
+        let room = wide - std.num.min(wide, digits + 2)
+        v.text(fit(a.tab_title(sid), room), .{ foreground: a.colors.ink(if on { .Base } else { .Muted }), bold: on, width: cells(room) })
+    }
+}
+
+// --- Keeping them ---
+
+/// Takes in what `cli.json` says about tabs, and the tabs that were open here the last time.
+fn App.read_tabs(mut a: App, env: std.sys.EnvMap) needs { std.sys.Fs } {
+    let mode = a.options.tabs_mode.clone()
+    a.tabs.shared = a.options.tabs_scope == "global"
+    // Some programs that show terminals have tabs of their own, and say so in these two.
+    a.tabs.on = mode == "on" || (mode != "off" && env.get("HERDR_ENV") != .Some("1") && (env.get("HC_TERMINAL_ID") ?? "").is_empty())
+    if !a.tabs.on || a.looks.data.is_empty() { return }
+    // OpenCode's server has other sessions than the engine in this program.
+    a.tabs.file = if a.own.is_some() { "tabs.jsonl" } else { "tabs-opencode.jsonl" }
+    for t in kept_tabs(engine.read_small("${a.looks.data}/${a.tabs.file}") ?? "", a.tab_place()) { a.add_tab(t.0, t.1) }
+    a.tabs.saved = !a.tabs.list.is_empty()
+    a.tabs.changed = false
+}
+
+/// What the tabs belong to: the directory, unless all share the same.
+fn App.tab_place(a: App) -> str { if a.tabs.shared { "" } else { a.launched.clone() } }
+
+/// The tabs of one place, as session and title. The file has a line for each.
+priv fn kept_tabs(text: str, place: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let key = "{\"directory\":${quote(place)},"
+    for line in text.split("\n") {
+        if !line.starts_with(key) { continue }
+        let v = std.json.Value.parse(line) ?? continue
+        let .Some(list) = v.get_view("tabs") else { continue }
+        for i in 0..list.len() { if list.at_view(i) is .Some(t) { if !text_at(t, "sessionID").is_empty() { out.push((text_at(t, "sessionID"), text_at(t, "title"))) } } }
+    }
+    out
+}
+
+/// The file with the tabs of one place changed. Fewer than two are not worth a line.
+priv fn with_tabs(text: str, place: str, tabs: Vec<(str, str)>) -> str {
+    let key = "{\"directory\":${quote(place)},"
+    let lines = [l.clone() for l in text.split("\n") if !l.is_empty() && !l.starts_with(key)]
+    // Directories come and go. Those used longest ago are at the top.
+    if lines.len() >= MOST_PLACES { lines = lines.slice(lines.len() + 1 - MOST_PLACES, lines.len()) }
+    if tabs.len() > 1 { lines.push("$key\"tabs\":[${std.text.join(["{\"sessionID\":${quote(t.0)},\"title\":${quote(t.1)}}" for t in tabs], ",")}]}") }
+    if lines.is_empty() { "" } else { "${std.text.join(lines, "\n")}\n" }
+}
+
+/// Saves the tabs when they changed. Another window may have opened some in the meantime.
+fn App.tend_tabs(mut a: App) needs { std.sys.Fs } {
+    a.tend_rail()
+    if !a.tabs.changed { return }
+    a.tabs.changed = false
+    if a.tabs.file.is_empty() || (a.tabs.list.len() < 2 && !a.tabs.saved) { return }
+    let old = engine.read_small("${a.looks.data}/${a.tabs.file}") ?? ""
+    let all: Vec<(str, str)> = []
+    for sid in a.tabs.list { if a.book.find(sid) is .Some(i) { all.push((sid.clone(), a.book.list[i].title.clone())) } }
+    for t in kept_tabs(old, a.tab_place()) { if !a.tabs.list.contains(t.0) && !a.tabs.gone.contains(t.0) { all.push((t.0.clone(), t.1.clone())) } }
+    a.tabs.saved = all.len() > 1
+    let new = with_tabs(old, a.tab_place(), all)
+    if new != old { engine.write_private("${a.looks.data}/${a.tabs.file}", std.bytes.of_str(new)) ?? () }
+}
+
+// --- What the engine says about them ---
+
+/// Asks how the sessions in the other tabs are: their titles, and whether they are still there.
+fn App.ask_tabs(mut a: App) { for sid in a.tabs.list.clone() { if sid != a.chat.sid { a.ask(.Tab, .Get, "/api/session/$sid", "", sid.clone()) } } }
+
+fn App.tab_told(mut a: App, status: u16, body: str, sid: str) {
+    // Its tab may be closed by now. Only a session that is not there any more loses it.
+    let i = a.book.find(sid) ?? return
+    if status == 404 { a.book.forget(sid); a.follow_tabs(); return }
+    let v = std.json.Value.parse(body) ?? return
+    let .Some(d) = v.get_view("data") else { return }
+    if text_at(d, "id") != sid || !a.tabs.list.contains(sid) { return }
+    a.book.list[i].parent = text_at(d, "parentID")
+    a.book.list[i].agent = text_at(d, "agent")
+    if d.get_view("location") is .Some(l) { a.book.list[i].dir = text_at(l, "directory"); a.book.list[i].about = "" }
+    if d.get_view("time") is .Some(t) { a.book.list[i].busy = num_at(t, "busy") > num_at(t, "idle") }
+    a.add_tab(sid, text_at(d, "title"))
+}

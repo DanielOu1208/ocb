@@ -1,0 +1,425 @@
+namespace engine
+
+// A stage to try the agent on: scripted models, tools and sessions in place of the real ones, and
+// a person who sends calls and watches the events.
+
+/// What a scripted model does with one call.
+pub enum StageAct {
+    Say { delta: Delta }
+    Break { error: ModelError }
+    /// Says nothing more until it is stopped.
+    Hang
+    /// Says nothing more until the test puts `what` among `Stage.open`.
+    Until { what: str }
+}
+
+pub struct StageTool {
+    pub name: str
+    pub gate: Gate = Gate {}
+    pub text: str = "done"
+    pub failed: bool = false
+    pub metadata: str = "{}"
+    pub takes_ms: u64 = 0
+    pub hangs: bool = false
+}
+
+pub struct Stage {
+    /// What the model does, call after call. Titles are answered apart.
+    pub replies: Vec<Vec<StageAct>> = []
+    /// The same for models by name, for sessions that work side by side.
+    pub scripts: Vec<(str, Vec<Vec<StageAct>>)> = []
+    pub open: Vec<str> = []
+    pub title: str = "A title"
+    pub tools: Vec<StageTool> = []
+    /// Whether `shell` starts real commands.
+    pub commands: bool = false
+    pub models: Vec<ModelInfo> = [ModelInfo { id: "m1", provider: "acme", name: "Acme One", context: 100_000, output: 100 }]
+    pub models_take_ms: u64 = 0
+    pub key: str = "sk-made-up-0123456789"
+    /// Fails every save once this many have worked.
+    pub saves_left: u64 = 1_000_000
+    pub saves_take_ms: u64 = 0
+    pub loads_take_ms: u64 = 0
+    /// How long a queued prompt takes from being on disk to being reported as saved.
+    pub queueing_takes_ms: u64 = 0
+    // What happened.
+    pub asked: Vec<ModelCall> = []
+    pub titled: Vec<ModelCall> = []
+    pub log: Vec<str> = []
+    /// The model named last in each conversation that was turned into turns.
+    pub meant_for: Vec<str> = []
+    pub sessions: Vec<Session> = []
+    pub queued: Vec<(str, Queued)> = []
+    pub ids: u64 = 1_000_000
+}
+
+pub fn Stage.saved(s: Stage, sid: str) -> Vec<Saved> {
+    for x in s.sessions { if x.info.id == sid { return x.messages.clone() } }
+    []
+}
+
+priv fn stage_spend(mut s: Stage) fails { std.sys.IoError } {
+    if s.saves_left == 0 { fail std.sys.io(.Other { code: 28 }, "/data") }
+    s.saves_left -= 1
+}
+
+priv fn stage_text(m: Saved) -> Vec<Turn> {
+    if m.kind != .Assistant && m.text.is_empty() { return [] }
+    if m.kind != .Assistant {
+        let told: Vec<Block> = [.Text { text: m.text.clone() }]
+        for p in m.pieces { if p is .Text { text } { told.push(.Text { text: text.clone() }) } }
+        return [Turn { who: .User, blocks: told }]
+    }
+    let said: Vec<Block> = []
+    let results: Vec<Block> = []
+    for p in m.pieces {
+        match p {
+            .Text { text } => said.push(.Text { text: text.clone() }),
+            .Thought { text, signature } => said.push(.Thought { text: text.clone(), signature: signature.clone() }),
+            .Tool { id, name, args, state, text, error, .. } => {
+                said.push(.Call { id: id.clone(), name: name.clone(), args: args.clone() })
+                results.push(.Result { id: id.clone(), text: if state == .Failed { error.clone() } else { text.clone() }, failed: state == .Failed })
+            },
+        }
+    }
+    let out: Vec<Turn> = []
+    if !said.is_empty() { out.push(Turn { who: .Model, blocks: said }) }
+    if !results.is_empty() { out.push(Turn { who: .User, blocks: results }) }
+    out
+}
+
+/// Lets a test look at the stage, and change it, while the agent works.
+pub shareable service Curtain { fn open(look: (mut Stage) -> ()); }
+
+pub layer Parts.Staged(move first: Stage): Parts, Curtain needs { std.sys.Clock } {
+    let stage: std.sync.Mutex<Stage> = std.sync.Mutex.new(move first)
+    fn open(look: (mut Stage) -> ()) { stage.with { mut s => look(mut s) } }
+    fn stream(p: Provider, call: ModelCall, stop: std.sync.Atomic<bool>, on: (Delta) -> ()) fails { ModelError } {
+        let acts: Vec<StageAct> = stage.with { mut s =>
+            if call.system == TITLE_SYSTEM {
+                s.titled.push(call.clone())
+                return [.Say { delta: .Text { text: s.title.clone() } }]
+            }
+            s.asked.push(call.clone())
+            for x in mut s.scripts { if x.0 == call.model && !x.1.is_empty() { return std.Vec.remove(mut x.1, 0) ?? [] } }
+            if s.replies.is_empty() { return [.Say { delta: .Text { text: "ok" } }, .Say { delta: .Finish { reason: .Stop } }] }
+            std.Vec.remove(mut s.replies, 0) ?? []
+        }
+        for a in acts {
+            match a {
+                .Say { delta } => on(delta),
+                .Break { error } => fail error.clone(),
+                .Until { what } => while !raised(stop) && !stage.with({ mut s => s.open.contains(what) }) { std.sys.Clock.sleep(std.time.millis(2)) },
+                .Hang => while !raised(stop) { std.sys.Clock.sleep(std.time.millis(5)) },
+            }
+        }
+    }
+    fn providers(env: std.sys.EnvMap, auth_file: str) -> Vec<Provider> {
+        let key = stage.with { mut s => s.key.clone() }
+        [
+            Provider { id: "acme", name: "Acme", base: "http://127.0.0.1:1/v1", wire: .OpenAi, env: ["ACME_KEY"], key },
+            Provider { id: "other", name: "Other", base: "http://127.0.0.1:1/v1", wire: .Anthropic, env: ["OTHER_KEY"] },
+        ]
+    }
+    fn save_key(auth_file: str, provider: str, key: str) fails { std.sys.IoError } {
+        stage.with { mut s =>
+            stage_spend(mut s)?
+            if provider == "acme" { s.key = key.clone() }
+        }
+    }
+    fn refuses(p: Provider, stop: std.sync.Atomic<bool>) -> bool { p.key == "wrong" }
+    fn models(p: Provider, data: str, stop: std.sync.Atomic<bool>) -> Vec<ModelInfo> {
+        let ms = stage.with { mut s => s.models_take_ms }
+        let until = std.sys.Clock.now() + ms * 1_000_000
+        while std.sys.Clock.now() < until && !raised(stop) { std.sys.Clock.sleep(std.time.millis(5)) }
+        stage.with { mut s => s.models.clone() }
+    }
+    fn specs() -> Vec<ToolSpec> {
+        stage.with { mut s => [ToolSpec { name: t.name.clone(), about: "", schema: "{}" } for t in s.tools] }
+    }
+    fn gate(name: str, args: std.json.Value, place: Place) -> Gate {
+        if name == SHELL && stage.with({ mut s => s.commands }) { return Gate { paths: ["${place.root}/${ocb.text_at(args, "workdir")}"] } }
+        stage.with { mut s =>
+            for t in s.tools { if t.name == name { return t.gate.clone() } }
+            Gate {}
+        }
+    }
+    fn run(name: str, args: std.json.Value, place: Place, given: Gate, stop: std.sync.Atomic<bool>, progress: (str) -> ()) -> Outcome {
+        let tag = "$name ${args.encode()}"
+        let found = stage.with { mut s =>
+            s.log.push("start $tag")
+            for t in s.tools { if t.name == name { return t.clone() } }
+            StageTool { name: name.clone(), text: "Unknown tool: $name", failed: true }
+        }
+        progress("half of $name")
+        let until = std.sys.Clock.now() + found.takes_ms * 1_000_000
+        while (found.hangs || std.sys.Clock.now() < until) && !raised(stop) { std.sys.Clock.sleep(std.time.millis(2)) }
+        let stopped = found.hangs
+        stage.with { mut s => s.log.push("end $tag") }
+        Outcome { text: if stopped { "stopped" } else { found.text.clone() }, failed: found.failed || stopped, metadata: found.metadata.clone() }
+    }
+    fn runs_commands() -> bool { stage.with { mut s => s.commands } }
+    fn new_id(prefix: str) -> str {
+        stage.with { mut s =>
+            s.ids += 1
+            "${prefix}_${s.ids}"
+        }
+    }
+    fn save_info(data: str, info: SessionInfo) fails { std.sys.IoError } {
+        stage.with { mut s =>
+            stage_spend(mut s)?
+            for x in mut s.sessions {
+                if x.info.id == info.id {
+                    x.info = info.clone()
+                    return
+                }
+            }
+            s.sessions.push(Session { info: info.clone(), messages: [] })
+        }
+    }
+    fn save_message(data: str, sid: str, m: Saved) fails { std.sys.IoError } {
+        std.sys.Clock.sleep(std.time.millis(stage.with({ mut s => s.saves_take_ms }).to_i64()))
+        stage.with { mut s =>
+            stage_spend(mut s)?
+            s.queued.retain({ q => q.1.prompt.id != m.id })
+            for x in mut s.sessions {
+                if x.info.id != sid { continue }
+                for old in mut x.messages {
+                    if old.id == m.id {
+                        old = m.clone()
+                        return
+                    }
+                }
+                x.messages.push(m.clone())
+                return
+            }
+            fail std.sys.io(.NotFound, sid)
+        }
+    }
+    fn edit_info(data: str, sid: str, e: Edit, now: u64) -> Option<SessionInfo> fails { std.sys.IoError } {
+        stage.with { mut s =>
+            stage_spend(mut s)?
+            for x in mut s.sessions {
+                if x.info.id != sid { continue }
+                e.apply(mut x.info, now)
+                return .Some(x.info.clone())
+            }
+            .None
+        }
+    }
+    fn save_queued(data: str, sid: str, q: Queued) fails { std.sys.IoError } {
+        stage.with { mut s =>
+            stage_spend(mut s)?
+            for x in s.sessions {
+                if x.info.id == sid {
+                    s.queued.push((sid.clone(), q.clone()))
+                    return
+                }
+            }
+            fail std.sys.io(.NotFound, sid)
+        }
+        std.sys.Clock.sleep(std.time.millis(stage.with({ mut s => s.queueing_takes_ms }).to_i64()))
+    }
+    fn queued(data: str, sid: str) -> Vec<Queued> { stage.with { mut s => [q.1.clone() for q in s.queued if q.0 == sid] } }
+    fn cut(data: str, sid: str, from: str) fails { std.sys.IoError } {
+        stage.with { mut s =>
+            stage_spend(mut s)?
+            let k = s.sessions.find_index({ x => x.info.id == sid }) ?? return
+            let i = s.sessions[k].messages.find_index({ m => m.id == from }) ?? return
+            s.sessions[k].messages.truncate(i)
+        }
+    }
+    fn delete(data: str, sid: str) fails { std.sys.IoError } {
+        stage.with { mut s =>
+            stage_spend(mut s)?
+            s.sessions.retain({ x => x.info.id != sid })
+        }
+    }
+    fn load(data: str, sid: str) -> Option<Session> {
+        std.sys.Clock.sleep(std.time.millis(stage.with({ mut s => s.loads_take_ms }).to_i64()))
+        stage.with { mut s =>
+            for x in s.sessions { if x.info.id == sid { return .Some(x.clone()) } }
+            .None
+        }
+    }
+    fn list(data: str, directory: str, limit: u64) -> Vec<SessionInfo> {
+        stage.with { mut s => [x.info.clone() for x in s.sessions if directory.is_empty() || x.info.directory == directory] }
+    }
+    fn info(data: str, sid: str) -> Option<SessionInfo> { std.sys.Clock.sleep(std.time.millis(stage.with({ mut s => s.loads_take_ms }).to_i64())); stage.with { mut s => { for x in s.sessions { if x.info.id == sid { return .Some(x.info.clone()) } }; .None } } }
+    fn totals(data: str, sid: str) -> Option<(SessionInfo, Used)> {
+        std.sys.Clock.sleep(std.time.millis(stage.with({ mut s => s.loads_take_ms }).to_i64()))
+        stage.with { mut s =>
+            for x in s.sessions {
+                if x.info.id != sid { continue }
+                let sum = Used {}
+                for m in x.messages { sum = sum.plus(m.tokens, m.cost) }
+                return .Some((x.info.clone(), sum))
+            }
+            .None
+        }
+    }
+    fn page(data: str, sid: str, newest_first: bool, limit: u64, _after: str, _live: bool) -> str {
+        std.sys.Clock.sleep(std.time.millis(stage.with({ mut s => s.loads_take_ms }).to_i64()))
+        let ids: Vec<str> = []
+        stage.with { mut s => for x in s.sessions { if x.info.id == sid { for m in x.messages { ids.push("{\"id\":${ocb.quote(m.id)}}") } } } }
+        if newest_first { ids.reverse() }
+        "{\"data\":[${std.text.join(ids, ",")}],\"cursor\":{}}"
+    }
+    fn turns(messages: Vec<Saved>) -> Vec<Turn> {
+        let out: Vec<Turn> = []
+        stage.with { mut s => s.meant_for.push(messages[messages.len() - 1].model.clone()) }
+        for m in messages {
+            if m.kind == .Compaction { out.clear() }
+            for t in stage_text(m) { out.push(t.clone()) }
+        }
+        out
+    }
+}
+
+// --- The person ---
+
+pub struct Person {
+    pub calls: view std.sync.Channel<Call>
+    pub out: view std.sync.Channel<Out>
+    pub number: u64 = 0
+    /// Every event so far, and how many `next_event` has looked at.
+    pub events: Vec<std.json.Value> = []
+    pub at: u64 = 0
+    /// Everything received, to look for what must not be there.
+    pub heard: str = ""
+}
+
+priv const STAGE_WAIT_NS: u64 = 5_000_000_000
+
+/// Reads one thing the engine said. `.None` after five seconds of silence.
+pub fn Person.read(mut p: Person) -> Option<(u64, u16, str)> {
+    let .Ok(o) = p.out.recv_timeout(STAGE_WAIT_NS) else { return .None }
+    match o {
+        .Reply { number, status, body } => {
+            p.heard.push(body)
+            .Some((number, status, body.clone()))
+        },
+        .Event { json } => {
+            p.heard.push(json)
+            p.events.push(std.json.Value.parse(json) ?? std.json.Value.Null)
+            .Some((0, 0, ""))
+        },
+    }
+}
+
+/// Sends a call and waits for its answer.
+pub fn Person.ask(mut p: Person, method: str, path: str, body: str) -> (u16, str) {
+    p.number += 1
+    let _ = p.calls.send(Call { number: p.number, method: method.clone(), path: path.clone(), body: body.clone() })
+    while p.read() is .Some(said) { if said.0 == p.number { return (said.1, said.2.clone()) } }
+    (0, "no answer")
+}
+
+pub fn Person.get(mut p: Person, path: str) -> std.json.Value { std.json.Value.parse(p.ask("GET", path, "").1) ?? std.json.Value.Null }
+pub fn Person.post(mut p: Person, path: str, body: str) -> (u16, str) { p.ask("POST", path, body) }
+
+/// Waits for the next event of this kind and gives its data. `Null` when none comes.
+pub fn Person.sees(mut p: Person, kind: str) -> std.json.Value {
+    while true {
+        while p.at < p.events.len() {
+            p.at += 1
+            if ocb.text_at(p.events[p.at - 1], "type") == kind { return p.events[p.at - 1].get("data") ?? std.json.Value.Null }
+        }
+        if p.read().is_none() { return .Null }
+    }
+    .Null
+}
+
+pub fn Person.kinds(p: Person) -> Vec<str> { [ocb.text_at(e, "type") for e in p.events] }
+pub fn Person.count(p: Person, kind: str) -> u64 {
+    let n: u64 = 0
+    for k in p.kinds() { if k == kind { n += 1 } }
+    n
+}
+
+/// A text two levels down.
+pub fn under(v: std.json.Value, first: str, second: str) -> str { if v.get_view(first) is .Some(x) { ocb.text_at(x, second) } else { "" } }
+
+/// Starts a session and gives its ID.
+pub fn Person.starts(mut p: Person, agent: str) -> str {
+    let (_, body) = p.post("/api/session", "{\"agent\":\"$agent\"}")
+    let v = std.json.Value.parse(body) ?? return ""
+    if v.get_view("data") is .Some(d) { ocb.text_at(d, "id") } else { "" }
+}
+
+pub fn Person.says(mut p: Person, sid: str, text: str) { let _ = p.post("/api/session/$sid/prompt", "{\"text\":${ocb.quote(text)}}") }
+
+/// Starts a session, prompts it and waits until it is done.
+pub fn Person.does(mut p: Person, text: str) -> str {
+    let sid = p.starts("build")
+    p.says(sid, text)
+    let _ = p.sees("session.execution.succeeded")
+    sid
+}
+
+pub fn stage_setup(dir: str, auto: bool) -> Setup {
+    Setup { place: Place { root: dir.clone(), home: "$dir/home", data: "$dir/data" }, env: std.sys.EnvMap.empty(), auth_file: "$dir/auth.json", auto }
+}
+
+/// The same with rules that ask, written as in the settings: `{"shell":"ask"}`.
+pub fn Setup.asking(s: Setup, permission: str) -> Setup {
+    Setup { env: std.sys.EnvMap.from([("OPENCODE_CONFIG_CONTENT", "{\"permission\":$permission}")]) ?? std.sys.EnvMap.empty(), place: s.place.clone(), auth_file: s.auth_file.clone(), auto: s.auto }
+}
+
+/// Runs the engine while `act` plays the person, then closes it.
+@inline
+pub fn perform(setup: Setup, act: (mut Person) -> ()) needs { Io, Parts } {
+    let calls = std.sync.Channel.new<Call>(64)
+    defer std.sync.Channel.release(move calls)
+    let out = std.sync.Channel.new<Out>(0)
+    defer std.sync.Channel.release(move out)
+    scope {
+        let engine = fork { serve(setup, Pace { first_ms: 10, most_ms: 40 }, calls, out) }
+        let p = Person { calls, out }
+        act(mut p)
+        std.sync.Channel.close(calls)
+        std.tasks.Task.join_ok(move engine)
+    }
+}
+
+pub fn say(text: str) -> StageAct { .Say { delta: .Text { text: text.clone() } } }
+pub fn done(reason: Finish) -> StageAct { .Say { delta: .Finish { reason } } }
+pub fn used(input: u64, output: u64) -> StageAct { .Say { delta: .Usage { tokens: Tokens { input, output } } } }
+
+/// A reply that calls tools, given as name and arguments.
+pub fn calling(calls: Vec<(str, str)>) -> Vec<StageAct> {
+    let out: Vec<StageAct> = []
+    for i in 0..calls.len() {
+        out.push(.Say { delta: .CallStart { id: "call_$i", name: calls[i].0.clone() } })
+        out.push(.Say { delta: .CallArgs { id: "call_$i", json: calls[i].1.clone() } })
+    }
+    out.push(done(.ToolCalls))
+    out
+}
+
+/// A session's messages as they were saved.
+pub fn saved(sid: str) -> Vec<Saved> needs { Curtain } {
+    let out: Vec<Saved> = []
+    Curtain.open { mut s => { out = s.saved(sid) } }
+    out
+}
+
+/// Gives a session a report, which its model answers: now when the session is idle, or else with its
+/// next step. False when the session is gone or the engine is closing.
+pub fn Hub.report(h: Hub, sid: str, text: str, about: str) -> bool needs { Io, Parts } {
+    let .Some(info) = h.info(sid) else { return false }
+    let said = Saved { id: Parts.new_id("msg"), kind: .Report, text: text.clone(), about: about.clone(), created: now_ms() }
+    let todo: Vec<Job> = []
+    let kept = try h.take_in(info, said, false, mut todo)
+    let started = true
+    for j in todo { started = h.later(j.clone()) && started }
+    kept.is_ok() && started
+}
+
+/// Lets real time pass, for tests of what programs outside do with it: nothing tells when a process has not done
+/// something. `over` ends it before that.
+pub fn time_passes(ms: u64, over: () -> bool) needs { std.sys.Clock } {
+    let bell = std.sync.Semaphore.new(0)
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while !over() && std.sys.Clock.now() < until { let _ = bell.acquire_timeout(1, std.time.millis(2)) }
+}

@@ -1,0 +1,382 @@
+namespace ocb
+
+// Tabs: which there are, moving between them, how the strip is laid out, and what is kept.
+
+/// The titles of the tabs, with the one on the screen in brackets.
+priv fn strip_of(a: App) -> str {
+    let out: Vec<str> = []
+    for sid in a.tabs.list {
+        let title = if a.book.get(sid) is .Some(k) { k.title.clone() } else { "?" }
+        out.push(if sid == a.tabs.now { "[$title]" } else { title })
+    }
+    if a.tabs.now.is_empty() { out.push("[+]") }
+    std.text.join(out, " ")
+}
+
+/// Goes to a session as the list of sessions does, and gives it a title.
+priv fn go(mut a: App, sid: str, title: str) {
+    a.go_tab(sid)
+    let _ = a.on(.Reply { tag: .Session, status: 200, body: "{\"data\":{\"id\":\"$sid\",\"title\":${quote(title)},\"time\":{\"busy\":1,\"idle\":2}}}", about: sid.clone() })
+}
+
+/// An app with sessions a, b and c in tabs and b on the screen.
+priv fn tabbed() -> App {
+    let a = ready()
+    for (sid, title) in [("ses_a", "A"), ("ses_c", "C"), ("ses_b", "B")] { go(mut a, sid, title) }
+    a.move_tab("ses_b", 1)
+    a.outbox.clear()
+    a
+}
+
+priv fn alt(mut a: App, code: u32, more: u8 = 0) { let _ = press(mut a, code, terminal.MOD_ALT | more) }
+priv fn leader(mut a: App, code: u32) {
+    let _ = press(mut a, 'x', terminal.MOD_CTRL)
+    let _ = press(mut a, code)
+}
+
+test "one session has a tab, too" {
+    let a = ready()
+    let before = screen(mut a, 100, 30)
+    go(mut a, "ses_a", "The first one")
+    let s = screen(mut a, 100, 30)
+    assert a.tab_rows(100, 30) == 1 && s.split("\n")[0].starts_with("   The first one                 +") && s.split("\n")[0].trim_end().ends_with(" +")
+    // Going back to a new session: the home screen is as it was, and nothing was saved.
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    a.go_tab("")
+    let home = screen(mut a, 100, 30)
+    assert strip_of(a) == "The first one [+]" && home.split("\n")[0].contains("+ New session") && home.split("\n").len() == before.split("\n").len()
+    assert with_tabs("", "/p", [("ses_a", "A")]) == ""
+}
+
+test "the second session brings the strip, and a new one has a place in it" {
+    let a = tabbed()
+    assert strip_of(a) == "A [B] C"
+    let s = screen(mut a, 120, 30)
+    let row = s.split("\n")[0].clone()
+    assert row.contains("A") && row.contains("B") && row.contains("C") && row.ends_with(" +") && !s.contains("• B")
+    write(mut a, "/new")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let home = screen(mut a, 120, 30)
+    assert strip_of(a) == "A B C [+]" && home.split("\n")[0].contains("+ New session") && home.contains("Ask anything")
+    // It is not there when there is no room to spare.
+    assert a.tab_rows(120, 11) == 0 && a.tab_rows(30, 40) == 0
+    a.tabs.on = false
+    assert screen(mut a, 120, 30).contains("Ask anything")
+}
+
+test "keys go to the next tab, the one before, and one by its number" {
+    let a = tabbed()
+    alt(mut a, terminal.KEY_DOWN)
+    assert strip_of(a) == "A B [C]"
+    alt(mut a, terminal.KEY_DOWN)
+    assert strip_of(a) == "[A] B C"
+    alt(mut a, terminal.KEY_UP)
+    assert strip_of(a) == "A B [C]"
+    let _ = press(mut a, terminal.KEY_TAB, terminal.MOD_CTRL)
+    assert strip_of(a) == "[A] B C"
+    let _ = press(mut a, terminal.KEY_TAB, terminal.MOD_CTRL | terminal.MOD_SHIFT)
+    assert strip_of(a) == "A B [C]"
+    leader(mut a, '2')
+    assert strip_of(a) == "A [B] C"
+    let _ = press(mut a, '3', terminal.MOD_CTRL)
+    assert strip_of(a) == "A B [C]"
+    // There is no ninth and no tenth, and neither key is typed.
+    leader(mut a, '9')
+    leader(mut a, '0')
+    leader(mut a, 'z')
+    assert strip_of(a) == "A B [C]" && a.input.is_empty()
+    let _ = press(mut a, 'z')
+    assert a.input.text() == "z"
+    // Shift+Tab is still for the agents.
+    let was = a.chat.agent.clone()
+    let _ = press(mut a, terminal.KEY_TAB, terminal.MOD_SHIFT)
+    assert a.chat.agent != was && strip_of(a) == "A B [C]"
+    // From a new session the first one is next, and the last one is before.
+    a.go_tab("")
+    alt(mut a, terminal.KEY_DOWN)
+    assert strip_of(a) == "[A] B C"
+    a.go_tab("")
+    alt(mut a, terminal.KEY_UP)
+    assert strip_of(a) == "A B [C]"
+}
+
+test "ctrl+x waits only so long for the key after it" {
+    let a = tabbed()
+    a.options.leader_ms = 0
+    leader(mut a, '1')
+    assert strip_of(a) == "A [B] C" && a.input.text() == "1"
+}
+
+test "without other tabs the arrows keep what they did" {
+    let a = ready()
+    a.compose.past = [Draft { text: "earlier" }]
+    let _ = a.on_key(terminal.KEY_UP, 0, 0)
+    assert a.input.text() == "earlier"
+    a.input.clear()
+    a.tabs.on = false
+    // What follows the leader is never typed.
+    leader(mut a, 'w')
+    assert a.input.is_empty() && !a.ready("session.tab.close") && !a.ready("session.tab.next")
+}
+
+test "a tab that is closed leaves the last one seen, and can be opened again" {
+    let a = tabbed()
+    // C was seen before B.
+    leader(mut a, 'w')
+    assert strip_of(a) == "A [C]" && a.tabs.closed == [Closed { sid: "ses_b", title: "B", at: 1 }]
+    let _ = press(mut a, 't', terminal.MOD_CTRL | terminal.MOD_SHIFT)
+    assert strip_of(a) == "A [B] C" && a.tabs.closed.is_empty()
+    for _ in 0..3 { leader(mut a, 'w') }
+    assert strip_of(a) == "[+]" && a.chat.sid.is_empty()
+    leader(mut a, 'w')
+    assert strip_of(a) == "[+]"
+    a.show(.Commands)
+    write(mut a, "reopen")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert strip_of(a) == "[A]"
+    a.show(.Commands)
+    write(mut a, "close tab")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert strip_of(a) == "[+]"
+    // Neither has a slash, so they are not in that list.
+    write(mut a, "/")
+    assert !a.items.any({ i => i.key.starts_with("session.tab") })
+    // No more are kept than in OpenCode.
+    for i in 0..40 { a.go_tab("ses_$i"); a.close_tab("ses_$i") }
+    assert a.tabs.closed.len() == 25 && a.tabs.closed[24].sid == "ses_39"
+}
+
+test "a new session is left with what was typed in it, and finds it again" {
+    let a = tabbed()
+    a.go_tab("")
+    write(mut a, "for later")
+    // Closing it goes back to the tab seen last.
+    leader(mut a, 'w')
+    assert strip_of(a) == "A [B] C" && a.input.is_empty()
+    write(mut a, "in b")
+    a.go_tab("")
+    assert a.input.text() == "for later"
+    a.go_tab("ses_b")
+    assert a.input.text() == "in b"
+}
+
+test "a session that asks can be left without answering, and says so" {
+    let a = tabbed()
+    let _ = event(mut a, "permission.asked", "{\"id\":\"p1\",\"sessionID\":\"ses_b\",\"action\":\"shell\",\"resources\":[\"ls\"]}")
+    assert a.tab_state("ses_b") == .Waiting
+    alt(mut a, terminal.KEY_DOWN)
+    assert strip_of(a) == "A B [C]" && a.tab_state("ses_b") == .Waiting && a.outbox.all({ r => r.method == .Get })
+    assert screen(mut a, 120, 30).split("\n")[0].contains("! B")
+    let _ = event(mut a, "form.created", "{\"form\":{\"id\":\"f1\",\"sessionID\":\"ses_a\",\"fields\":[]}}")
+    assert a.tab_state("ses_a") == .Asking && screen(mut a, 120, 30).split("\n")[0].contains("? A")
+    let _ = event(mut a, "permission.replied", "{\"requestID\":\"p1\",\"id\":\"p1\",\"sessionID\":\"ses_b\"}")
+    assert a.tab_state("ses_b") == .Idle
+}
+
+test "a request from before the session was opened is told once it is left" {
+    let a = tabbed()
+    a.chat.asks = [Ask { id: "p0", sid: "ses_b", action: "shell", resources: ["ls"], save: [], patches: [] }]
+    a.go_tab("")
+    assert a.tab_state("ses_b") == .Waiting && a.tab_state("ses_a") == .Idle && a.front() == .Prompt
+    // Also when the requests of another directory took the place of those known here.
+    a.chat.asks.clear()
+    assert a.tab_state("ses_b") == .Waiting
+}
+
+test "tabs show what goes on in them, and alt+shift goes to those with news" {
+    let a = tabbed()
+    let _ = event(mut a, "session.execution.started", "{\"sessionID\":\"ses_a\"}")
+    assert a.tab_state("ses_a") == .Busy && screen(mut a, 120, 30).split("\n")[0].contains("⠋ A")
+    let _ = event(mut a, "session.execution.succeeded", "{\"sessionID\":\"ses_a\"}")
+    let _ = event(mut a, "session.execution.started", "{\"sessionID\":\"ses_c\"}")
+    let _ = event(mut a, "session.execution.failed", "{\"sessionID\":\"ses_c\"}")
+    assert a.tab_state("ses_a") == .Finished && a.tab_state("ses_c") == .Failed && a.tab_state("ses_b") == .Idle
+    assert screen(mut a, 120, 30).split("\n")[0].contains("• A")
+    alt(mut a, terminal.KEY_DOWN, terminal.MOD_SHIFT)
+    assert strip_of(a) == "A B [C]" && a.tab_state("ses_c") == .Idle
+    alt(mut a, terminal.KEY_DOWN, terminal.MOD_SHIFT)
+    assert strip_of(a) == "[A] B C"
+    alt(mut a, terminal.KEY_DOWN, terminal.MOD_SHIFT)
+    assert strip_of(a) == "[A] B C"
+    a.tabs.numbers = true
+    let row = screen(mut a, 120, 30).split("\n")[0].clone()
+    assert row.contains("1 A") && row.contains("2 B") && row.contains("3 C")
+}
+
+test "a subagent belongs to the tab of the session that started it" {
+    let a = tabbed()
+    let _ = event(mut a, "session.created", "{\"sessionID\":\"ses_k\",\"parentID\":\"ses_a\",\"title\":\"Child\"}")
+    let _ = event(mut a, "session.execution.started", "{\"sessionID\":\"ses_k\"}")
+    assert a.tab_state("ses_a") == .Busy
+    a.visit("ses_k")
+    let _ = a.on(.Tick)
+    assert strip_of(a) == "[A] B C" && a.chat.sid == "ses_k"
+    // Its messages carry its own title, which is not that of the tab.
+    let _ = a.on(.Reply { tag: .Session, status: 200, body: "{\"data\":{\"id\":\"ses_k\",\"title\":\"Child\"}}", about: "ses_k" })
+    assert strip_of(a) == "[A] B C"
+}
+
+test "a deleted session loses its tab, and one that was made elsewhere gets none" {
+    let a = tabbed()
+    let _ = event(mut a, "session.deleted", "{\"sessionID\":\"ses_a\"}")
+    assert strip_of(a) == "[B] C"
+    let _ = event(mut a, "session.deleted", "{\"sessionID\":\"ses_b\"}")
+    assert strip_of(a) == "C [+]" && a.told_last() == "This session was deleted"
+    let _ = event(mut a, "session.created", "{\"sessionID\":\"ses_z\",\"title\":\"Elsewhere\"}")
+    assert strip_of(a) == "C [+]"
+}
+
+test "a prompt sent just before leaving still gets its tab" {
+    let a = tabbed()
+    a.go_tab("")
+    write(mut a, "do it")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    a.go_tab("ses_a")
+    let _ = a.on(.Reply { tag: .Created, status: 200, body: r#"{"data":{"id":"ses_n","title":"Made"}}"# })
+    assert strip_of(a) == "[A] B C Made" && a.outbox.any({ r => r.path == "/api/session/ses_n/prompt" })
+}
+
+test "a new connection asks how the other tabs are" {
+    let a = tabbed()
+    let _ = a.on(.Online)
+    let asked = [r.about.clone() for r in a.outbox if r.tag == .Tab]
+    assert asked == ["ses_a", "ses_c"]
+    let _ = a.on(.Reply { tag: .Tab, status: 200, body: r#"{"data":{"id":"ses_a","title":"Better","time":{"busy":9,"idle":2}}}"#, about: "ses_a" })
+    // One that is gone loses its tab. No answer at all says nothing.
+    let _ = a.on(.Reply { tag: .Tab, status: 0, body: "The server is not running", about: "ses_a" })
+    let _ = a.on(.Reply { tag: .Tab, status: 404, body: "{}", about: "ses_c" })
+    assert strip_of(a) == "Better [B]" && a.tab_state("ses_a") == .Busy
+}
+
+test "the strip is laid out as in OpenCode" {
+    // The numbers are from its `adaptiveSessionTabLayout`.
+    for (n, open, room, from, want) in LAYOUTS {
+        let s = lay_tabs(n, if open == 99 { .None } else { .Some(open) }, room, from)
+        assert "${s.before} ${s.after} ${s.from} ${std.text.join(["$w" for w in s.widths], ",")}" == want
+    }
+}
+
+test "the strip never takes more room than there is, and always has the open tab" (seed: u64, mut random: std.Tape) {
+    for _ in 0..200 {
+        let (n, room) = (random.pick(120) + 1, random.pick(300) + 28)
+        let open = random.pick(n)
+        let s = lay_tabs(n, .Some(open), room, random.pick(n + 5))
+        let wide = more_width(s.before) + more_width(s.after)
+        // What is left over after sharing goes to the open one, there as well.
+        for w in s.widths { wide += w; assert w >= 1 && w <= 32 + s.widths.len() }
+        assert wide <= room && s.before == s.from && s.before + s.after + s.widths.len() == n
+        assert open >= s.from && open < s.from + s.widths.len()
+    }
+}
+
+test "the mouse picks, drags and closes tabs" {
+    let a = tabbed()
+    let t = tui.TestApp.new<Msg>(120, 30)
+    t.draw { mut v => draw(mut a, mut v) }
+    // Tabs are 32 wide here.
+    for (col, sid) in [(5u16, "ses_a"), (40, "ses_b"), (70, "ses_c"), (97, "")] {
+        let ix = t.click(col, 0) ?? 999
+        assert t.rt.msg_at(ix) is .Some(.Tab { sid: got }) && got == sid
+    }
+    let _ = a.on(.Tab { sid: "ses_c" })
+    assert strip_of(a) == "A B [C]"
+    let _ = a.on_input(.Mouse { kind: terminal.MOUSE_DRAG, button: 0, col: 5, row: 0, mods: 0 }, b"")
+    assert strip_of(a) == "[C] A B"
+    let _ = a.on_input(.Mouse { kind: terminal.MOUSE_RELEASE, button: 0, col: 5, row: 0, mods: 0 }, b"")
+    let _ = a.on_input(.Mouse { kind: terminal.MOUSE_DRAG, button: 0, col: 90, row: 5, mods: 0 }, b"")
+    assert strip_of(a) == "[C] A B"
+    // The middle button closes, but only on the strip.
+    let _ = a.on_input(.Mouse { kind: terminal.MOUSE_PRESS, button: 1, col: 40, row: 3, mods: 0 }, b"")
+    let _ = a.on_input(.Mouse { kind: terminal.MOUSE_PRESS, button: 1, col: 40, row: 0, mods: 0 }, b"")
+    assert strip_of(a) == "[C] B"
+    let _ = a.on(.Tab { sid: "" })
+    assert strip_of(a) == "C B [+]"
+}
+
+test "tabs are kept for each directory, and two windows do not lose each other's" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ocb-tabs")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (home, data) = (t.path(), "${t.path()}/data")
+        let env = std.sys.EnvMap.from([("HOME", home.clone())])?
+        let one = App.new("/p", home)
+        one.own = .Some(Own.new())
+        one.read_options(env, home, data)
+        go(mut one, "ses_a", "A")
+        one.tend_tabs()
+        assert !std.sys.Fs.exists(data)?
+        go(mut one, "ses_b", "B \"two\"")
+        one.tend_tabs()
+        let two = App.new("/p", home)
+        two.own = .Some(Own.new())
+        two.read_options(env, home, data)
+        assert strip_of(two) == "A B \"two\" [+]" && !two.tabs.changed
+        go(mut two, "ses_c", "C")
+        two.tend_tabs()
+        // The first window knows nothing of c, and closes a.
+        one.close_tab("ses_a")
+        go(mut one, "ses_d", "D")
+        one.tend_tabs()
+        let three = App.new("/p", home)
+        three.own = .Some(Own.new())
+        three.read_options(env, home, data)
+        assert strip_of(three) == "B \"two\" D C [+]"
+        // Another directory has its own, and so has OpenCode's server.
+        let other = App.new("/q", home)
+        other.own = .Some(Own.new())
+        other.read_options(env, home, data)
+        let theirs = App.new("/p", home)
+        theirs.read_options(env, home, data)
+        assert strip_of(other) == "[+]" && strip_of(theirs) == "[+]"
+        // A single tab is not worth keeping.
+        for sid in ["ses_b", "ses_c", "ses_d"] { three.close_tab(sid) }
+        three.tend_tabs()
+        assert std.sys.Fs.read_text("$data/tabs.jsonl")? == ""
+    }
+}
+
+test "the settings say whether there are tabs, and what is not there is told" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ocb-tabs")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all("${t.path()}/.config/opencode")?
+        for (tabs, inside, on) in [("{}", false, true), ("{\"mode\":\"off\"}", false, false), ("{\"mode\":\"on\"}", true, true), ("{\"enabled\":false}", false, false), ("{}", true, false)] {
+            std.sys.write_text("${t.path()}/.config/opencode/cli.json", "{\"tabs\":$tabs,\"leader\":{\"timeout\":500}}")?
+            let a = App.new("/p", "")
+            a.read_options(std.sys.EnvMap.from(if inside { [("HERDR_ENV", "1")] } else { [("X", "1")] })?, t.path(), "")
+            assert a.tabs.on == on && a.options.leader_ms == 500
+        }
+        std.sys.write_text("${t.path()}/.config/opencode/cli.json", "{\"tabs\":{\"mode\":\"on\",\"layout\":\"vertical\",\"scope\":\"global\",\"indicators\":\"numbers\"}}")?
+        let a = ready()
+        a.read_options(std.sys.EnvMap.empty(), t.path(), "")
+        go(mut a, "ses_a", "A")
+        // With "on" a single tab shows as well.
+        assert a.tabs.shared && a.tabs.numbers && a.tab_rows(100, 30) == 1 && a.told_last().is_empty()
+        assert a.options.tabs_layout == "vertical" && a.rail_cols(140) == 42
+    }
+}
+
+/// Tabs, the open one or 99, columns, the first one before that, and what came out there: how many are left out
+/// on either side, the first one, and the widths.
+priv const LAYOUTS: [(u64, u64, u64, u64, str); 20] = [
+    (1, 0, 96, 0, "0 0 0 32"),
+    (2, 0, 96, 0, "0 0 0 32,32"),
+    (2, 1, 40, 0, "0 0 0 18,22"),
+    (3, 1, 96, 0, "0 0 0 32,32,32"),
+    (4, 3, 77, 0, "0 0 0 18,18,18,23"),
+    (5, 0, 60, 0, "0 0 0 24,9,9,9,9"),
+    (5, 4, 60, 0, "0 0 0 9,9,9,9,24"),
+    (8, 2, 100, 0, "0 0 0 11,11,23,11,11,11,11,11"),
+    (12, 11, 100, 0, "2 0 2 8,8,8,8,8,8,8,8,8,25"),
+    (12, 0, 100, 6, "0 2 0 25,8,8,8,8,8,8,8,8,8"),
+    (12, 5, 100, 3, "2 0 2 8,8,8,25,8,8,8,8,8,8"),
+    (30, 17, 150, 2, "2 12 2 8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,23"),
+    (30, 17, 150, 20, "13 1 13 8,8,8,8,23,8,8,8,8,8,8,8,8,8,8,8"),
+    (120, 99, 200, 0, "0 96 0 9,9,9,9,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8"),
+    (3, 2, 22, 0, "2 0 2 19"),
+    (6, 99, 64, 0, "0 0 0 11,11,11,11,10,10"),
+    (6, 99, 30, 1, "1 2 1 8,8,8"),
+    (2, 99, 300, 0, "0 0 0 32,32"),
+    (7, 3, 28, 0, "3 3 3 22"),
+    (40, 0, 33, 39, "0 39 0 29"),
+]

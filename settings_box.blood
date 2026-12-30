@@ -1,0 +1,141 @@
+namespace ocb
+
+// The box with the settings of the screen: what OpenCode's has, in its words, as far as it does something here.
+// Left and right change the highlighted one, which counts at once and is saved in ocb's own `cli.json`.
+
+/// What a setting can be.
+@derive(Copy, Eq, Show)
+priv enum SettingSort { Word, Switch, Number { step: f64, least: f64, most: f64 }, Theme }
+
+pub struct Setting {
+    title: str
+    group: str
+    /// Where it stands in `cli.json`.
+    path: str
+    /// What stands below the list while it is highlighted.
+    about: str
+    /// What it is when nobody says anything.
+    usual: str
+    sort: SettingSort = .Word
+    /// What a word can be, with `|` between, and what is shown for each when that is something else.
+    values: str = ""
+    labels: str = ""
+    /// Other words that find it.
+    search: str = ""
+}
+
+/// Those of `dialog-config.tsx` that do something here, in its order. Not among them: the pictures in the
+/// conversation and in the prompt, the highlights of a release, the tools for developers, sounds and animations.
+pub const SETTINGS: [Setting; 30] = [
+    Setting { title: "Theme", group: "Appearance", path: "theme.name", about: "Color theme used across the interface", usual: "", sort: .Theme, search: "color scheme colors" },
+    Setting { title: "Color mode", group: "Appearance", path: "theme.mode", about: "Dark or light variant, or follow the system", usual: "system", values: "system|dark|light", search: "dark mode light mode system theme" },
+    Setting { title: "Sidebar", group: "Session", path: "session.sidebar", about: "Whether the sidebar shows when there is room", usual: "auto", values: "hide|auto", search: "side panel" },
+    Setting { title: "Scrollbar", group: "Session", path: "session.scrollbar", about: "Whether a scrollbar is shown next to the chat", usual: "off", sort: .Switch, search: "scroll bar" },
+    Setting { title: "Scroll on send", group: "Session", path: "session.submit_scroll", about: "Whether sending a prompt jumps to the latest message", usual: "bottom", values: "bottom|keep", labels: "jump to latest|keep position", search: "submit scroll position jump to latest follow" },
+    Setting { title: "Thinking", group: "Session", path: "session.thinking", about: "Whether model thinking is shown in the chat", usual: "hide", values: "hide|show", search: "reasoning chain of thought" },
+    Setting { title: "Markdown", group: "Session", path: "session.markdown", about: "Whether chat markdown is rendered or shown as source", usual: "rendered", values: "source|rendered", search: "syntax concealment rendering" },
+    Setting { title: "Tool grouping", group: "Session", path: "session.grouping", about: "Whether consecutive reads and searches are grouped", usual: "auto", values: "none|auto", search: "transcript messages reads searches" },
+    Setting { title: "Verbosity", group: "Session", path: "session.verbosity", about: "How much tool activity is shown in the chat", usual: "low", values: "low|medium|high", search: "detail activity summary transcript" },
+    Setting { title: "TPS", group: "Session", path: "session.tps", about: "Whether tokens per second are shown for responses", usual: "on", sort: .Switch, search: "tokens per second throughput" },
+    Setting { title: "New session location", group: "Session", path: "session.new_location", about: "Directory new sessions start in", usual: "launch", values: "launch|inherit", labels: "launch directory|active session", search: "directory cwd inherit" },
+    Setting { title: "Permissions", group: "Session", path: "session.permissions", about: "Whether permission requests ask you or auto accept", usual: "prompt", values: "prompt|autoaccept", labels: "prompt|auto accept", search: "approve accept permission requests" },
+    Setting { title: "Mode", group: "Tabs", path: "tabs.mode", about: "Whether sessions open in tabs, from the next start on", usual: "auto", values: "off|on|auto" },
+    Setting { title: "Scope", group: "Tabs", path: "tabs.scope", about: "Whether tabs are per directory or shared everywhere, from the next start on", usual: "cwd", values: "cwd|global", labels: "current directory|global" },
+    Setting { title: "Layout", group: "Tabs", path: "tabs.layout", about: "Whether tabs run along the top or down the side", usual: "horizontal", values: "horizontal|vertical", search: "sidebar orientation left" },
+    Setting { title: "Indicators", group: "Tabs", path: "tabs.indicators", about: "Whether tabs show status icons or always numbers", usual: "status", values: "status|numbers", labels: "status icons|always show numbers", search: "tab numbers number mode status icons" },
+    Setting { title: "Layout", group: "Diffs", path: "diffs.view", about: "Whether diffs are side by side or in one column", usual: "auto", values: "auto|split|unified", search: "diff layout split diff unified diff" },
+    Setting { title: "Wrapping", group: "Diffs", path: "diffs.wrap", about: "Whether long lines in diffs wrap", usual: "word", values: "none|word", search: "diff wrap word wrap line wrap" },
+    Setting { title: "File tree", group: "Diffs", path: "diffs.tree", about: "Whether a file tree is shown next to diffs", usual: "on", sort: .Switch, search: "diff files" },
+    Setting { title: "Single patch", group: "Diffs", path: "diffs.single", about: "Whether diffs show one file at a time", usual: "off", sort: .Switch, search: "one file selected file" },
+    Setting { title: "Scroll speed", group: "Input", path: "scroll.speed", about: "How far each scroll step moves", usual: "3", sort: .Number { step: 0.25, least: 0.25, most: 10.0 }, search: "scrolling" },
+    Setting { title: "Acceleration", group: "Input", path: "scroll.acceleration", about: "Whether scrolling speeds up the faster you scroll", usual: "off", sort: .Switch, search: "scroll acceleration" },
+    Setting { title: "Mouse", group: "Input", path: "mouse", about: "Whether the interface responds to the mouse", usual: "on", sort: .Switch, search: "mouse capture" },
+    Setting { title: "Editor context", group: "Input", path: "prompt.editor", about: "Whether your editor's selection is added to prompts", usual: "on", sort: .Switch, search: "file context prompt context editor selection" },
+    Setting { title: "Large pastes", group: "Input", path: "prompt.paste", about: "Whether large pastes are summarized or shown in full", usual: "compact", values: "compact|full", search: "paste summary clipboard pasted content" },
+    Setting { title: "Shortcut hints", group: "Input", path: "prompt.hints", about: "Whether agent and command shortcuts are shown under the prompt", usual: "on", sort: .Switch, search: "footer hints keybind hints tab agents ctrl+p commands prompt" },
+    Setting { title: "Leader timeout", group: "Input", path: "leader.timeout", about: "How long the leader key waits for the next key", usual: "2000", sort: .Number { step: 250.0, least: 250.0, most: 10_000.0 }, search: "leader key shortcut timeout" },
+    Setting { title: "Notifications", group: "Alerts", path: "attention.notifications", about: "Whether to notify when a session needs attention", usual: "off", sort: .Switch, search: "system notifications desktop notifications alerts" },
+    Setting { title: "Window title", group: "Terminal", path: "terminal.title", about: "Whether the window title shows the current session", usual: "on", sort: .Switch, search: "terminal title tab title" },
+    Setting { title: "Copy behavior", group: "Terminal", path: "terminal.copy", about: "Whether selecting text copies it", usual: "select", values: "manual|select|primary|both", search: "selection clipboard primary selection middle click" },
+]
+
+fn setting_at(path: str) -> Option<Setting> {
+    for s in SETTINGS { if s.path == path { return .Some(s.clone()) } }
+    .None
+}
+
+/// What a setting is now, as it stands in `values`.
+fn App.setting_value(a: App, s: Setting) -> str {
+    match s.path {
+        "theme.name" => return a.looks.name.clone(),
+        // These have an older name, or go by the system.
+        "tabs.mode" => return a.options.tabs_mode.clone(),
+        "terminal.copy" => return a.options.copy.clone(),
+        _ => {},
+    }
+    let v = a.option_at(s.path)
+    match s.sort {
+        .Switch => if v.as_bool() is .Some(on) { if on { "on" } else { "off" } } else { s.usual.clone() },
+        .Number { .. } => if v.as_f64() is .Some(n) { "$n" } else { s.usual.clone() },
+        _ => { let said = v.as_str() ?? ""; if s.values.split("|").contains(said) { said } else { s.usual.clone() } },
+    }
+}
+
+/// How that is shown.
+fn App.setting_shown(a: App, s: Setting) -> str {
+    let now = a.setting_value(s)
+    if s.sort is .Number { .. } {
+        let n = std.num.parse_f64(now) ?? 0.0
+        if s.path == "leader.timeout" { return "${n.to_u64()} ms" }
+        let hundred = (n * 100.0 + 0.5).to_u64()
+        return "${hundred / 100}.${hundred % 100 / 10}${hundred % 10}"
+    }
+    if s.labels.is_empty() { return now }
+    let i = s.values.split("|").find_index({ x => x == now }) ?? return now
+    s.labels.split("|")[i].clone()
+}
+
+/// What stands at the right of a setting. The highlighted one shows that it can be changed.
+fn App.setting_end(a: App, s: Setting) -> str {
+    let now = a.setting_shown(s)
+    if s.path != a.words.on { now } else if s.sort == .Theme { "$now ↵" } else { "‹ $now ›" }
+}
+
+fn App.setting_item(a: App, s: Setting) -> Item { Item { key: s.path.clone(), label: s.title.clone(), group: s.group.clone(), end: a.setting_end(s), search: s.search.clone(), more: s.about.clone() } }
+
+/// Opens the box with this setting highlighted, or the first one.
+pub fn App.show_settings(mut a: App, path: str) {
+    a.words.on = if path.is_empty() { SETTINGS[0].path.clone() } else { path.clone() }
+    a.show(.Settings)
+    a.at = a.items.find_index({ i => i.key == path }) ?? 0
+}
+
+/// Gives a setting its next value, or the one before.
+fn App.change_setting(mut a: App, path: str, on: bool) {
+    let .Some(s) = setting_at(path) else { return }
+    let now = a.setting_value(s)
+    let next: std.json.Value = match s.sort {
+        .Number { step, least, most } => {
+            let n = std.num.parse_f64(now) ?? return
+            let to = std.num.clamp(if on { n + step } else { n - step }, least, most)
+            if to == n { return }
+            if s.path == "leader.timeout" { std.json.Value.from_u64(to.to_u64()) } else { std.json.Value.from_f64(to) }
+        },
+        .Switch => .Bool(now == "off"),
+        _ => {
+            let all = if s.sort == .Theme { a.theme_names() } else { [x.clone() for x in s.values.split("|")] }
+            let i = all.find_index({ x => x == now }) ?? 0
+            let to = all[(i + (if on { 1 } else { all.len() - 1 })) % all.len()].clone()
+            if s.sort == .Theme { a.theme_picked(to); a.refresh_settings(path); return }
+            .Str(to)
+        },
+    }
+    a.set_option(path, next)
+    a.refresh_settings(path)
+}
+
+priv fn App.refresh_settings(mut a: App, path: str) {
+    a.words.on = path.clone()
+    a.fill()
+    a.at = a.items.find_index({ i => i.key == path }) ?? a.at
+}

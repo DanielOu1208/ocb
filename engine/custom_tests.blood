@@ -1,0 +1,161 @@
+namespace engine
+
+// Names and keys here are made up.
+
+priv fn given(json: str) -> Settings {
+    let v = std.json.Value.parse(json) ?? std.json.Value.Null
+    let s = Settings {}
+    for id in fields_of(v) { if v.get_view(id) is .Some(c) { s.providers.push(ProviderDef { id: id.clone(), config: c.to_owned() }) } }
+    s
+}
+
+priv fn with_given(json: str, env: std.sys.EnvMap) -> Vec<Provider> {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/auth.json", r#"{"groq":{"key":"saved-groq"},"acme":{"key":"saved-acme"},"gone":{"key":"saved-gone"}}"#) ?? ()
+        with_custom(all_providers(env, "/auth.json"), given(json), env)
+    }
+}
+
+test "a provider of the settings has its address, API and key from there" {
+    let env = std.sys.EnvMap.from([("ACME_KEY", "from-env")])?
+    let all = with_given(r#"{
+        "team": {"name": "Team AI", "package": "@ai-sdk/openai-compatible", "settings": {"baseURL": "https://ai.team.example/v1/", "apiKey": "made-up-1"}, "headers": {"X-Team": "t"}, "models": {"big": {"name": "Big"}}},
+        "claudelike": {"package": "aisdk:@ai-sdk/anthropic", "settings": {"baseURL": "https://c.example/apps/anthropic/v1", "apiKey": "made-up-2"}},
+        "newer": {"package": "@ai-sdk/openai", "env": ["ACME_KEY"], "settings": {"baseURL": "https://n.example/v1"}},
+        "acme": {"package": "@opencode/ai/providers/openai-compatible", "settings": {"baseURL": "https://acme.example/v1"}},
+        "here": {"settings": {"baseURL": "http://127.0.0.1:1234/v1"}, "package": "@ai-sdk/openai-compatible"},
+        "nokey": {"settings": {"baseURL": "https://nokey.example/v1"}, "package": "@ai-sdk/openai-compatible"},
+        "openrouter": {"settings": {"apiKey": "made-up-3"}}
+    }"#, env)
+    let p = provider_by_id(all, "team")
+    assert p.name == "Team AI" && p.base == "https://ai.team.example/v1" && p.wire is .OpenAi && p.key == "made-up-1" && provider_headers(p) == ["Authorization: Bearer made-up-1", "X-Team: t"]
+    assert provider_by_id(all, "claudelike").wire is .Anthropic && provider_headers(provider_by_id(all, "claudelike"))[0] == "x-api-key: made-up-2"
+    assert provider_by_id(all, "newer").wire is .Responses && provider_by_id(all, "newer").key == "from-env"
+    // A key that was typed for it in /connect.
+    assert provider_by_id(all, "acme").key == "saved-acme" && provider_by_id(all, "acme").name == "acme"
+    // One on this computer that needs no key is connected, and gets none. One elsewhere waits for its key.
+    assert provider_by_id(all, "here").key == NO_KEY && provider_headers(provider_by_id(all, "here")).is_empty() && provider_by_id(all, "nokey").key == ""
+    let known = provider_by_id(all, "openrouter")
+    assert known.key == "made-up-3" && known.name == "OpenRouter" && known.base == "https://openrouter.ai/api/v1" && !known.more.own
+    assert provider_by_id(all, "groq").key == "saved-groq" && provider_by_id(all, "gone").id == "" && all.len() == 21
+}
+
+test "a plan's token stays with OpenAI, whatever the settings say" {
+    let openai = Provider { id: "openai", name: "Using ChatGPT plan", base: OPENAI_API, wire: .Responses, env: ["OPENAI_API_KEY"], key: "a-token-of-the-plan", account: Account { offered: true, client: "oaiapp_1", spare: "made-up-key" } }
+    let none = std.sys.EnvMap.empty()
+    let s = given(r#"{
+        "openai": {"package": "@ai-sdk/openai-compatible", "models": {"away": {"settings": {"baseURL": "https://other.example/v1"}}, "keyed": {"settings": {"apiKey": "made-up-model-key"}}, "same": {"package": "@ai-sdk/anthropic"}}},
+        "copy": {"canonical": "openai", "settings": {"baseURL": "https://copy.example/v1"}}, "twin": {"canonical": "openai"}
+    }"#)
+    let all = with_custom([openai.clone()], s, none)
+    let p = provider_by_id(all, "openai")
+    assert p.account.is_on() && p.wire is .Responses && p.key == "a-token-of-the-plan" && p.base == OPENAI_API
+    assert p.serving("same").wire is .Responses && p.serving("same").account.is_on()
+    for (q, key) in [(p.serving("away"), "made-up-key"), (p.serving("keyed"), "made-up-model-key"), (provider_by_id(all, "copy"), ""), (provider_by_id(all, "twin"), "")] { assert !q.account.is_on() && q.key == key }
+    assert provider_by_id(all, "copy").wire is .Responses && provider_by_id(all, "twin").base == OPENAI_API && provider_by_id(all, "copy").more.like == "openai"
+    let moved = provider_by_id(with_custom([openai], given(r#"{"openai": {"settings": {"baseURL": "https://proxy.example/v1"}}}"#), none), "openai")
+    assert moved.key == "made-up-key" && !moved.account.is_on()
+}
+
+test "a kind that is not spoken here is named with the reason, and never used" {
+    let s = given(r#"{
+        "cloud": {"package": "@ai-sdk/amazon-bedrock", "settings": {"region": "x"}}, "azure": {"settings": {"apiKey": "made-up"}}, "plain": {"package": "@ai-sdk/openai-compatible", "settings": {"baseURL": "http://plain.example/v1"}},
+        "sso": {"package": "@ai-sdk/openai", "identity": "corp"}, "anthropic": {"package": "@ai-sdk/amazon-bedrock", "settings": {"baseURL": "https://b.example"}}, "google": {"package": "@ai-sdk/google"}, "groq": {"package": "@ai-sdk/azure"},
+        "ok": {"package": "@ai-sdk/openai-compatible", "settings": {"baseURL": "https://ok.example", "timeout": 5}, "env": ["OK_KEY", "HOME"], "models": {"m": {"package": "@ai-sdk/perplexity"}, "n": {}}}
+    }"#)
+    note_providers(mut s)
+    let said = std.text.join(s.faults, "\n")
+    assert s.faults.len() == 7 && said.contains("cloud is not used: this program does not speak the API of @ai-sdk/amazon-bedrock") && said.contains("azure is not used") && said.contains("plain is not used: its address must start with https://") && said.contains("sso is not used") && said.contains("anthropic is not used") && said.contains("ok/m is not offered")
+    assert s.unused == ["timeout of ok"] && s.hidden == ["OK_KEY"]
+    provide { std.sys.MemFs } {
+        let all = with_custom(all_providers(std.sys.EnvMap.empty(), "/auth.json"), s, std.sys.EnvMap.empty())
+        for id in ["cloud", "azure", "plain", "sso", "anthropic", "groq"] { assert provider_by_id(all, id).id == "" }
+        assert provider_by_id(all, "google").id == "google" && with_own_models(provider_by_id(all, "ok"), []).len() == 1
+        s.limits = [ProviderLimit { without: ["zai"], only: .Some(["zai", "ok"]) }]
+        assert [p.id.clone() for p in with_custom(all_providers(std.sys.EnvMap.empty(), "/auth.json"), s, std.sys.EnvMap.empty())] == ["ok"]
+    }
+}
+
+test "while tests run a provider elsewhere is left out" {
+    let env = std.sys.EnvMap.from([(STAND_IN_URL, "http://127.0.0.1:9/v1")])?
+    let all = with_given(r#"{"far": {"package": "@ai-sdk/openai-compatible", "settings": {"baseURL": "https://far.example/v1", "apiKey": "x"}}, "near": {"package": "@ai-sdk/openai-compatible", "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "x"}}, "listed": {"settings": {"apiKey": "x"}}}"#, env)
+    assert [p.id.clone() for p in all] == ["test", "test-anthropic", "near", "listed"]
+    assert provider_by_id(all, "listed").more.catalogue == "http://127.0.0.1:9/api.json" && provider_by_id(all, "listed").base == ""
+}
+
+test "models of the settings go over those that are known" {
+    let p = provider_by_id(with_given(r#"{"team": {"package": "@ai-sdk/openai-compatible", "settings": {"baseURL": "https://t.example/v1", "apiKey": "made-up"}, "models": {
+        "a": {"name": "My A", "limit": {"context": 9}}, "b": {"disabled": true}, "fast-c": {"modelID": "c", "limit": {"output": 7}}, "new": {"limit": {"context": 5, "output": 6}, "capabilities": {"input": ["text", "image", "pdf"]}}, "e": {"type": "embedding"}
+    }}}"#, std.sys.EnvMap.empty()), "team")
+    let known = [ModelInfo { id: id.clone(), provider: "team", name: "The $id", context: 100, output: 50 } for id in ["a", "b", "c", "d"]]
+    let got = with_own_models(p, known)
+    assert [m.variants.len() for m in got] == [0, 3, 0, 0, 0]
+    for m in mut got { m.variants = [] }
+    assert got == [
+        ModelInfo { id: "fast-c", provider: "team", name: "The c", context: 100, output: 7 }, ModelInfo { id: "new", provider: "team", name: "new", context: 5, output: 6, sees: true, reads_pdf: true },
+        ModelInfo { id: "a", provider: "team", name: "My A", context: 9, output: 50 }, ModelInfo { id: "c", provider: "team", name: "The c", context: 100, output: 50 }, ModelInfo { id: "d", provider: "team", name: "The d", context: 100, output: 50 },
+    ]
+    let first = provider_by_id(with_given(r#"{"team": {"package": "@ai-sdk/openai-compatible", "settings": {"baseURL": "https://t.example/v1"}}}"#, std.sys.EnvMap.empty()), "team")
+    assert with_own_models(first, known) == known
+}
+
+priv fn serving(json: str, model: str) -> Provider { provider_by_id(with_given("{\"team\": $json}", std.sys.EnvMap.empty()), "team").serving(model) }
+
+test "headers, bodies and names of the settings end up in the request" {
+    let team = r#"{"package": "@ai-sdk/openai-compatible", "settings": {"baseURL": "https://t.example/v1", "apiKey": "made-up"}, "headers": {"X-A": "1", "authorization": "Basic zzz"}, "body": {"temperature": 0.2, "messages": [], "stream": false},
+        "models": {"m": {"modelID": "real/m", "headers": {"x-a": "2"}, "body": {"reasoningEffort": "high", "max_tokens": 9, "extraBody": {"top_k": 3}}}, "n": {"package": "@ai-sdk/anthropic", "settings": {"baseURL": "https://other.example/v1", "apiKey": "made-up-n"}, "body": {"thinking": {"type": "enabled", "budgetTokens": 300}}}}}"#
+    let p = serving(team, "m")
+    assert provider_headers(p) == ["authorization: Basic zzz", "x-a: 2"]
+    let v = std.json.Value.parse(openai_body(p, long_call()).out.into_str_lossy())?
+    assert ocb.text_at(v, "model") == "real/m" && ocb.text_at(v, "reasoning_effort") == "high" && ocb.num_at(v, "max_tokens") == 9 && ocb.num_at(v, "top_k") == 3 && v.get("temperature")?.as_f64() == .Some(0.2)
+    // What makes it a conversation and a stream stays.
+    assert ocb.flag_at(v, "stream") && v.get("messages")?.len() == 6 && v.get_view("extraBody").is_none()
+    let n = serving(team, "n")
+    assert n.wire is .Anthropic && n.base == "https://other.example/v1" && n.key == "made-up-n"
+    let claude = std.json.Value.parse(anthropic_body(n, long_call()).out.into_str_lossy())?
+    assert claude.get("thinking")?.encode() == r#"{"type":"enabled","budget_tokens":1024}"# && ocb.num_at(claude, "max_tokens") == 500
+    let newer = Provider { wire: .Responses, ..serving(r#"{"package": "@ai-sdk/openai", "settings": {"baseURL": "https://t.example/v1", "apiKey": "x", "reasoningEffort": "low", "textVerbosity": "high"}}"#, "z") }
+    let asked = responses_text_of(newer, long_call())
+    assert asked.contains(r#""reasoning":{"effort":"low"}"#) && asked.contains(r#""text":{"verbosity":"high"}"#)
+    // Thoughts go back in the field they came in.
+    let bare = serving(r#"{"package": "@ai-sdk/openai-compatible", "settings": {"baseURL": "https://t.example/v1", "apiKey": "x"}}"#, "z")
+    let call = long_call()
+    assert openai_body(bare, call).out.into_str_lossy().contains("\"reasoning_content\":\"Hm\"")
+    call.turns[1].blocks[0] = .Thought { text: "Hm", signature: "${FIELD_MARK}reasoning" }
+    assert openai_body(bare, call).out.into_str_lossy().contains("\"reasoning\":\"Hm\"") && openai_body(bare, call).out.into_str_lossy().contains(r#""strict":false"#)
+}
+
+test "a provider that the settings only name is found in the catalogue" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("custom")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_fake([]) { url =>
+            let env = std.sys.EnvMap.from([(STAND_IN_URL, "$url/v1"), ("CODING_PLAN_API_KEY", "made-up-plan")])?
+            let s = given(r#"{"coding-plan": {}, "own-plan": {"settings": {"apiKey": "x", "baseURL": "HERE/v1"}, "package": "@ai-sdk/openai-compatible", "models": {"text": {}}}, "asked": {"settings": {"apiKey": "x", "baseURL": "HERE/v1"}, "package": "@ai-sdk/openai-compatible"}}"#.replace("HERE", url))
+            let all = with_custom(all_providers(env, "${t.path()}/auth.json"), s, env)
+            let p = provider_by_id(all, "coding-plan")
+            assert p.key == "made-up-plan" && p.base == ""
+            assert (try p.placed()) is .Err(e) && e.message.contains("baseURL")
+            assert model_ids(list_models(p, t.path(), never_stop())) == "plan-model"
+            assert p.placed()?.base.starts_with("http://127.0.0.1:") && p.placed()?.wire is .Anthropic
+            // Asked for once a day, not at every start.
+            let count = requests(url)?.len()
+            assert model_ids(list_models(p, t.path(), never_stop())) == "plan-model" && requests(url)?.len() == count
+            assert model_ids(list_models(provider_by_id(all, "own-plan"), t.path(), never_stop())) == "text"
+            // Without any in the settings or the catalogue the provider itself is asked.
+            assert model_ids(list_models(provider_by_id(all, "asked"), t.path(), never_stop())) == "big-1 small-2 unlisted-3 painter big-1-pro responses-only"
+        }?
+    }
+}
+
+test "the model that the settings name is the first choice" {
+    let s = Settings { provider: "groq", model: "m9" }
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/auth.json", r#"{"groq":{"key":"made-up"}}"#)?
+        let state = State { providers: with_custom(all_providers(std.sys.EnvMap.empty(), "/auth.json"), s, std.sys.EnvMap.empty()) }
+        assert state.model_of_settings() == .Some(("groq", "m9"))
+        s.provider = "mistral"
+        state.providers = with_custom(all_providers(std.sys.EnvMap.empty(), "/auth.json"), s, std.sys.EnvMap.empty())
+        assert state.model_of_settings().is_none()
+    }
+}

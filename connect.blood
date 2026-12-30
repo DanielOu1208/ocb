@@ -1,0 +1,527 @@
+namespace ocb
+
+// Connecting AI providers when this program works by itself, with a key or with an account. With an
+// OpenCode server that is the server's business.
+
+/// A way to connect a provider: with a key, or with an account.
+@derive(Eq, Show)
+pub struct Link {
+    pub id: str
+    pub name: str
+    pub connected: bool
+    /// The environment variable the key comes from, if it does, or the settings.
+    pub from: str = ""
+    /// How far its models are: `loading`, `ready`, `refused` or `missing`.
+    pub models: str = ""
+    /// The model of it that the settings name.
+    pub wanted: str = ""
+    /// The thinking level that they name with it.
+    pub level: str = ""
+    pub account: LinkAccount = LinkAccount {}
+    /// The keys that are saved for it, by ID, with what the person calls them. The one in use comes first.
+    pub keys: Vec<(str, str)> = []
+    /// Whether this entry is about the account. `id` then says which one.
+    pub by_account: bool = false
+}
+
+/// What is known about the account a provider can be used with.
+@derive(Eq, Show)
+pub struct LinkAccount {
+    pub offered: bool = false
+    pub on: bool = false
+    /// Whether it needs another sign-in.
+    pub ended: bool = false
+    /// Whether nobody had signed in before.
+    pub first: bool = false
+    pub email: str = ""
+    /// How the last sign-out went.
+    pub said: str = ""
+    /// Whether there is a key too, which is not used while the account is.
+    pub spare: bool = false
+    /// Accounts that signed in here before, by ID, with their addresses.
+    pub known: Vec<(str, str)> = []
+}
+
+/// What the app keeps when it works by itself.
+pub struct Own {
+    pub links: Vec<Link> = []
+    /// The provider whose key is being typed, or was just sent, and what was wrong with the last one.
+    pub to: str = ""
+    pub secret: tui.TextInputState
+    pub problem: str = ""
+    /// Whether the key was sent and its models are awaited.
+    pub sent: bool = false
+    /// Whether the last key did not work, so that the next one takes its place.
+    pub failed: bool = false
+    /// Whether the person was asked to connect something at the start.
+    pub greeted: bool = false
+    /// Whether someone just signed in with an account, and whether the box says what that means.
+    pub entered: bool = false
+    pub welcome: bool = false
+    /// Whether the models used lately changed and should be saved.
+    pub unsaved: bool = false
+}
+
+pub fn Own.new() -> Own { Own { secret: tui.TextInputState.single_line() } }
+
+pub fn link_of(d: std.json.Value) -> Link {
+    let out = Link { id: text_at(d, "id"), name: text_at(d, "name"), connected: false, models: text_at(d, "models"), wanted: text_at(d, "wanted"), level: text_at(d, "level") }
+    if d.get_view("connections") is .Some(list) {
+        if list.at_view(0) is .Some(c) {
+            out.connected = true
+            out.from = text_at(c, "name")
+        }
+        for c in objects_of(d, "connections") { if text_at(c, "method") == "key" { out.keys.push((text_at(c, "id"), text_at(c, "label"))) } }
+    }
+    let .Some(a) = d.get_view("account") else { return out }
+    out.account = LinkAccount { offered: true, on: flag_at(a, "on"), ended: flag_at(a, "ended"), first: flag_at(a, "first"), email: text_at(a, "email"), said: text_at(a, "said"), spare: flag_at(a, "spare") }
+    if a.get_view("known") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(k) { out.account.known.push((text_at(k, "id"), text_at(k, "email"))) } }
+    }
+    out
+}
+
+/// The ways to connect a provider. A sign-in and a key are two entries, so that nobody takes one for the other.
+fn Link.ways(l: Link) -> Vec<Link> {
+    let a = l.account
+    if !a.offered { return [l.clone()] }
+    let out: Vec<Link> = []
+    let way = Link { by_account: true, connected: false, name: "Continue with ChatGPT", ..l.clone() }
+    if a.on { out.push(Link { connected: true, name: "ChatGPT plan", ..way.clone() }) }
+    for k in a.known { out.push(Link { id: k.0.clone(), account: LinkAccount { email: k.1.clone(), offered: true }, ..way.clone() }) }
+    if out.is_empty() { out.push(way.clone()) } else { out.push(Link { id: "${l.id}:another", name: "Use another ChatGPT account", account: LinkAccount { offered: true }, ..way.clone() }) }
+    out.push(Link { name: "OpenAI", connected: l.connected && !a.on, ..l.clone() })
+    out
+}
+
+/// What kind of key it is, where people also know a subscription by that name.
+priv fn key_note(id: str) -> str {
+    match id {
+        "openai" => "API key, not a ChatGPT plan",
+        "anthropic" => "API key, not a Claude plan",
+        "google" => "API key, not a Google AI plan",
+        "xai" => "API key, not SuperGrok",
+        "zai-coding-plan" => "the plan's API key",
+        "ollama" | "lmstudio" | "vllm" => "on this computer, no key",
+        _ => "API key",
+    }
+}
+
+/// What has to be known before a key goes to a plan that is not meant for this program, or nothing.
+fn plan_note(id: str) -> str { if id == "zai-coding-plan" { "Z.AI allows this plan only in the tools on its list, and ocb is not on it. Use ocb --opencode, or an ordinary Z.AI key." } else { "" } }
+
+fn Link.item(l: Link) -> Item {
+    let note = if l.by_account { l.account_note() }
+        else if l.account.on && l.account.spare { "API key, not used with the plan" }
+        else if !l.connected && l.models == "loading" && !engine.is_local_server(l.id) { "loading" }
+        else if !l.connected { key_note(l.id) }
+        else if !l.from.is_empty() { "✓ key from ${l.from}" } else if l.keys.len() > 1 { "✓ ${l.keys.len()} connections" } else { "✓ connected" }
+    if l.connected && l.models == "refused" { note = if l.by_account { "not accepted" } else { "key refused" } }
+    if l.connected && l.models == "missing" { note = "no answer" }
+    if l.by_account && l.account.ended { note = "sign in again" }
+    Item { key: if l.by_account { "$ACCOUNT${l.id}" } else { l.id.clone() }, label: l.name.clone(), search: "${l.name} $note ${l.id}", end: note }
+}
+
+/// The providers people ask for most, as OpenCode orders them. The others follow by name.
+priv const POPULAR: [str; 4] = ["opencode", "openai", "anthropic", "google"]
+/// Before the ID of one that cannot be used here.
+priv const NOT_HERE_MARK: str = "not "
+
+/// All ways to connect something: those that are popular, those that the settings or this program know, and the rest of
+/// the catalogue. It is in the program, so nothing is asked for here.
+fn App.connect_items(a: App) -> Vec<Item> {
+    let .Some(o) = a.own else { return [] }
+    let out: Vec<Item> = []
+    for id in POPULAR { for l in o.links { if l.id == id || l.id.starts_with("$id:") { out.push(Item { group: "Popular", ..l.item() }) } } }
+    // Those that this program or the settings know, and then all others.
+    for i in [Item { group: "Services", ..l.item() } for l in o.links if !POPULAR.any({ id => l.id == id || l.id.starts_with("$id:") })] { out.push(i.clone()) }
+    let rest: Vec<Item> = []
+    for (id, name, _) in engine.catalogue_rows() { if !o.links.any({ l => l.id == id }) { rest.push(Item { key: id.clone(), label: name.clone(), group: "Services", search: id.clone() }) } }
+    for (id, name, why) in engine.not_here_rows() { rest.push(Item { key: "$NOT_HERE_MARK$id", label: name.clone(), group: "Services", end: "not here", more: "ocb cannot use ${name}: $why.", search: id.clone() }) }
+    rest.sort_by { x, y => lower(x.label).cmp(lower(y.label)) }
+    out.append_move(rest)
+    out
+}
+
+/// Before the ID of an entry that is about an account.
+const ACCOUNT: str = "account "
+
+priv fn Link.account_note(l: Link) -> str {
+    if l.connected { return "✓ ${if l.account.email.is_empty() { "connected" } else { l.account.email.clone() }}" }
+    if l.account.email.is_empty() { "uses your ChatGPT plan" } else { l.account.email.clone() }
+}
+
+/// The way that the highlighted entry stands for.
+fn App.link_at(a: App) -> Option<Link> {
+    if a.at >= a.items.len() { return .None }
+    let key = a.items[a.at].key.clone()
+    let .Some(o) = a.own else { return .None }
+    for l in o.links { if l.item().key == key { return .Some(l.clone()) } }
+    .None
+}
+
+/// What the keys do with the highlighted entry, or what it means.
+fn App.connect_foot(a: App) -> str {
+    let .Some(l) = a.link_at() else { return "" }
+    if l.by_account && l.connected { return "${a.shown_keys("dialog.integration.delete")} signs out. Your usage: chatgpt.com/settings/usage" }
+    if l.by_account { return "Signs in with your browser. What you use counts towards your ChatGPT plan." }
+    if l.id is "openai" | "anthropic" | "google" | "xai" && !l.connected { return "You pay for what you use with a key. A subscription does not cover it." }
+    if l.connected && l.from.is_empty() && !engine.is_local_server(l.id) { "${a.shown_keys("dialog.integration.delete")} forgets the key" } else { "" }
+}
+
+/// Opens the box for a provider's key.
+fn App.enter_key(mut a: App, id: str) {
+    if id.starts_with(NOT_HERE_MARK) {
+        for (other, name, why) in engine.not_here_rows() { if "$NOT_HERE_MARK$other" == id { a.tell(.Warning, "ocb cannot use $name: $why") } }
+        return
+    }
+    if id.starts_with(ACCOUNT) { a.enter_account(id[ACCOUNT.len()..].clone()); return }
+    let .Some(o) = std.mem.take(mut a.own) else { return }
+    for l in o.links {
+        if l.id != id || l.by_account { continue }
+        let why = if l.account.on { "OpenAI is used with your ChatGPT plan. To use a key, sign out of that first: ctrl+d in /connect" }
+            else if l.from == "your settings" { "The key of ${tidy(l.name)} comes from your settings" } else { "" }
+        if !why.is_empty() { a.own = .Some(o); a.tell(.Info, why); return }
+        // Its keys, where another can be added.
+        if l.connected && l.from.is_empty() && !l.keys.is_empty() && !engine.is_local_server(id) && a.choose.adds != id {
+            a.own = .Some(o)
+            a.choose.of = id.clone()
+            a.show(.Accounts)
+            return
+        }
+    }
+    // These are there when they run and need no key.
+    let free = engine.is_local_server(id)
+    a.choose.adds = ""
+    if !free {
+        o.to = id.clone()
+        o.secret = tui.TextInputState.single_line()
+        o.problem = ""
+        o.sent = false
+        o.failed = false
+        a.menu = .Key
+    } else { a.tell(.Info, "${a.provider_name(id)} needs no key: start it, and its models are in the list") }
+    a.own = .Some(o)
+}
+
+/// Starts the sign-in with an account.
+fn App.enter_account(mut a: App, id: str) {
+    let .Some(o) = a.own else { return }
+    for l in o.links { if l.by_account && l.id == id && l.connected && !l.account.ended { a.tell(.Success, "ChatGPT is connected"); return } }
+    a.start_login(id, "ChatGPT")
+}
+
+/// Takes a pasted key. Copying one often brings blanks and a line break along.
+fn App.paste_key(mut a: App, text: str, over: bool) {
+    let .Some(o) = std.mem.take(mut a.own) else { return }
+    if o.welcome { a.own = .Some(o); return }
+    if !o.sent && (over || text.len() > MAX_KEY) { o.problem = "That is too long for a key: ${size_of_paste(MAX_KEY)} is the most" }
+    else if !o.sent {
+        let _ = o.secret.insert(text.replace("\n", "").trim())
+        o.problem = ""
+    }
+    a.own = .Some(o)
+}
+
+fn App.on_secret_key(mut a: App, code: u32, mods: u8, kind: u8) -> tui.Action {
+    let .Some(o) = std.mem.take(mut a.own) else { return .None }
+    if o.welcome {
+        let done = code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER
+        o.welcome = !done
+        a.own = .Some(o)
+        if done { a.menu = .None; if a.chat.sid.is_empty() { a.show(.Models) } }
+        return .Redraw
+    }
+    if code == terminal.KEY_ESCAPE {
+        o.secret = tui.TextInputState.single_line()
+        // The key may have been sent already, and is then still taken.
+        o.to = if o.sent { o.to } else { "" }
+        a.menu = .None
+    } else if !o.sent {
+        let did = o.secret.handle_key(tui.KeyEvent { code, mods, kind })
+        if did == .Changed { o.problem = "" }
+        if did == .Submit {
+            let key = o.secret.text().trim().clone()
+            if key.is_empty() { o.problem = "Paste or type the key first" } else {
+                o.sent = true
+                o.secret = tui.TextInputState.single_line()
+                a.ask(.Keyed, .Post, "/api/integration/${path_part(o.to)}/connect/key", "{\"key\":${quote(key)}${if o.failed { ",\"instead\":true" } else { "" }}}", o.to.clone())
+                o.failed = false
+            }
+        }
+    }
+    a.own = .Some(o)
+    .Redraw
+}
+
+/// Forgets the highlighted provider's saved key, or signs out of the highlighted account.
+fn App.forget_key(mut a: App) {
+    let .Some(l) = a.link_at() else { return }
+    if l.by_account {
+        if !l.connected { return }
+        a.tell(.Info, "Signing out of ChatGPT", ms: WAITING_MS)
+        a.ask(.Done, .Post, "/api/integration/${path_part("${l.id}:out")}/connect/oauth", "{}")
+        return
+    }
+    if !l.connected && !l.account.spare { return }
+    if !l.from.is_empty() { a.tell(.Warning, "This key comes from ${l.from}, not from here"); return }
+    a.ask(.Done, .Delete, "/api/integration/${path_part(l.id)}/connect/key", "")
+}
+
+/// The key could not be saved.
+fn App.key_refused(mut a: App, why: str) {
+    let .Some(o) = std.mem.take(mut a.own) else { return }
+    o.sent = false
+    o.problem = why.clone()
+    a.own = .Some(o)
+    a.forget_told()
+}
+
+/// The key is saved. Whether it works shows once the provider's models are here.
+fn App.key_taken(mut a: App, id: str) { a.ask(.Links, .Get, "/api/integration", "", id.clone()) }
+
+fn App.take_links(mut a: App, move links: Vec<Link>) {
+    let .Some(o) = std.mem.take(mut a.own) else { return }
+    let old = std.mem.take(mut o.links)
+    for l in links {
+        // The list of providers has only connected ones, so one that was the plan a moment ago would keep its name.
+        a.providers.insert(l.id.clone(), l.name.clone())
+        for w in l.ways() { o.links.push(w.clone()) }
+    }
+    let none = !o.links.any({ l => l.connected })
+    let waiting = o.sent
+    let state = ""
+    let name = ""
+    for l in o.links { if l.id == o.to && !l.by_account { state = l.models.clone(); name = l.name.clone() } }
+    if waiting && state is "refused" | "missing" {
+        o.sent = false
+        o.failed = true
+        o.problem = if state == "refused" { "$name did not accept this key" } else { "$name gave no models. Is the key right, and is there a connection?" }
+    }
+    let ready = waiting && state == "ready"
+    let connected = o.to.clone()
+    if ready {
+        o.sent = false
+        o.to = ""
+    }
+    // One that needs no key, or has it in the settings, shows only once its models are here.
+    let waits = none && o.links.any({ l => l.models == "loading" })
+    let greet = none && !waits && !o.greeted && a.menu == .None && a.input.is_empty()
+    // The question about the project's settings goes first.
+    if a.menu != .Project && !waits { o.greeted = true }
+    let said = o.account_news(old)
+    let entered = o.entered && (a.menu is .None | .Login)
+    let done = entered && o.account_state() != "loading"
+    if done { o.entered = false; o.welcome = o.links.any({ l => l.account.first }) }
+    let (welcome, works) = (done && o.welcome, o.account_state() == "ready")
+    let wanted: Option<(str, str)> = if (a.chat.model.is_empty() || a.guessed()) && a.chat.sid.is_empty() && !a.picked { o.wanted() } else { .None }
+    a.own = .Some(o)
+    if wanted is .Some(w) { a.set_model(w.0, w.1) }
+    a.fall_back()
+    if !said.is_empty() { a.tell(.Info, said) }
+    if done {
+        if !works { a.tell(.Warning, "ChatGPT gave no models for this account. Try again later, or look at chatgpt.com/settings/usage") }
+        if welcome { a.menu = .Key } else if works && a.chat.sid.is_empty() { a.show(.Models) }
+        return
+    }
+    if ready {
+        a.tell(.Success, "$name is connected")
+        // Only what is new, as in OpenCode.
+        if a.menu is .Key | .None { a.choose.only = connected; a.show(.Models) }
+    } else if greet { a.show(.Connect) } else if a.menu is .Connect | .Accounts { a.refill() }
+}
+
+/// How far the models of the account are that is used, or nothing when none is.
+priv fn Own.account_state(o: Own) -> str {
+    for l in o.links { if l.by_account && l.connected { return l.models.clone() } }
+    ""
+}
+
+/// Looks for what changed about an account, and gives what to tell the person.
+priv fn Own.account_news(mut o: Own, old: Vec<Link>) -> str {
+    // The first answer is about what was there before.
+    if old.is_empty() { return "" }
+    let (before, now) = (account_in(old), account_in(o.links))
+    if now.on && (!before.on || before.ended) && !now.ended { o.entered = true }
+    if !now.on { o.entered = false }
+    if before.on && !now.on { now.said } else { "" }
+}
+
+priv fn account_in(links: Vec<Link>) -> LinkAccount {
+    for l in links { if l.account.offered && !l.by_account { return l.account.clone() } }
+    LinkAccount {}
+}
+
+/// The model the settings name, if its provider is connected.
+priv fn Own.wanted(o: Own) -> Option<(str, str)> {
+    for l in o.links { if !l.wanted.is_empty() && l.connected { return .Some((l.id.clone(), l.wanted.clone())) } }
+    .None
+}
+
+/// The providers whose models are still on their way.
+priv fn Own.loading(o: Own) -> Vec<str> { [l.name.clone() for l in o.links if l.models == "loading" && (l.connected || !engine.is_local_server(l.id))] }
+
+/// Without a model that somebody chose, that the settings name or that was used before, the newest of all is taken, once
+/// they are all known.
+fn App.fall_back(mut a: App) {
+    if !(a.chat.model.is_empty() || a.guessed()) || !a.chat.sid.is_empty() || a.picked || a.models.is_empty() { return }
+    let .Some(o) = a.own else { return }
+    if o.links.is_empty() || !o.loading().is_empty() { return }
+    let newest = 0u64
+    for i in 0..a.models.len() { if a.models[i].released > a.models[newest].released { newest = i } }
+    a.set_model(a.models[newest].provider.clone(), a.models[newest].id.clone())
+    a.guess = .Some((a.chat.provider.clone(), a.chat.model.clone()))
+}
+
+/// Whether the model on the screen was only taken because there was no other word.
+fn App.guessed(a: App) -> bool { a.guess is .Some(g) && g.0 == a.chat.provider && g.1 == a.chat.model }
+
+/// Keeps a prompt in the box until the models are there, and then sends it. False when there is nothing to wait for.
+fn App.waits_for_models(mut a: App) -> bool {
+    let .Some(o) = a.own else { return false }
+    if !a.chat.model.is_empty() && a.online { return false }
+    if a.online && !o.links.is_empty() && o.loading().is_empty() { return false }
+    a.access.first = a.input.text().clone()
+    a.access.held = true
+    true
+}
+
+/// Whether all providers have said what models they have.
+fn App.knows_models(a: App) -> bool { a.own is .Some(o) && !o.links.is_empty() && o.loading().is_empty() && !(a.models.is_empty() && o.links.any({ l => l.connected && l.models == "ready" })) && !a.lists.any({ l => l.0 is .Models | .Links }) }
+
+/// What a prompt waits for.
+fn App.waiting_words(a: App) -> str {
+    if !a.access.held || a.access.first != a.input.text() { return "" }
+    let names = if a.own is .Some(o) { o.loading() } else { [] }
+    if names.is_empty() { "" } else { "Loading the models of ${tidy(names[0])}" }
+}
+
+/// Whether a prompt has to wait until there is a model. Opens the menu that leads to one.
+fn App.needs_model(mut a: App) -> bool {
+    let .Some(o) = a.own else { return false }
+    if !a.chat.model.is_empty() { return false }
+    let any = o.links.any({ l => l.connected || (l.models == "loading" && !engine.is_local_server(l.id)) })
+    let some = !a.models.is_empty()
+    a.show(if any && some { .Models } else { .Connect })
+    a.tell(.Warning, if !any { "Connect a provider first" } else if some { "Pick a model first" } else { why_no_models(o.links) })
+    true
+}
+
+/// Why the connected providers have not given any model.
+priv fn why_no_models(links: Vec<Link>) -> str {
+    for l in links { if l.models == "loading" && (l.connected || !engine.is_local_server(l.id)) { return "Still loading the models of ${tidy(l.name)}" } }
+    for l in links { if l.connected && l.models == "refused" { return if l.by_account { "ChatGPT did not accept the sign-in" } else { "${tidy(l.name)} did not accept its key" } } }
+    "No provider answered. Is there a connection?"
+}
+
+/// Says once what it means that the account is used, as OpenAI asks apps to.
+priv fn draw_welcome(a: App, cols: u64, mut v: tui.View<Msg>) {
+    let wide = std.num.min(64, if cols > 4 { cols - 4 } else { cols })
+    v.overlay("welcome", tui.Overlay { width: cells(wide), background: a.colors.panel, padding: .xy(2, 1), backdrop_alpha: a.colors.veil() }) { mut v =>
+        v.text("You're using your ChatGPT plan", .{ foreground: a.colors.ink(.Base), bold: true })
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        v.text("Requests to OpenAI's models in ocb now count towards your ChatGPT plan or credits. You can see and limit that in the settings of ChatGPT:", .{ foreground: a.colors.ink(.Body), wrap: true, width: .Fill })
+        v.text("https://chatgpt.com/settings/usage", .{ foreground: a.colors.ink(.Link) })
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        draw_hint(a.colors, "enter", "Got it", mut v)
+    }
+}
+
+/// The box a key is typed in. It shows how many characters there are, never which.
+fn draw_secret(a: App, cols: u64, mut v: tui.View<Msg>) {
+    let .Some(o) = a.own else { return }
+    if o.welcome { draw_welcome(a, cols, mut v); return }
+    let wide = std.num.min(64, if cols > 4 { cols - 4 } else { cols })
+    let name = o.to.clone()
+    for row in engine.catalogue_rows() { if row.0 == o.to { name = row.1.clone() } }
+    for l in o.links { if l.id == o.to && !l.by_account { name = l.name.clone() } }
+    v.overlay("secret", tui.Overlay { width: cells(wide), background: a.colors.panel, padding: .xy(2, 1), backdrop_alpha: a.colors.veil() }) { mut v =>
+        v.row(tui.Box { width: .Fill }) { mut v =>
+            v.text(tidy(name), .{ foreground: a.colors.ink(.Base), bold: true })
+            v.spacer(.Fill, .Hug)
+            v.text("esc", .{ foreground: a.colors.ink(.Muted) })
+        }
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        let note = plan_note(o.to)
+        if !note.is_empty() {
+            v.text(note, .{ foreground: a.colors.ink(.Warn), wrap: true, width: .Fill })
+            v.spacer(.Hug, .Fixed { cells: 1 })
+        }
+        if o.sent { v.text("${spinner(a)} Checking the key and loading models", .{ foreground: a.colors.ink(.Primary) }) } else {
+            let n = o.secret.text().len()
+            let shown = std.num.min(n, if wide > 8 { wide - 8 } else { 1 })
+            v.input_box("key", if n == 0 { "API key" } else { std.text.repeat("•", shown) }, .{
+                foreground: a.colors.ink(.Base), background: a.colors.panel, placeholder_color: a.colors.ink(.Muted), height: .Fixed { cells: 1 },
+                cursor_col: shown.to_u32(), is_placeholder: n == 0,
+            })
+            v.spacer(.Hug, .Fixed { cells: 1 })
+            if o.problem.is_empty() {
+                v.text(if n == 0 { "Paste your key and press enter. It is saved on this computer and only sent to ${tidy(name)}." } else { "$n characters. Press enter to connect" }, .{ foreground: a.colors.ink(.Muted), wrap: true, width: .Fill })
+            } else { v.text(tidy(o.problem), .{ foreground: a.colors.ink(.Error), wrap: true, width: .Fill }) }
+        }
+    }
+}
+
+// --- Several keys for one provider ---
+
+const ADD_KEY: str = "add"
+
+priv fn App.keys_of(a: App) -> Vec<(str, str)> {
+    if a.own is .Some(o) { for l in o.links { if l.id == a.choose.of && !l.by_account { return l.keys.clone() } } }
+    []
+}
+
+fn App.accounts_look(a: App) -> ListLook {
+    if !a.choose.names.is_empty() { return ListLook { title: "Rename account", hint: "Account name", empty: "", foot: "submit enter" } }
+    let own = a.at < a.items.len() && a.items[a.at].key != ADD_KEY
+    // Another one can be added first, so the one in use only has its sign, and is not highlighted.
+    ListLook { title: a.provider_name(a.choose.of), groups: true, ranked: false, foot: if own { "rename ${a.shown_keys("dialog.integration.rename")}   delete ${a.shown_keys("dialog.integration.delete")}" } else { "" } }
+}
+
+fn App.account_items(a: App) -> Vec<Item> {
+    if !a.choose.names.is_empty() { return [] }
+    let out: Vec<Item> = [Item { key: ADD_KEY, label: "Add account" }]
+    let list = a.keys_of()
+    let used = if list.is_empty() { "" } else { list[0].0.clone() }
+    list.sort_by { x, y => lower(x.1).cmp(lower(y.1)).then(x.0.cmp(y.0)) }
+    for k in list { let sure = k.0 == a.choose.doomed; out.push(Item { key: k.0.clone(), label: if sure { "Press ${a.shown_keys("dialog.integration.delete")} again to confirm" } else { k.1.clone() }, group: "Connected accounts", mark: if k.0 == used { "●" } else { "" }, danger: sure }) }
+    out
+}
+
+fn App.account_picked(mut a: App, key: str) {
+    if key == ADD_KEY { a.choose.adds = a.choose.of.clone(); a.enter_key(a.choose.of.clone()); return }
+    let list = a.keys_of()
+    if !list.is_empty() && list[0].0 != key { a.ask_part(.Choose, .Post, "/api/credential/${path_part(key)}/activate", "{}", "account") }
+    a.menu = .Accounts
+}
+
+/// Has the highlighted key get a name, or forgets it at the second press.
+fn App.rename_account(mut a: App) {
+    if a.at >= a.items.len() || a.items[a.at].key == ADD_KEY { return }
+    a.choose.names = a.items[a.at].key.clone()
+    let label = a.items[a.at].label.clone()
+    a.filter.clear()
+    let _ = a.filter.insert(label)
+    a.fill()
+}
+
+fn App.forget_account(mut a: App) {
+    if a.at >= a.items.len() || a.items[a.at].key == ADD_KEY { return }
+    let key = a.items[a.at].key.clone()
+    if a.choose.doomed != key { a.choose.doomed = key } else {
+        a.choose.doomed = ""
+        if a.keys_of().len() == 1 { a.close_menu(); a.tell(.Success, "Disconnected ${a.provider_name(a.choose.of)}") }
+        a.ask_part(.Choose, .Delete, "/api/credential/${path_part(key)}", "", "account")
+    }
+    if a.menu == .Accounts { a.refill() }
+}
+
+/// Keys of the box with a name.
+fn App.account_key(mut a: App, code: u32) -> Option<tui.Action> {
+    if a.choose.names.is_empty() || !(code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER) { return .None }
+    let (key, label) = (std.mem.take(mut a.choose.names), a.filter.text().trim().clone())
+    if code == terminal.KEY_ENTER && !label.is_empty() { a.ask_part(.Choose, .Patch, "/api/credential/${path_part(key)}", "{\"label\":${quote(label)}}", "account") }
+    a.filter.clear()
+    a.fill()
+    .Some(.Redraw)
+}

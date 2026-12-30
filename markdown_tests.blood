@@ -1,0 +1,124 @@
+namespace ocb
+
+priv fn plain(page: Page) -> str {
+    let out = ""
+    for i in 0..page.len() {
+        let l = page.line(i)
+        out.push(std.text.repeat(" ", l.indent))
+        out.push(l.text)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn drawn(src: str, width: u64, indent: u64) -> Page {
+    let out = Page.new()
+    markdown(src, Frame { width, indent }, mut out)
+    out
+}
+
+test "the recorded reply renders like OpenCode draws it" {
+    let src = "Done:\n- Edited `notes.txt`: `world` → `blood`\n- `cat` output: `hello blood`\n\n```ts\nconst notes = \"hello blood\";\n```"
+    let got = plain(drawn(src, 80, 0))
+    assert got == "Done:\n\n- Edited notes.txt: world → blood\n- cat output: hello blood\n\nconst notes = \"hello blood\";\n"
+}
+
+test "code is highlighted" {
+    let l = drawn("```ts\nconst x = 1\n```", 80, 0)
+    assert l.line(0).runs[0].ink == .Keyword
+}
+
+test "nested and numbered lists" {
+    let got = plain(drawn("1. one\n2. two\n   - deep\n3. three", 80, 0))
+    assert got == "1. one\n2. two\n   - deep\n3. three\n"
+}
+
+/// The same with the bars of quotes, and without the blanks at the ends of rows.
+priv fn seen(src: str, width: u64) -> str {
+    let page = drawn(src, width, 0)
+    let out = ""
+    for i in 0..page.len() {
+        let l = page.line(i)
+        let row = ""
+        for x in 0..l.indent { row.push(if x < MOST_BARS && l.bars >> x.to_u32() & 1 == 1 { QUOTE_BAR } else { " " }) }
+        row.push(l.text)
+        out.push("${row.trim_end_view()}\n")
+    }
+    out
+}
+
+test "blank rows stand between the items of a list when a blank line is in one or behind one, as in OpenCode" {
+    assert seen("Tight:\n- a\n- b\n\nAfter", 80) == "Tight:\n\n- a\n- b\n\nAfter\n"
+    assert seen("- a\n- b\n\n- c", 80) == "- a\n\n- b\n\n- c\n"
+    assert seen("- first\n\n  second of first\n- b", 80) == "- first\n\n  second of first\n\n- b\n"
+    // Only the list itself counts, not one inside it or around it.
+    assert seen("- a\n  - x\n\n  - y\n- b", 80) == "- a\n  - x\n\n  - y\n- b\n"
+    assert seen("- a\n  - x\n  - y\n\n- b", 80) == "- a\n\n  - x\n  - y\n\n- b\n"
+    assert seen("* one\n- other\n\n-\n- c", 80) == "- one\n\n- other\n\n-\n\n- c\n"
+}
+
+test "what follows the first paragraph of an item stands below its text" {
+    assert seen("3. Add tests:\n\n   ```python\n   assert 1\n   assert 2\n   ```\n\n   Then more, which goes on in the next row.", 24)
+        == "3. Add tests:\n\n   assert 1\n   assert 2\n\n   Then more, which goes\n   on in the next row.\n"
+    // Nothing stands apart in a tight list, and the first thing in an item stands behind its marker.
+    assert seen("- a\n  ```\n  x\n  ```\n- ```\n  y\n  z\n  ```\n- | t |\n  |---|\n  | 1 |\n- - in\n  - in 2\n- # Head\n  > said\n- > a\n\n", 11)
+        == "- a\n  x\n- y\n  z\n- ┌───────┐\n  │ t     │\n  ├───────┤\n  │ 1     │\n  └───────┘\n- - in\n  - in 2\n- Head\n  │ said\n- │ a\n"
+}
+
+test "numbers end below each other and boxes to tick are drawn" {
+    assert seen("8. eight\n9. nine is long\n   1. in\n10. ten", 12) == " 8. eight\n 9. nine is\n    long\n    1. in\n10. ten\n"
+    assert seen("- [x] done and more\n- [ ] open\n\n  under it\n", 14) == "- ☑ done and\n    more\n\n- ☐ open\n\n    under it\n"
+}
+
+test "a quote has its bar on blank rows too, where it stands" {
+    assert seen("> one\n>\n> - a\n>\n>   b\n\nafter\n\n- > in\n  >\n  > > deep\n\n  out", 40) == "│ one\n│\n│ - a\n│\n│   b\n\nafter\n\n- │ in\n  │\n  │ │ deep\n\n  out\n"
+    assert seen(">\n\nafter\n\n```\n\n```\n\nend", 40) == "│\n\nafter\n\n\n\nend\n"
+}
+
+test "the recorded lists look as OpenCode 2.6.6 drew them" {
+    provide { std.sys.Host } {
+        let all = std.sys.Fs.read_text("testdata/lists.txt")?
+        // Each has what was written, and what the real program showed of it in 93 columns.
+        let parts = all.split("\n=====\n")
+        assert parts.len() == 14
+        for i in 0..7 { assert seen(parts[2 * i], 93).trim_end() == parts[2 * i + 1].trim_end() }
+    }
+}
+
+test "a table lines its columns up" {
+    // All of the width is used, and a number can stand at the right.
+    let got = plain(drawn("| a | bb |\n|---|--:|\n| long | `x` |", 21, 0))
+    assert got == "┌──────────┬────────┐\n│ a        │     bb │\n├──────────┼────────┤\n│ long     │      x │\n└──────────┴────────┘\n"
+    // What is too wide goes on in its own cell.
+    let narrow = plain(drawn("| a | b |\n|---|---|\n| one two three | x |", 16, 0))
+    assert narrow.contains("│ one two  │") && narrow.contains("│ three    │")
+    for l in narrow.split("\n") { assert width_of(l) <= 16 }
+}
+
+test "a table that is too wide takes from its wide columns, so that short words stay whole" {
+    // As OpenCode 2.6.6 drew them.
+    assert column_widths([7, 10, 18, 8, 117], 95) == [9, 12, 19, 10, 45]
+    assert column_widths([7, 10, 18, 8, 117], 33) == [5, 5, 6, 5, 12]
+    assert column_widths([13, 40, 9], 35) == [10, 16, 9]
+    assert column_widths([50, 50, 50], 35) == [12, 12, 11]
+    assert column_widths([24, 3, 3, 4, 42], 33) == [9, 4, 4, 5, 11]
+    assert column_widths([60, 2, 12, 110, 1, 60, 5, 1], 48) == [9, 3, 5, 12, 3, 9, 4, 3]
+    assert column_widths([40, 8, 32, 4, 14, 19, 9, 16, 26, 26, 32], 45) == [5, 3, 5, 3, 4, 4, 4, 4, 4, 4, 5]
+    assert column_widths([2, 3], 20) == [10, 10]
+    assert column_widths([50, 50, 50], 4) == [3, 3, 3]
+}
+
+test "the columns of a table fill the room they have" (seed: u64, mut random: std.Tape) {
+    let wanted = [1 + random.pick([4u64, 30, 400][random.pick(3)]) for _ in 0..random.pick(12) + 1]
+    let room = random.pick(200)
+    let sum: u64 = 0
+    for w in column_widths(wanted, room) { assert w >= 3; sum += w }
+    assert sum == std.num.max(room, 3 * wanted.len())
+}
+
+test "unfinished markdown never traps" (seed: u64, mut random: std.Tape) {
+    let full = "# Hi\n\n**bold *it* ~~no~~** [a](b)\n\n> quote\n\n- [x] t\n  1. z\n\n| a | b |\n|--|--|\n| 1 \\| 2 | é |\n\n```rs\nfn x() {}\n"
+    let at = full.floor_char_boundary(random.pick(full.len() + 1))
+    let lines = drawn(full[0..at], random.pick(60) + 1, random.pick(6))
+    assert lines.len() < 400
+}

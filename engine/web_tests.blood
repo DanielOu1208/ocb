@@ -1,0 +1,34 @@
+namespace engine
+
+test "addresses are read as a browser reads them" {
+    let same = "https://example.com/a/b?q=1"
+    for text in [same.clone(), " https://EXAMPLE.com:443/a/./x/../b?q=1#part\n", "HTTPS:\\\\example.com\\a\\b?q=1", "https:///example.com/a/b?q=1", "https://%65xample.com/a/b?q=1", "ht\ttps://example.com/a/b?q=1"] { assert web_address(text) == .Some(same.clone()) }
+    assert web_address("http://example.com") == .Some("http://example.com/") && web_address("http://example.com?x y") == .Some("http://example.com/?x%20y")
+    assert web_address("http://h/é \"<{}>?é'{}") == .Some("http://h/%C3%A9%20%22%3C%7B%7D%3E?%C3%A9%27{}")
+    // One place has many names.
+    for text in ["http://127.1/", "http://2130706433", "http://0x7f.0.0.1/", "http://0177.0.0.1", "http://127.0.0.1.:80/"] { assert web_address(text) == .Some("http://127.0.0.1/") }
+    assert web_address("http://[::1]:8080/x") == .Some("http://[::1]:8080/x") && web_address("http://1.2.3.example/") == .Some("http://1.2.3.example/")
+    for text in ["file:///etc/hosts", "ftp://h/x", "example.com/x", "localhost:80/x", "javascript:x", "", "http://", "http:///", "http://me@h/", "http://me:pw@h/", "https://good.example@evil.example/", "http://a b/", "http://h:99999/", "http://1.2.3.4.5/", "http://256.1.1.1/", "http://münchen.example/", "http://h\"/x"] { assert web_address(text).is_none() }
+}
+
+test "where a page sends us on to is found from where it stands" {
+    let base = "https://h:8443/a/b?q"
+    for (to, want) in [("/x", "https://h:8443/x"), ("x?y", "https://h:8443/a/x?y"), ("../x", "https://h:8443/x"), ("?z", "https://h:8443/a/b?z"), ("//other/x", "https://other/x"), ("http://o/#f", "http://o/"), ("", base.clone()), ("https:x", "https://h:8443/a/x"), ("\\\\other\\x", "https://other/x")] { assert web_address(to, base) == .Some(want.clone()) }
+    for to in ["file:///etc/hosts", "data:text/plain,x", "http://me:secret@h/", "javascript:alert(1)"] { assert web_address(to, base).is_none() }
+}
+
+test "a rule counts where an address leads, and not where it seems to" {
+    let rules: Vec<Rule> = [Rule { action: "webfetch", resource: "*", effect: .Allow }, Rule { action: "webfetch", resource: "http://h.example/*", effect: .Deny }, Rule { action: "webfetch", resource: "http://h.example/public/*", effect: .Allow }]
+    for url in ["http://h.example/secret/b", "http://h.example/public/../secret/b", "http://h.example/public/%2e%2e/secret/c", "http://h.example/public\\..\\secret/d"] { assert !may_fetch(rules, url) }
+    assert may_fetch(rules, "http://h.example/public/a") && may_fetch(rules, "http://H.example/secret/../public/a")
+    // The person reads what the model wrote.
+    assert web_want("http://h.example/a").on == [["http://h.example/a"]]
+}
+
+test "a rule about a site holds however its address is written, and always is for the site" {
+    let rules: Vec<Rule> = [Rule { action: "webfetch", resource: "*", effect: .Allow }, Rule { action: "webfetch", resource: "https://evil.example/*", effect: .Deny }]
+    for url in ["https://evil.example/x", "https://evil.example", "HTTPS://Evil.Example/x", "https://evil.example./x", "https:\\\\evil.example\\x", "https://evil.example:443/x#y", "https://%65vil.example/"] { assert !may_fetch(rules, url) }
+    assert may_fetch(rules, "https://evil.example.org/x") && may_fetch(rules, "http://evil.example/x")
+    assert site_of("https://h.example/a?b") == ["https://h.example", "https://h.example/*"] && site_of("https://h.example") == ["https://h.example", "https://h.example/*"]
+    assert site_of("https://h*.example/a?b").is_empty() && site_of("nonsense") == ["nonsense"]
+}

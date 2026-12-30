@@ -1,0 +1,298 @@
+namespace ocb
+
+// Boxes in windows too small for all of them. What a key would do has to be on the screen.
+
+priv fn asked_for(command: str) -> App {
+    let a = opened()
+    let _ = event(mut a, "permission.asked", "{\"id\":\"per_1\",\"sessionID\":\"ses_1\",\"action\":\"shell\",\"resources\":[${quote(command)}],\"save\":[\"npm test\"]}")
+    a
+}
+
+/// The keys that could answer something.
+const ANSWERS: [u32; 6] = [terminal.KEY_ENTER, terminal.KEY_ESCAPE, ' ', '1', terminal.KEY_TAB, 'y']
+
+/// Whether the screen says that nothing can be answered here. In the narrowest there is not a letter of it.
+priv fn is_told_small(s: str, cols: u16) -> bool { cols < 10 || s.contains("┃  This") }
+
+/// What the highlighted button of a permission request says, long or short.
+priv fn button_shown(s: str, choice: str) -> bool {
+    match choice { "once" => s.contains("Once") || s.contains("Allow once"), "always" => s.contains("Always"), _ => s.contains("Reject") }
+}
+
+test "a permission request can be answered in any window that can show it, and in no other" {
+    let long = std.text.join(["make step$i" for i in 0u64..12], "\n")
+    for command in ["npm test", long] {
+        for rows in 1u16..13 {
+            for cols in [3u16, 9, 16, 17, 20, 24, 33, 80] {
+                for steps in 0u64..3 {
+                    let a = asked_for(command)
+                    for _ in 0..12 { let _ = screen(mut a, cols, rows); let _ = press(mut a, terminal.KEY_DOWN) }
+                    for _ in 0..steps { let _ = press(mut a, terminal.KEY_RIGHT) }
+                    let s = screen(mut a, cols, rows)
+                    if a.cramped {
+                        assert is_told_small(s, cols)
+                        for k in ANSWERS { let _ = press(mut a, k) }
+                        assert a.outbox.is_empty()
+                        // At this width the request fits on one row. The long one, and what would always be allowed, need another.
+                        assert cols < 17 || rows < 3 || cols < 80
+                        // Nothing is lost by waiting for a bigger window.
+                        assert screen(mut a, 80, 30).contains("Allow once")
+                        a_moment(mut a)
+                        let _ = press(mut a, terminal.KEY_ENTER)
+                        assert !a.outbox.is_empty()
+                        continue
+                    }
+                    let choice = answers(a.chat.asks[0])[a.answer].0
+                    assert button_shown(s, choice)
+                    // What it would allow for good stands there instead of the request.
+                    if choice == "always" { assert s.contains("- npm test") || cols < 80 || rows < 9 }
+                    let _ = press(mut a, terminal.KEY_ENTER)
+                    assert a.outbox[0].body == "{\"decision\":\"$choice\"}"
+                }
+            }
+        }
+    }
+}
+
+test "what would always be allowed stands there while that is highlighted" {
+    let a = asked_for(std.text.join(["make step$i" for i in 0u64..30], "\n"))
+    for _ in 0..5 { let _ = screen(mut a, 80, 30); let _ = press(mut a, terminal.KEY_DOWN) }
+    let s = screen(mut a, 80, 30)
+    assert s.contains("Allow once  Always allow  Reject") && s.contains("make step9") && !s.contains("- npm test")
+    let _ = press(mut a, terminal.KEY_RIGHT)
+    let good = screen(mut a, 80, 30)
+    assert good.contains("This will always allow the following patterns for this project.") && good.contains("- npm test") && !good.contains("make step")
+    let _ = press(mut a, terminal.KEY_RIGHT)
+    assert screen(mut a, 80, 30).contains("$$ make step0")
+    let _ = press(mut a, terminal.KEY_LEFT)
+    a_moment(mut a)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.outbox[0].body == "{\"decision\":\"always\"}"
+}
+
+test "a request can have the whole window" {
+    let a = asked_for(std.text.join(["make step$i" for i in 0u64..40], "\n"))
+    assert !screen(mut a, 120, 40).contains("make step30") && screen(mut a, 120, 40).contains("ctrl+f fullscreen")
+    let _ = press(mut a, 'f', terminal.MOD_CTRL)
+    let s = screen(mut a, 120, 40)
+    assert s.contains("make step30") && s.contains("ctrl+f minimize") && s.contains("Allow once")
+    // Escape makes it small again before it refuses anything.
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.outbox.is_empty() && !screen(mut a, 120, 40).contains("make step30")
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.outbox[0].body == "{\"decision\":\"reject\"}"
+}
+
+test "requests say what they are about in OpenCode's words" {
+    for (data, says) in [
+        ("\"action\":\"read\",\"resources\":[\".env\"]", ["→ Read .env", "Path: .env"]), ("\"action\":\"glob\",\"resources\":[\"*.ts\"]", ["✱ Glob \"*.ts\"", "Pattern: *.ts"]),
+        ("\"action\":\"external_directory\",\"resources\":[\"/x/outside/*\"]", ["← Access external directory /x/outside", "- /x/outside/*"]), ("\"action\":\"webfetch\",\"resources\":[\"http://a.b/c\"]", ["% WebFetch http://a.b/c", "URL: http://a.b/c"]),
+        ("\"action\":\"subagent\",\"resources\":[\"explore\"],\"metadata\":{\"input\":{\"description\":\"Look around\"}}", ["# Explore Subagent", "◉ Look around"]), ("\"action\":\"skill\",\"resources\":[\"opencode\"]", ["⚙ Call tool skill", "Tool: skill"]),
+        ("\"action\":\"shell\",\"resources\":[\"git push\",\"rm x\"],\"metadata\":{\"command\":\"git push && rm x\"}", ["△ Permission required", "$$ git push && rm x"]),
+    ] {
+        let a = opened()
+        let _ = event(mut a, "permission.asked", "{\"id\":\"per_1\",\"sessionID\":\"ses_1\",$data}")
+        let s = screen(mut a, 100, 40)
+        for x in says { assert s.contains(x) }
+    }
+}
+
+test "with autoaccept nothing is asked but what has to be, and the prompt says so" {
+    let a = opened()
+    assert !a.accepts_all() && !screen(mut a, 100, 40).contains(" auto ")
+    a.access.auto = true
+    assert screen(mut a, 100, 40).contains("Build auto · ")
+    let _ = event(mut a, "session.created", r#"{"sessionID":"ses_kid","parentID":"ses_1"}"#)
+    for (id, sid) in [("per_1", "ses_1"), ("per_2", "ses_kid"), ("per_3", "ses_far")] { let _ = event(mut a, "permission.asked", "{\"id\":\"$id\",\"sessionID\":\"$sid\",\"action\":\"read\",\"resources\":[\".env\"]}") }
+    let sent = [r.path.clone() for r in a.outbox if r.path.contains("/permission/") && r.path.ends_with("/reply")]
+    assert sent == ["/api/session/ses_1/permission/per_1/reply", "/api/session/ses_kid/permission/per_2/reply"] && a.front() == .Prompt
+    let _ = event(mut a, "permission.asked", r#"{"id":"per_4","sessionID":"ses_1","action":"shell","resources":["x"],"metadata":{"required":true}}"#)
+    assert screen(mut a, 100, 40).contains("Permission required")
+    // The setting does the same.
+    let b = opened()
+    b.options.permissions = "autoaccept"
+    assert b.accepts_all()
+}
+
+test "a new width does not lose the place in a request" {
+    let a = asked_for(std.text.join(["make step$i ${std.text.repeat("with many words ", 9)}end$i" for i in 0u64..12], "\n"))
+    for _ in 0..20 { let _ = screen(mut a, 40, 12); let _ = press(mut a, terminal.KEY_DOWN) }
+    let s = screen(mut a, 150, 12)
+    assert s.contains("step3") && !s.contains("step1")
+    for _ in 0..20 { let _ = press(mut a, terminal.KEY_DOWN); let _ = screen(mut a, 150, 12) }
+    assert screen(mut a, 150, 12).contains("end11")
+}
+
+test "a question can be answered in any window that can show it, and in no other" {
+    let field = r#"{"key":"c","type":"string","title":"Which one","description":"It matters\nquite\na\nlot","required":true,"custom":true,"options":[{"value":"1","label":"One"},{"value":"2","label":"Two"},{"value":"3","label":"Three"},{"value":"4","label":"Four"}]}"#
+    for rows in 1u16..13 {
+        for cols in [3u16, 9, 16, 17, 24, 80] {
+            for steps in 0u64..6 {
+                let a = asked(field)
+                for _ in 0..steps { let _ = press(mut a, terminal.KEY_DOWN) }
+                let s = screen(mut a, cols, rows)
+                if is_told_small(s, cols) {
+                    assert cols < 17 || rows < 2
+                    for k in ANSWERS { let _ = press(mut a, k) }
+                    assert a.outbox.is_empty() && a.chat.forms[0].row == steps % 5 && a.box.is_empty()
+                    continue
+                }
+                let row = steps % 5
+                assert s.contains("${row + 1}. ")
+                // What was left out of the question is told.
+                assert s.contains("lot") || s.contains("…")
+                if row == 4 { continue }
+                let _ = press(mut a, terminal.KEY_ENTER)
+                assert answer_sent(a) == "$REPLY {\"answer\":{\"c\":\"${row + 1}\"}}"
+            }
+            // What is typed shows its last row.
+            let b = asked(r#"{"key":"why","type":"string","title":"Why","required":true},{"key":"ok","type":"boolean"}"#)
+            paste(mut b, "l1\nl2\nl3\nl4\nl5\nl6")
+            let t = screen(mut b, cols, rows)
+            if is_told_small(t, cols) { continue }
+            assert has_row(t, "l6")
+        }
+    }
+}
+
+test "every answer can be read before they are sent, however low the window is" {
+    let fields = std.text.join(["{\"key\":\"k$i\",\"type\":\"boolean\",\"title\":\"Sure $i\",\"default\":true}" for i in 0u64..9], ",")
+    for rows in 1u16..20 {
+        let a = asked(fields)
+        for _ in 0..9 { let _ = press(mut a, terminal.KEY_TAB) }
+        assert a.chat.forms[0].reviewing()
+        let s = screen(mut a, 80, rows)
+        if is_told_small(s, 80) {
+            assert rows < 3
+            let _ = press(mut a, terminal.KEY_ENTER)
+            assert a.outbox.is_empty()
+            continue
+        }
+        assert s.contains("enter submit") && s.contains("Sure 0: Yes")
+        for i in 0..9 {
+            assert screen(mut a, 80, rows).contains("Sure $i: Yes")
+            let _ = press(mut a, terminal.KEY_DOWN)
+        }
+        let _ = press(mut a, terminal.KEY_ENTER)
+        assert answer_sent(a).starts_with(REPLY)
+    }
+}
+
+test "enter picks from the slash menu that hides a request in a low window" {
+    let a = opened()
+    write(mut a, "/mod")
+    let _ = event(mut a, "permission.asked", r#"{"id":"per_1","sessionID":"ses_1","action":"shell","resources":["ls"]}"#)
+    assert screen(mut a, 80, 4).contains("/models")
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    let s = screen(mut a, 80, 4)
+    assert s.contains("$$ ls") && s.contains("Reject") && a.outbox.is_empty()
+}
+
+test "a request shows what stands in a terminal's control string" {
+    // What follows such a mark is never drawn, up to its end or to the end of all.
+    for (from, to) in [("\u{1b}P", "\u{1b}\\"), ("\u{1b}]0;", "\u{7}"), ("\u{1b}_", "\u{1b}\\"), ("\u{90}", "\u{9c}"), ("\u{9d}", "\u{7}"), ("\u{1b}P", "")] {
+        let a = asked_for("echo one $from; touch hidden; echo $to two")
+        let s = screen(mut a, 120, 30)
+        assert s.contains("$$ echo one \\u{") && s.contains("; touch hidden; echo ") && s.contains(" two")
+        assert !terminal.has_term_hazard(s.replace("\n", ""))
+        let b = opened()
+        let file = "/tmp/out$from-evil$to/x.txt"
+        let patch = "@@ -0,0 +1,3 @@\n+a\r\n+${from}hidden line$to\n+b👩\u{200d}🔧"
+        let _ = event(mut b, "permission.asked", "{\"id\":\"per_1\",\"sessionID\":\"ses_1\",\"action\":\"edit\",\"resources\":[${quote(file)}],\"metadata\":{\"files\":[{\"file\":${quote(file)},\"patch\":${quote(patch)},\"additions\":3,\"deletions\":0}]}}")
+        let t = screen(mut b, 120, 30)
+        assert t.contains("/tmp/out\\u{") && t.contains("-evil") && t.contains("hidden line")
+        // The end of a line in a Windows file is no news, and an emoji stays whole.
+        assert has_row(t, "a") && t.contains("b👩\u{200d}🔧")
+    }
+}
+
+test "a request with nothing to show can be answered" {
+    for command in ["", "\n", "  \n "] {
+        let a = asked_for(command)
+        let s = screen(mut a, 100, 30)
+        assert s.contains("Permission required") && s.contains("Reject")
+        let _ = press(mut a, terminal.KEY_ESCAPE)
+        assert a.outbox[0].body == "{\"decision\":\"reject\"}"
+    }
+    let b = opened()
+    let _ = event(mut b, "permission.asked", r#"{"id":"per_1","sessionID":"ses_1","action":"edit","resources":[]}"#)
+    assert screen(mut b, 100, 30).contains("Allow once")
+    let _ = press(mut b, terminal.KEY_ENTER)
+    assert b.outbox[0].body == "{\"decision\":\"once\"}"
+    // A form of which no field applies.
+    let c = asked(r#"{"key":"k","type":"string","title":"K","hidden":true,"default":"x"}"#)
+    assert screen(mut c, 100, 30).contains("esc dismiss")
+    let _ = press(mut c, terminal.KEY_ESCAPE)
+    assert !c.outbox.is_empty()
+}
+
+test "a request that a menu covers cannot be answered until it was seen" {
+    for menu in [Menu.Models, .Agents, .Slash] {
+        let a = running()
+        if menu == .Slash { write(mut a, "/age") } else { write(mut a, "next"); a.show(menu) }
+        let _ = event(mut a, "permission.asked", r#"{"id":"per_1","sessionID":"ses_1","action":"shell","resources":["rm -rf build"]}"#)
+        for _ in 0..30 { let _ = a.on(.Tick) }
+        // One for the menu, and for the one that the slash menu leads to.
+        while a.menu != .None { let _ = press(mut a, terminal.KEY_ENTER) }
+        a.outbox.clear()
+        for _ in 1u64..GUARD {
+            let _ = press(mut a, terminal.KEY_ENTER)
+            assert a.outbox.is_empty()
+            let _ = a.on(.Tick)
+        }
+        let _ = a.on(.Tick)
+        let _ = press(mut a, terminal.KEY_ENTER)
+        assert a.outbox[0].body == "{\"decision\":\"once\"}"
+    }
+}
+
+test "what is typed while a request appears stays in the prompt" {
+    let shell = r#"{"id":"per_1","sessionID":"ses_1","action":"shell","resources":["ls"]}"#
+    let form = "{\"form\":{\"id\":\"frm_1\",\"sessionID\":\"ses_1\",\"title\":\"Q\",\"fields\":[$COLOURS]}}"
+    for (kind, data) in [("permission.asked", shell.clone()), ("form.created", form)] {
+        let a = running()
+        write(mut a, "and pl")
+        let _ = event(mut a, kind, data)
+        write(mut a, "eass")
+        let _ = press(mut a, terminal.KEY_BACKSPACE)
+        write(mut a, "e do")
+        let _ = press(mut a, terminal.KEY_ENTER, terminal.MOD_ALT)
+        write(mut a, "2 more")
+        assert a.outbox.is_empty() && a.box.is_empty() && a.input.text() == "and please do\n2 more"
+    }
+    // A new line never answers, and nothing is deleted that is out of sight.
+    let b = running()
+    write(mut b, "draft")
+    let _ = event(mut b, "permission.asked", shell)
+    for _ in 0..30 { let _ = b.on(.Tick) }
+    let _ = press(mut b, terminal.KEY_ENTER, terminal.MOD_ALT)
+    let _ = press(mut b, terminal.KEY_BACKSPACE)
+    assert b.outbox.is_empty() && b.input.text() == "draft"
+}
+
+test "ctrl-c refuses a request and leaves the prompt behind it alone" {
+    for data in [r#"{"id":"per_1","sessionID":"ses_1","action":"shell","resources":["ls"]}"#, ""] {
+        let a = opened()
+        write(mut a, "my draft")
+        if !data.is_empty() { let _ = event(mut a, "permission.asked", data) } else { let _ = event(mut a, "form.created", "{\"form\":{\"id\":\"frm_1\",\"sessionID\":\"ses_1\",\"title\":\"Q\",\"fields\":[$COLOURS]}}") }
+        // In a window too small to answer in it can only quit.
+        let _ = screen(mut a, 5, 1)
+        assert press(mut a, 'c', terminal.MOD_CTRL) == .Quit && a.outbox.is_empty()
+        let _ = screen(mut a, 100, 30)
+        assert press(mut a, 'c', terminal.MOD_CTRL) == .Redraw
+        assert a.outbox[0].tag == .Answered && (a.outbox[0].method == .Delete || a.outbox[0].body == "{\"decision\":\"reject\"}")
+        assert a.input.text() == "my draft"
+    }
+}
+
+test "ctrl-d does not quit while an answer is typed" {
+    let a = asked(COLOURS)
+    write(mut a, "4")
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, terminal.KEY_DOWN)
+    write(mut a, "green")
+    assert a.box.text() == "green" && press(mut a, 'd', terminal.MOD_CTRL) != .Quit
+    assert a.box.text() == "green"
+    assert press(mut a, 'c', terminal.MOD_CTRL) != .Quit && a.box.is_empty()
+    assert press(mut a, 'd', terminal.MOD_CTRL) == .Quit
+}

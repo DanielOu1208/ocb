@@ -1,0 +1,26 @@
+namespace engine
+
+test "pages become the Markdown and the text that OpenCode makes of them" {
+    provide { std.sys.Host } {
+        // Made by OpenCode 2.6.6 itself.
+        let all = std.json.Value.parse(std.sys.Fs.read_text("testdata/pages.json")?)?
+        let wrong: Vec<str> = []
+        for i in 0..all.len() {
+            let x = all.at(i)?
+            let html = ocb.text_at(x, "html")
+            for (kind, got) in [("markdown", html_to_markdown(html)), ("text", html_to_text(html))] {
+                if got != ocb.text_at(x, kind) { wrong.push("$i $kind ${ocb.quote(html)}\n  want ${ocb.quote(ocb.text_at(x, kind))}\n  got  ${ocb.quote(got)}") }
+            }
+        }
+        assert all.len() == 409 && std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "a page that nests without end is read for its words, and one that never ends is cut" {
+    let deep = "<p>${std.text.repeat("<span>", 10_050)}too deep <script>s</script> <b>b</b></p>"
+    assert html_to_markdown(deep) == "too deep b"
+    let long = html_to_markdown("<p>${std.text.repeat("word &amp; ", 800_000)}</p><b>the end</b>")
+    assert long.len() <= MARKDOWN_MAX && long.starts_with("word & word") && !long.contains("the end")
+    // A text that only looks like a page costs no more than one that is one.
+    assert html_to_text(std.text.repeat("<", 200_000)).len() == 200_000 && html_to_markdown(std.text.repeat("&", 200_000)).len() == 200_000
+}

@@ -1,0 +1,233 @@
+namespace ocb
+
+// Choosing a theme, the terminal's own colours, theme files, and what is kept of a choice.
+
+/// The rows of the open menu that is a list, with the chosen one first.
+priv fn themed(a: App) -> (str, str) { (a.colors.name.clone(), a.looks.name.clone()) }
+
+/// Picks the entry with this name out of the open list.
+priv fn look_for(mut a: App, name: str) {
+    write(mut a, name)
+    while a.items[a.at].key != name { let _ = press(mut a, terminal.KEY_DOWN) }
+}
+
+test "the list has every theme, with the one in use highlighted" {
+    let a = ready()
+    write(mut a, "/themes")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .Themes && a.items.len() == 36 && a.items[a.at].key == "blood" && a.items[a.at].end == "current"
+    assert a.items.any({ i => i.key == "system" }) && a.items.any({ i => i.key == "opencode-classic" })
+    let s = screen(mut a, 100, 40)
+    assert s.contains("Search themes") && s.contains("catppuccin-frappe")
+}
+
+test "moving shows a theme at once, escape goes back, enter keeps it" {
+    let a = ready()
+    a.show(.Themes)
+    let _ = press(mut a, terminal.KEY_UP)
+    assert themed(a) == ("ayu", "blood")
+    // Typing previews the first hit, and an emptied search goes back.
+    write(mut a, "dracu")
+    assert themed(a) == ("dracula", "blood")
+    write(mut a, "x")
+    assert a.items.is_empty() && themed(a) == ("dracula", "blood")
+    for _ in 0..6 { let _ = press(mut a, terminal.KEY_BACKSPACE) }
+    assert themed(a) == ("blood", "blood") && a.items[a.at].key == "blood"
+    look_for(mut a, "nord")
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.menu == .None && themed(a) == ("blood", "blood") && a.colors == Palette.blood()
+    a.show(.Themes)
+    look_for(mut a, "nord")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .None && themed(a) == ("nord", "nord") && a.looks.kept() == "{\"name\":\"nord\"}\n"
+}
+
+test "dark or light follows the terminal, unless the settings say which" {
+    let a = ready()
+    // Nothing changes for blood, so nothing is drawn again.
+    assert a.on_input(.Background { light: true, rgb: .Some(0xffffff) }, b"") == .None && a.colors == Palette.blood()
+    a.show(.Themes)
+    look_for(mut a, "github")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert !a.colors.dark
+    assert a.on_input(.Background { light: false, rgb: .None }, b"") == .Redraw && a.colors.dark
+    assert a.on_input(.Background { light: false, rgb: .Some(0x101010) }, b"") == .None
+    a.looks.mode = "light"
+    a.wear("github")
+    assert !a.colors.dark && a.on_input(.Background { light: true, rgb: .None }, b"") == .None
+}
+
+/// Whether two colours are the same but for how they were rounded.
+priv fn near(a: u32, b: u32) -> bool {
+    for shift in [0u32, 8, 16] { if ((a >> shift) & 255) + 1 < ((b >> shift) & 255) || ((b >> shift) & 255) + 1 < ((a >> shift) & 255) { return false } }
+    true
+}
+
+test "the terminal's own colours make the same theme as in OpenCode" {
+    // The numbers are from its `generateSystem`, with these colours.
+    let sixteen = [0x1d1f21u32, 0xcc6666, 0xb5bd68, 0xf0c674, 0x81a2be, 0xb294bb, 0x8abeb7, 0xc5c8c6, 0x969896, 0xde935f, 0xa3be8c, 0x373b41, 0xb4b7b4, 0xe0e0e0, 0xa3685a, 0xffffff]
+    for (bg, fg, dark, muted, panel, raised, more, less) in [
+        (0x282c34u32, 0xabb2bfu32, true, 0xadadadu32, 0x343a44u32, 0x3b414du32, 0x474c3fu32, 0x4c393fu32),
+        (0x000000, 0xffffff, true, 0xb4b4b4, 0x111111, 0x191919, 0x282a17, 0x2d1616),
+        (0xfdf6e3, 0x657b83, false, 0x4b4b4b, 0xeeeeee, 0xe5e5e5, 0xf3eed2, 0xf6e2d2),
+        (0xffffff, 0x111111, false, 0x4b4b4b, 0xeeeeee, 0xe5e5e5, 0xf5f6ea, 0xf8eaea),
+    ] {
+        let l = Looks { told: [bg, fg] }
+        for c in sixteen { l.told.push(c) }
+        let r = l.of_terminal(dark) ?? [0; 23]
+        assert r[0] == fg && r[2] == muted && r[3] == 0x8abeb7 && r[4] == 0xcc6666 && r[8] == 0xb294bb && r[13] == 0xa3be8c && r[14] == 0xde935f
+        assert is_clear(r[16]) && r[17] == panel && r[18] == raised && near(r[19], more) && near(r[20], less)
+    }
+}
+
+test "the terminal is asked for its colours once, and only for the theme that is made of them" {
+    let a = ready()
+    a.show(.Themes)
+    look_for(mut a, "system")
+    // Until it answers, the theme looks as it does in OpenCode.
+    assert a.looks.ask && a.colors.name == "system" && a.colors.page == hex(0x080808)
+    a.looks.ask = false
+    assert a.on_input(.Foreground { rgb: 0xabb2bf }, b"") == .None
+    assert a.on_input(.Background { light: false, rgb: .Some(0x282c34) }, b"") == .Redraw
+    assert a.colors.page.is_default() && a.colors.panel == hex(0x343a44) && !a.looks.ask
+    assert a.on_input(.Palette { slot: 6, rgb: 0x8abeb7 }, b"") == .Redraw && a.colors.primary == hex(0x8abeb7)
+    // A terminal that turns to day says so without its new colours.
+    let _ = a.on_input(.Background { light: true, rgb: .None }, b"")
+    assert a.looks.ask
+    let asked = questions()
+    assert asked.starts_with("\u{1b}]10;?") && asked.contains("]4;15;?") && !asked.contains("]4;16;")
+}
+
+test "every theme made of a terminal's colours can be read" {
+    let pairs = all_pairs()
+    for (bg, fg) in [(0x000000u32, 0xffffffu32), (0x282c34, 0xabb2bf), (0x3f3f3f, 0xdcdccc), (0xfdf6e3, 0x657b83), (0xffffff, 0x000000), (0x0000aa, 0xaaaaaa)] {
+        for dark in [true, false] {
+            let l = Looks { told: [bg, fg], mode: if dark { "dark" } else { "light" } }
+            assert unreadable(Palette.of("system", l.of_terminal(dark) ?? [0; 23], bg), bg, pairs) == []
+        }
+    }
+}
+
+/// A theme file of the older format in which all colours are text on black, but for `more`.
+priv fn old_theme(more: str) -> str {
+    let out = "{\"defs\":{\"ink\":\"#eee\",\"deep\":\"#000000\"},\"theme\":{$more"
+    for name in OLD { if !more.contains("\"$name\"") { out.push("\"$name\":\"${if name.contains("ackground") || name.ends_with("Bg") { "deep" } else { "ink" }}\",") } }
+    "${out[..out.len() - 1]}}}"
+}
+
+priv fn fault_of(text: str) -> str { match try read_theme("x", text) { .Ok(_) => "", .Err(e) => e.text.clone() } }
+
+test "a theme file of the older format is read as OpenCode reads it" {
+    let d = read_theme("mine", old_theme("\"primary\":{\"dark\":\"#112233\",\"light\":\"error\"},\"error\":\"#abc\",\"warning\":208,\"accent\":1,\"background\":\"none\",\"diffAddedBg\":\"#00ff0080\","))?
+    assert d.dark[0] == 0xeeeeee && d.dark[3] == 0x112233 && d.light[3] == 0xaabbcc && d.dark[5] == 0xff8700 && is_clear(d.dark[16]) && d.dark[19] == 0x7f00ff00
+    assert numbered(9) == 0xff0000 && numbered(16) == 0 && numbered(231) == 0xffffff && numbered(232) == 0x080808 && numbered(255) == 0xeeeeee
+    for (text, why) in [
+        ("{", "line 1 is not valid JSON"), ("{}", "neither \"theme\" nor \"base\""), (old_theme("\"primary\":\"nope\","), "no colour \"nope\""),
+        (old_theme("\"primary\":\"error\",\"error\":\"primary\","), "back to itself"), (old_theme("\"primary\":\"#12\","), "\"#12\" is no colour"),
+        (old_theme("\"primary\":\"#12345é\","), "is no colour"), (old_theme("\"primary\":{\"dark\":\"#000\"},"), "no \"light\""), ("{\"theme\":{}}", "\"text\" is missing"),
+        (old_theme("\"primary\":\"\","), "no colour \"\""), (old_theme("\"primary\":[],"), "neither a text"),
+        (old_theme("\"primary\":${std.text.repeat("{\"dark\":", 60)}\"#000\"${std.text.repeat("}", 60)},"), "leads back"),
+    ] { assert fault_of(text).contains(why) }
+}
+
+const NEWEST: str = r##"{"base":{"text":{"base":"$hue.neutral.100","action":{"primary":{"base":"$text.base","$selected":"$hue.interactive.400"}},
+"feedback":{"error":{"base":"#ff0000"},"warning":{"base":"#ffff00"}}},"background":{"base":"#000000","raised":{"base":"$background.base","high":"#222222"}},
+"diff":{"highlight":{"added":"#00ff00","removed":"#ff0000"},"background":{"added":"#001100","removed":"#110000"}},
+"syntax":{"function":"#111111","keyword":"#121212","variable":"#131313","operator":"#141414","number":"#151515","type":"#161616"},
+"markdown":{"text":"$text.base","code":"#171717","link":"#181818"}},
+"dark":{"hue":{"gray":{"100":"#fafafa"},"blue":{"400":"#0000ff"},"interactive":"$hue.blue","neutral":"$hue.gray"},"background":{"raised":{"high":"#333333"}}}}"##
+
+test "a theme file of the newest format gives the colours that there are here" {
+    let d = read_theme("new", NEWEST)?
+    assert d.dark[0] == 0xfafafa && d.dark[2] == 0xfafafa && d.dark[3] == 0x0000ff && d.dark[17] == 0 && d.dark[18] == 0x333333 && d.dark[15] == 0x181818
+    // It is only for the dark, and says what of it is not used.
+    assert d.light == d.dark && !d.rest.is_empty()
+    assert fault_of(NEWEST.replace("\"dark\":", "\"other\":")).contains("neither \"dark\" nor \"light\"")
+    assert fault_of(NEWEST.replace("$$hue.blue", "$$hue.interactive")).contains("back to itself")
+    assert fault_of(NEWEST.replace("$$background.base", "$$nothing.here")).contains("\"nothing.here\" is missing")
+}
+
+test "themes from files are offered, later folders win, and a broken one says why" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ocb-themes")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (own, project) = ("${t.path()}/own", "${t.path()}/p/.opencode")
+        for d in [own.clone(), project.clone()] { std.sys.Fs.make_dir_all("$d/themes")? }
+        std.sys.write_text("$own/themes/nord.json", old_theme("\"primary\":\"#111111\","))?
+        std.sys.write_text("$project/themes/nord.json", old_theme("\"primary\":\"#00ff00\","))?
+        std.sys.write_text("$own/themes/mine.json", NEWEST)?
+        std.sys.write_text("$own/themes/broken.json", "{\n\n]")?
+        std.sys.write_text("$own/themes/blood.json", old_theme(""))?
+        std.sys.write_text("$own/themes/notes.txt", "")?
+        let a = ready()
+        a.looks.files = theme_files([(own.clone(), engine.Voice.Own), (project.clone(), engine.Voice.Project), ("${t.path()}/none", engine.Voice.Own)])
+        assert a.looks.files.len() == 5
+        a.show(.Themes)
+        a.looks.scan = false
+        assert a.items.len() == 38
+        look_for(mut a, "nord")
+        a.tend_looks()
+        assert a.colors.name == "nord" && a.colors.primary == hex(0x00ff00)
+        a.filter.clear()
+        a.fill()
+        look_for(mut a, "mine")
+        a.tend_looks()
+        assert a.colors.name == "mine" && screen(mut a, 100, 40).contains("Colours that this theme has only for")
+        a.filter.clear()
+        a.fill()
+        look_for(mut a, "broken")
+        a.tend_looks()
+        assert a.part_look(.Themes).foot.contains("broken.json cannot be used: line 3 is not valid JSON")
+        // Choosing it all the same leaves the one there was.
+        let _ = press(mut a, terminal.KEY_ENTER)
+        a.tend_looks()
+        assert a.menu == .None && themed(a) == ("blood", "blood") && a.told_last().contains("cannot be used")
+        a.show(.Themes)
+        a.looks.scan = false
+        assert a.colors == Palette.blood() && a.part_look(.Themes).foot.contains("blood.json is not used")
+    }
+}
+
+test "a choice is kept here, and the theme named in OpenCode's settings is not taken" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ocb-looks")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (home, data) = (t.path(), "${t.path()}/data/ocb")
+        let env = std.sys.EnvMap.from([("HOME", home.clone())])?
+        std.sys.Fs.make_dir_all("$home/.config/opencode/themes")?
+        let start = App.new("$home/p", home)
+        start.read_options(env, home, data)
+        assert start.colors == Palette.blood() && start.tabs.on && start.looks.news.is_empty()
+        std.sys.write_text("$home/.config/opencode/cli.json", "{ // mine\n \"theme\": {\"name\": \"github\", \"mode\": \"light\"}, \"tabs\": {\"mode\": \"off\"},\n}")?
+        let b = App.new("$home/p", home)
+        b.read_options(env, home, data)
+        assert themed(b) == (USUAL, USUAL) && b.colors == Palette.blood() && !b.tabs.on
+        // Nothing is kept as if it were chosen here.
+        let _ = b.on_input(.Background { light: true, rgb: .Some(0xffffff) }, b"")
+        b.tend_looks()
+        assert !std.sys.Fs.exists("$data/theme.json")?
+        b.show(.Themes)
+        look_for(mut b, "nord")
+        let _ = press(mut b, terminal.KEY_ENTER)
+        b.tend_looks()
+        let c = App.new("$home/p", home)
+        c.read_options(env, home, data)
+        assert themed(c) == ("nord", "nord") && !c.colors.dark
+        assert std.sys.Fs.read_text("$home/.config/opencode/cli.json")?.contains("github")
+        // A name leads to a file only inside the folders for themes.
+        for name in ["gone", "../../cli"] {
+            std.sys.write_text("$data/theme.json", "{\"name\":${quote(name)}}")?
+            let d = App.new("$home/p", home)
+            d.read_options(env, home, data)
+            assert d.colors == Palette.blood() && d.looks.news.contains("no theme \"$name\"")
+        }
+        std.sys.write_text("$home/.config/opencode/themes/gone.json", old_theme("\"primary\":\"#00ff00\","))?
+        std.sys.write_text("$data/theme.json", "{\"name\":\"gone\"}")?
+        std.sys.write_text("$home/.config/opencode/cli.json", "{\n oops")?
+        let e = App.new("$home/p", home)
+        e.read_options(env, home, data)
+        assert e.colors.name == "gone" && e.colors.primary == hex(0x00ff00) && e.looks.news.contains("cli.json, line 2")
+        let _ = e.on(.Online)
+        assert e.told_last().contains("cli.json, line 2")
+    }
+}

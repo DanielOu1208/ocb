@@ -1,0 +1,627 @@
+namespace ocb
+
+// What is read: the conversation, its messages, the sidebar and the diff viewer. This file has the commands, the
+// mouse and the boxes. `select.blood` is about selecting, `sidebar.blood`, `toasts.blood` and `review.blood` draw.
+
+/// The settings that change how rows look.
+pub struct Looked { pub verbosity: str = "", pub grouping: str = "", pub thinking: str = "", pub markdown: str = "", pub diff_view: str = "", pub diff_wrap: str = "", pub tps: bool = false }
+
+/// What this part keeps. Everything about one session goes when another is opened.
+pub struct ReadState {
+    /// The session all this is about.
+    pub sid: str = ""
+    /// Goes up when a setting changes how rows look, and what the settings said when they were drawn.
+    pub looks: u64 = 0
+    pub looked: Looked = Looked {}
+    /// The calls that waited for a person when the rows were laid out.
+    pub waited: Vec<str> = []
+    /// How wide the screen is, where the conversation is on it, and the links that are seen there.
+    pub cols: u64 = 0
+    pub window: Window = Window {}
+    pub links: Vec<LinkSpot> = []
+    pub select: Selecting
+    /// Where the grip of the scrollbar is held, and the wheel.
+    pub grip: Option<u64> = .None
+    pub wheel: Wheel = Wheel {}
+    /// The row of the prompts that wait until all is done, or 0.
+    pub dock: u64 = 0
+    /// What the mouse is on: the key of a row that can be clicked.
+    pub over: str = ""
+    /// The sidebar: opened by hand, how far it is scrolled, which lists are folded, and where it is.
+    pub side_open: bool = false
+    pub side_up: u64 = 0
+    pub mcp_shut: bool = false
+    pub todo_shut: bool = false
+    pub side: SideBox = SideBox {}
+    /// Whether the session ever read from a cache.
+    pub cached: bool = false
+    pub toast: ToastBox = ToastBox {}
+    /// The message that the box Message Actions is about, and the one that was gone to last.
+    pub said: str = ""
+    pub went_to: str = ""
+    /// Whether all earlier messages are being read, to go to the first one or only to list them, and the page that
+    /// was asked for last.
+    pub to_first: bool = false
+    pub read_all: bool = false
+    pub asked: str = ""
+    /// The command that runs in front, and whether it has done so for long enough to say how it goes to the back.
+    pub slow: str = ""
+    pub hinted: bool = false
+    pub output: Option<Output> = .None
+    /// The command in the conversation whose output is asked for while it runs, and how much of it is there.
+    pub follows: str = ""
+    pub followed: u64 = 0
+    pub diff: Option<Review> = .None
+    /// What was chosen in the diff viewer, for the next time: the source, the view, and the branch to compare with for
+    /// each folder. And the branches while they are listed.
+    pub source: str = ""
+    pub view: str = ""
+    pub bases: Map<str, str>
+    pub branches: Vec<str> = []
+    /// What goes to the selection of the middle button, and an address to open.
+    pub primary: str = ""
+    pub visit: str = ""
+    /// Whether the way back to the newest row says how far it is, which only tests ask for.
+    pub counts: bool = false
+    pub asked_env: bool = false
+}
+
+pub fn ReadState.new() -> ReadState { ReadState { select: Selecting {}, bases: Map.new() } }
+
+priv fn a_text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+/// Forgets what belonged to the session before.
+fn App.other_session(mut a: App) {
+    if a.read.sid == a.chat.sid { return }
+    let old = std.mem.replace(mut a.read, ReadState.new())
+    a.read = ReadState { select: Selecting {}, sid: a.chat.sid.clone(), looks: old.looks + 1, looked: old.looked.clone(), cols: old.cols, side_open: old.side_open, mcp_shut: old.mcp_shut, todo_shut: old.todo_shut, toast: old.toast, counts: old.counts, asked_env: old.asked_env, source: old.source.clone(), view: old.view.clone(), bases: old.bases.clone() }
+    a.hush(.Drag)
+    a.hush(.Hint)
+    a.hush(.Retry)
+}
+
+/// Notices settings that change how rows look, and calls that began or ceased to wait for a person.
+fn App.notice_looks(mut a: App) {
+    let o = a.options
+    let was = a.read.looked
+    // This is asked with every frame, so nothing is made for it.
+    if o.verbosity != was.verbosity || o.grouping != was.grouping || o.thinking != was.thinking || o.markdown != was.markdown || o.diff_view != was.diff_view || o.diff_wrap != was.diff_wrap || o.tps != was.tps {
+        a.read.looked = Looked { verbosity: o.verbosity.clone(), grouping: o.grouping.clone(), thinking: o.thinking.clone(), markdown: o.markdown.clone(), diff_view: o.diff_view.clone(), diff_wrap: o.diff_wrap.clone(), tps: o.tps }
+        a.read.looks += 1
+    }
+    if a.chat.asks.is_empty() && a.read.waited.is_empty() { return }
+    let waits = [k.call.clone() for k in a.chat.asks if k.sid == a.chat.sid && !k.call.is_empty()]
+    if waits == a.read.waited { return }
+    for id in a.read.waited { if !waits.contains(id) { a.redraw_call(id) } }
+    for id in waits { if !a.read.waited.contains(id) { a.redraw_call(id) } }
+    a.read.waited = waits
+}
+
+/// Has the message with a call laid out again, or that with a subagent.
+fn App.redraw_call(mut a: App, id: str) {
+    let i = a.chat.messages.len()
+    while i > 0 {
+        i -= 1
+        if a.chat.messages[i].parts.any({ p => p.key == id || p.child == id }) { a.chat.touch(i); a.chat.rev += 1; return }
+    }
+}
+
+// --- Commands ---
+
+/// Runs one of this part's commands. `None` when it does nothing.
+fn App.read_run(mut a: App, id: str, text: str) -> Option<tui.Action> {
+    if id.starts_with("diff.") && id != "diff.open" { return a.review_run(id) }
+    let page = std.num.max(a.rows.room, 1)
+    let o = a.options
+    match id {
+        "messages.copy" => a.copy_answer(),
+        "session.page.up" => a.move_by(page, true),
+        "session.page.down" => a.move_by(page, false),
+        "session.half.page.up" => a.move_by(std.num.max(page / 2, 1), true),
+        "session.half.page.down" => a.move_by(std.num.max(page / 2, 1), false),
+        "session.line.up" => a.move_by(1, true),
+        "session.line.down" => a.move_by(1, false),
+        "session.first" => { a.read.to_first = true; a.read.read_all = true; a.up = std.num.max(a.rows.len(), 1); a.read_on() },
+        "session.last" => { a.stay(); a.to_end() },
+        "session.message.next" => a.step_message(true, false),
+        "session.message.previous" => a.step_message(false, false),
+        "session.message.user.next" => a.step_message(true, true),
+        "session.message.user.previous" => a.step_message(false, true),
+        "session.messages_last_user" => {
+            let i = a.chat.shown_to()
+            while i > 0 { i -= 1; if is_stop(a.chat.messages[i], true) { a.go_to(a.chat.messages[i].id.clone()); break } }
+        },
+        "session.sidebar.toggle" => a.toggle_side(),
+        "session.toggle.scrollbar" => a.set_option("session.scrollbar", .Bool(!o.scrollbar)),
+        "session.verbosity.cycle" => a.set_option("session.verbosity", a_text(match o.verbosity { "low" => "medium", "medium" => "high", _ => "low" })),
+        "session.toggle.thinking" => a.set_option("session.thinking", a_text(if o.thinking == "hide" { "show" } else { "hide" })),
+        "session.toggle.exploration_grouping" => a.set_option("session.grouping", a_text(if o.grouping == "none" { "auto" } else { "none" })),
+        "app.toggle.diffwrap" => a.set_option("diffs.wrap", a_text(if o.diff_wrap == "none" { "word" } else { "none" })),
+        "session.timeline" => a.show(.Timeline),
+        "diff.open" => a.open_review(),
+        "pane.focus.left" => a.leave_review(),
+        "pane.focus.right" => { let d = std.mem.take(mut a.read.diff) ?? return .None; d.near = true; a.read.diff = .Some(d) },
+        _ => return .None,
+    }
+    .Some(.Redraw)
+}
+
+/// Whether one of this part's commands can be used now.
+fn App.read_ready(a: App, id: str) -> bool {
+    if id == "diff.open" { return true }
+    if id.starts_with("diff.") { return a.reads_diff() && a.review_ready(id) }
+    let chat = !a.chat.sid.is_empty()
+    match id {
+        // A list has pages of its own.
+        "session.page.up" | "session.page.down" | "session.half.page.up" | "session.half.page.down" | "session.line.up" | "session.line.down" => a.menu == .None || a.menu.is_inline(),
+        // In a text these two go to its ends.
+        "session.first" | "session.last" => chat && (a.menu == .None || a.menu.is_inline()),
+        "app.toggle.diffwrap" => true,
+        "pane.focus.left" | "pane.focus.right" => a.read.diff.is_some() && !a.read.window.has(0, 0) && a.read.window.cols > 0,
+        "session.sidebar.toggle" => chat && a.parent_of(a.chat.sid).is_empty(),
+        "messages.copy" | "session.message.next" | "session.message.previous" | "session.message.user.next" | "session.message.user.previous" | "session.messages_last_user"
+            | "session.timeline" | "session.verbosity.cycle" | "session.toggle.thinking" | "session.toggle.exploration_grouping" | "session.toggle.scrollbar" => chat,
+        _ => false,
+    }
+}
+
+/// The title of a command when it says more than the table, such as "Hide sidebar".
+fn App.read_title(a: App, id: str) -> Option<str> {
+    let o = a.options
+    match id {
+        "session.sidebar.toggle" => .Some(if a.wants_side(a.read.cols) { "Hide sidebar" } else { "Show sidebar" }),
+        "session.verbosity.cycle" => .Some("Verbosity: ${title_case(o.verbosity)}"),
+        "session.toggle.thinking" => .Some(if o.thinking == "hide" { "Expand thinking" } else { "Collapse thinking" }),
+        "session.toggle.exploration_grouping" => .Some(if o.grouping == "none" { "Group related tool calls" } else { "Show tool calls individually" }),
+        "app.toggle.diffwrap" => .Some(if o.diff_wrap == "none" { "Enable diff wrapping" } else { "Disable diff wrapping" }),
+        "diff.open" => if a.read.diff.is_some() { .Some("Close diff viewer") } else { .None },
+        _ => .None,
+    }
+}
+
+/// Shows or hides the sidebar, for good. In a narrow window it only comes over the conversation.
+priv fn App.toggle_side(mut a: App) {
+    let there = a.wants_side(a.read.cols)
+    a.set_option("session.sidebar", a_text(if there { "hide" } else { "auto" }))
+    a.read.side_open = !there
+    if !there { a.read.diff = .None }
+}
+
+/// Copies the newest answer, or the newest summary when that is what came last.
+fn App.copy_answer(mut a: App) {
+    let i = a.chat.shown_to()
+    while i > 0 {
+        i -= 1
+        let m = a.chat.messages[i]
+        let text = if m.role == .Summary { m.text.trim().clone() } else if m.role == .Assistant { said_in(m) } else { continue }
+        if m.role == .Summary && text.is_empty() { continue }
+        if text.is_empty() { a.tell(.Error, "No text content found in last assistant message") } else { a.copy_text(text, "Message copied to clipboard!") }
+        return
+    }
+    a.tell(.Error, "No assistant messages found")
+}
+
+/// What a message says, without its work.
+fn said_in(m: Message) -> str { if m.role == .Assistant { std.text.join([p.text.clone() for p in m.parts if p.kind == .Text], "\n").trim().clone() } else { m.text.clone() } }
+
+// --- Going through the conversation ---
+
+/// Stops going to the first message, and forgets which one was gone to.
+fn App.stay(mut a: App) { a.read.to_first = false; a.read.went_to = "" }
+
+fn App.move_by(mut a: App, by: u64, back: bool) { a.stay(); a.scroll(by, back) }
+
+/// The first row of a message, or of its first text.
+fn App.row_of_message(mut a: App, m: u64) -> Option<u64> {
+    let part = if a.chat.messages[m].role == .Assistant { a.chat.messages[m].parts.find_index({ p => p.kind == .Text && !p.text.trim_view().is_empty() }) ?? 0 } else { 0 }
+    let p = Point { id: a.chat.messages[m].id.clone(), place: Place { msg: m, part }, after: 0 }
+    if a.spot(p, Spotted {}) is .Some(s) { .Some(s.row) } else { .None }
+}
+
+/// Puts row `row` at the top of the screen and keeps it there, unless there is too little below it.
+fn App.show_row(mut a: App, row: u64) {
+    let (total, room) = (a.rows.len(), std.num.max(a.rows.room, 1))
+    if row + room >= total { a.to_end(); return }
+    a.up = total - room - row
+    a.rows.up = a.up
+    a.take_hold(row, room, total)
+}
+
+/// Goes to a message, with a row above an answer.
+fn App.go_to(mut a: App, id: str) {
+    a.read.to_first = false
+    let .Some(m) = a.chat.find(id) else { return }
+    let _ = a.lay_out(a.rows.width)
+    let .Some(row) = a.row_of_message(m) else { return }
+    a.show_row(if a.chat.messages[m].role == .Assistant { row - std.num.min(row, 1) } else { row })
+    a.read.went_to = id.clone()
+}
+
+/// Whether a message is one to stop at.
+priv fn is_stop(m: Message, said: bool) -> bool {
+    if m.role == .User { return !m.text.trim_view().is_empty() }
+    !said && m.role == .Assistant && m.parts.any({ p => p.kind == .Text && !p.text.trim_view().is_empty() })
+}
+
+/// Goes to the next message or the one before, `said` only among those of the person.
+fn App.step_message(mut a: App, next: bool, said: bool) {
+    let to = a.chat.shown_to()
+    if to == 0 || a.rows.width == 0 { return }
+    // From the message that was gone to, or else from what stands at the top.
+    let from: Option<u64> = if a.read.went_to.is_empty() { .None } else { a.chat.find(a.read.went_to) }
+    let at = from ?? {
+        let top = a.read.window.from
+        a.bring(top, top + 1)
+        let (which, r) = a.rows.find(std.num.min(top, a.rows.len() - 1))
+        let here = if which == 2 { a.growing_place(r) } else { a.rows.page(which).place(r) }
+        let m = if here is .Some(p) { p.msg } else { 0 }
+        // One whose beginning is above the screen is itself the one before.
+        if !next && m < to && is_stop(a.chat.messages[m], said) && (a.row_of_message(m) ?? top) + 1 < top { a.go_to(a.chat.messages[m].id.clone()); return }
+        m
+    }
+    let i = at
+    while if next { i + 1 < to } else { i > 0 } {
+        i = if next { i + 1 } else { i - 1 }
+        if is_stop(a.chat.messages[i], said) { a.go_to(a.chat.messages[i].id.clone()); return }
+    }
+    if !next && !a.chat.older.is_empty() { a.up = std.num.max(a.rows.len(), 1); a.ask_older() }
+}
+
+/// Asks for the page of messages before the first one.
+fn App.ask_older(mut a: App) {
+    if a.chat.older.is_empty() || a.loading(.Older) { return }
+    a.read.asked = a.chat.older.clone()
+    a.load(.Older, "/api/session/${a.chat.sid}/message?limit=$PAGE_SIZE&cursor=${encoded(a.chat.older)}")
+}
+
+/// Reads on until there are no earlier messages, when that was asked for. A page that did not come ends it.
+fn App.read_on(mut a: App) {
+    if !a.read.read_all { return }
+    if a.chat.older.is_empty() {
+        if a.read.to_first && a.rows.width > 0 { let total = a.lay_out(a.rows.width); a.show_row(0); if total > 0 { a.read.went_to = "" } }
+        a.read.to_first = false
+        a.read.read_all = false
+        if a.menu == .Timeline { a.refill() }
+        return
+    }
+    if a.loading(.Older) { return }
+    if a.read.asked == a.chat.older { a.read.to_first = false; a.read.read_all = false; a.read.asked = ""; return }
+    // What has come can be picked already.
+    if a.menu == .Timeline { a.refill() }
+    a.ask_older()
+}
+
+// --- Clicks ---
+
+/// The mouse, before anything else hears of it. `None` leaves it to the rest.
+fn App.read_mouse(mut a: App, kind: u8, button: u8, col: u64, row: u64) -> Option<tui.Action> {
+    if a.on_bar_mouse(kind, button, col, row) { return .Some(.Redraw) }
+    match kind {
+        terminal.MOUSE_MOVE => {
+            let changed = a.toast_under(col, row)
+            let over = if a.menu == .None { a.key_under(col, row) } else { "" }
+            if over != a.read.over { a.read.over = over; changed = true }
+            return if changed { .Some(.Redraw) } else { .None }
+        },
+        terminal.MOUSE_DRAG => {
+            if !a.read.select.held { return .None }
+            a.pull_to(col, row)
+            return .Some(.Redraw)
+        },
+        terminal.MOUSE_RELEASE => {
+            if !a.read.select.held { return .None }
+            if !a.select_done() { return .Some(.Redraw) }
+            return .Some(a.clicked(col, row))
+        },
+        terminal.MOUSE_PRESS => {
+            if button != 0 { return .None }
+            a.select_from(col, row)
+            return .Some(.Redraw)
+        },
+        terminal.MOUSE_SCROLL_UP | terminal.MOUSE_SCROLL_DOWN => return a.read_wheel(kind == terminal.MOUSE_SCROLL_UP, col, row),
+        _ => return .None,
+    }
+}
+
+/// The wheel over one of the things that scroll by themselves.
+priv fn App.read_wheel(mut a: App, back: bool, col: u64, row: u64) -> Option<tui.Action> {
+    let by = a.wheel_rows(back)
+    if a.menu == .Output { a.scroll_output(by, back); return .Some(.Redraw) }
+    if a.menu == .Stats { a.scroll_stats(by, back); return .Some(.Redraw) }
+    if a.menu != .None { return .None }
+    if a.over_side(col) {
+        if back { a.read.side_up -= std.num.min(by, a.read.side_up) } else { a.read.side_up += by }
+        return .Some(.Redraw)
+    }
+    if a.read.diff.is_some() && !a.read.window.has(col, row) && col >= a.read.window.x + a.read.window.cols { a.scroll_review(by, back); return .Some(.Redraw) }
+    a.move_by(by, back)
+    .Some(.Redraw)
+}
+
+/// What can be clicked at a place on the screen: the key of a row, or nothing.
+fn App.key_under(a: App, col: u64, row: u64) -> str {
+    if a.over_side(col) { return a.side_key(col, row) }
+    let w = a.read.window
+    if w.rows > 0 && row == w.y + w.rows && a.front() == .Prompt && a.up > 0 && !a.menu.is_inline() && col < w.x + w.wide() && col + width_of(a.jump_words()) >= w.x + w.wide() { return JUMP }
+    if w.rows > 0 && a.read.dock > 0 && row >= a.read.dock && row < a.read.dock + 3 && col >= w.x && col < w.x + w.cols { return DOCK }
+    if !w.has(col, row) { return "" }
+    let i = w.row_at(row) ?? return ""
+    a.rows.key_at(i)
+}
+
+/// A click: the button went down and up at the same place.
+fn App.clicked(mut a: App, col: u64, row: u64) -> tui.Action {
+    if a.read.toast.has(col, row) && !a.menu.is_list() { return a.toast_clicked() }
+    if a.menu != .None { return .Redraw }
+    for l in a.read.links { if row == l.y && col >= l.x && col < l.x + l.cols && is_web(l.url) { a.read.visit = l.url.clone(); return .Redraw } }
+    if a.read.diff.is_some() && !a.over_side(col) && col >= a.read.window.x + a.read.window.cols { return a.review_clicked(col, row) }
+    if a.read.diff is .Some(d) && d.near { a.leave_review() }
+    let key = a.key_under(col, row)
+    if key.is_empty() { return .Redraw }
+    if key == JUMP { a.stay(); a.to_end(); return .Redraw }
+    if a.side_clicked(key) || a.follow_row(key) { return .Redraw }
+    if key.starts_with("said:") { a.read.said = key[5..].clone(); a.show(.Message); return .Redraw }
+    if key.starts_with("output:") { let id = key[7..].clone(); a.show_output(id, a.command_of(id)); return .Redraw }
+    if key == UNDONE {
+        return a.run_command("session.redo")
+    }
+    if key == DOCK { return a.run_command("session.queued_prompts") }
+    if key == TO_BACK { return a.run_command("session.background") }
+    let w = a.read.window
+    a.open_row(w.row_at(row) ?? return .Redraw, row - w.y, key)
+    .Redraw
+}
+
+/// The command that a shell runs, from the call that started it.
+priv fn App.command_of(a: App, shell: str) -> str {
+    for m in a.chat.messages { for p in m.parts { if p.shell == shell { return p.subject.clone() } } }
+    ""
+}
+
+/// Opens or closes what row `i` stands for, which is `down` rows below the top of the screen and stays there. Only
+/// the turn it is in is laid out again.
+fn App.open_row(mut a: App, i: u64, down: u64, key: str) {
+    let .Some(p) = a.point_at(i, 0) else { return }
+    if a.open.contains(key) { let _ = a.open.remove(key) } else { let _ = a.open.insert(key.clone()) }
+    let m = p.place.msg
+    // What ends the conversation grows upwards while the newest row is on the screen, or it would open out of sight.
+    let last = a.up == 0 && i + 2 >= a.rows.len()
+    if m < a.rows.settled_to { a.count_turn(m) } else { a.chat.touch(m); a.chat.rev += 1 }
+    if last { return }
+    a.rows.hold = Hold { id: p.id.clone(), place: Place { past: 0, ..p.place }, down, room: std.num.max(a.rows.room, 1), at: i }
+    a.rows.pinned = true
+}
+
+// --- Boxes ---
+
+fn App.read_look(a: App, m: Menu) -> ListLook {
+    match m {
+        .Timeline => ListLook { title: "Timeline", hint: "Search timeline", in_title: true, wide: 88, foot: if a.read.read_all { "Loading session history…" } else { "" }, empty: if a.read.read_all { "Loading session history…" } else { "No results" } },
+        .Message => ListLook { title: if a.said_waits() { "Pending steer" } else { "Message Actions" }, hint: "Search actions", in_title: !a.said_waits() },
+        .DiffSource => a.source_look(),
+        .DiffBase => a.base_look(),
+        _ => ListLook { title: "" },
+    }
+}
+
+fn App.read_items(a: App, m: Menu) -> Vec<Item> {
+    match m {
+        .Timeline => {
+            let out = [Item { key: x.id.clone(), label: tidy(x.text), end: a.past.times.lookup(x.id) ?? "" } for x in a.chat.messages if x.role == .User]
+            out.reverse()
+            out
+        },
+        .Message => a.message_items(),
+        .DiffSource => a.source_items(),
+        .DiffBase => a.base_items(),
+        _ => [],
+    }
+}
+
+/// Whether the message in the box still waits for its turn.
+priv fn App.said_waits(a: App) -> bool { if a.chat.find(a.read.said) is .Some(i) { a.chat.messages[i].queued } else { false } }
+
+priv fn App.message_items(a: App) -> Vec<Item> {
+    if a.said_waits() { return [Item { key: "queue", label: "Move to queue" }, Item { key: "cancel", label: "Delete" }] }
+    [
+        Item { key: "jump", label: "Jump to", note: "view message in session" },
+        Item { key: "revert", label: "Revert", note: "undo messages and file changes" },
+        Item { key: "keep", label: "Revert (keep files)", note: if a.takes_back_files() { "file revert pending" } else { "undo messages only" } },
+        Item { key: "copy", label: "Copy", note: "message text to clipboard" },
+        Item { key: "fork", label: "Fork", note: "create a new session" },
+    ]
+}
+
+/// Whether files were changed back by what is undone now.
+priv fn App.takes_back_files(a: App) -> bool { if a.chat.revert is .Some(r) { !r.files.is_empty() } else { false } }
+
+/// A menu of this part has just opened.
+fn App.read_opened(mut a: App, m: Menu) {
+    match m {
+        .Timeline => { a.read.read_all = true; a.read_on() },
+        .DiffBase => a.ask_branches(),
+        _ => {},
+    }
+}
+
+/// Another entry of the open menu is highlighted now.
+fn App.read_moved(mut a: App, m: Menu) {
+    if m == .Timeline && a.at < a.items.len() { a.go_to(a.items[a.at].key.clone()) }
+    if m == .DiffBase { a.ask_branches() }
+}
+
+/// An entry was chosen, or a text was typed in a box that asks for one. The menu is closed already.
+fn App.read_picked(mut a: App, m: Menu, key: str) -> tui.Action {
+    match m {
+        .Timeline => { a.go_to(key); a.read.said = key.clone(); a.show(.Message) },
+        .Message => return a.message_picked(key),
+        .DiffSource => a.source_picked(key),
+        .DiffBase => a.base_picked(key),
+        _ => {},
+    }
+    .Redraw
+}
+
+priv fn App.message_picked(mut a: App, key: str) -> tui.Action {
+    let id = a.read.said.clone()
+    let .Some(i) = a.chat.find(id) else { return .Redraw }
+    match key {
+        "jump" => a.go_to(id),
+        "queue" => a.change_waiting(id, "queue"),
+        "cancel" => a.cancel_waiting(id, false),
+        "copy" => { let text = said_in(a.chat.messages[i]); a.copy_text(text, "Copied to clipboard") },
+        "fork" => return a.run_command("session.fork", id),
+        "keep" => {
+            if a.takes_back_files() { a.tell(.Warning, "Replacing the pending revert would restore files. Send a message or run /redo first."); return .Redraw }
+            a.undo_to(a.chat.messages[i].clone(), false)
+        },
+        _ => a.undo_to(a.chat.messages[i].clone(), true),
+    }
+    .Redraw
+}
+
+/// The menu was left without choosing anything.
+fn App.read_left(mut a: App, m: Menu) { if m == .Output { a.read.output = .None; if a.read.follows.is_empty() { a.hush(.Output) } } }
+
+/// A key in an open menu, before those of the table. `None` leaves it to them, and then to the text box.
+fn App.read_key(mut a: App, m: Menu, code: u32, mods: u8, kind: u8) -> Option<tui.Action> { if m == .Output { a.output_key(code, mods) } else if m == .DiffHelp { a.help_key(code) } else { .None } }
+
+/// A paste into a menu that is not a list, `over` when it was too large to keep. False leaves it to the text box.
+fn App.read_paste(mut a: App, m: Menu, text: str, over: bool) -> bool { m is .Output | .DiffHelp }
+
+/// Draws a menu that is not a list.
+fn App.read_page(mut a: App, m: Menu, cols: u64, rows: u64, mut v: tui.View<Msg>) { if m == .Output { a.draw_output(cols, rows, mut v) } else if m == .DiffHelp { a.draw_help(cols, rows, mut v) } }
+
+// --- What comes in ---
+
+/// The answer to what `ask_part` asked. `ok` is false when it was refused, and `body` says why.
+fn App.read_replied(mut a: App, what: str, ok: bool, body: str, about: str) {
+    match what {
+        "shell" | "output" | "tail" => a.output_replied(what, ok, body, about),
+        "follow" => a.follow_replied(ok, body, about),
+        "base" | "diff" | "branches" => a.review_replied(what, ok, body, about),
+        _ => {},
+    }
+}
+
+/// An event of the server, about any session. `d` is its data.
+fn App.read_event(mut a: App, kind: str, d: std.json.Value) {
+    let sid = text_at(d, "sessionID")
+    match kind {
+        "vcs.branch.updated" => { a.compose.look = true },
+        "session.retry.scheduled" => { if sid == a.chat.sid { a.wake_in(.Retry, 1_000) } },
+        "session.execution.failed" => { if sid == a.chat.sid && !sid.is_empty() { if d.get_view("error") is .Some(e) { a.tell(.Error, tidy(text_at(e, "message")), title: "Session failed") } } },
+        "session.execution.succeeded" => { if sid == a.chat.sid { a.review_again() } },
+        _ => {},
+    }
+}
+
+/// Notes for the row under the prompt, the most urgent first.
+fn App.read_notes(a: App) -> Vec<Note> { [] }
+
+/// A time that `wake_in` asked for has come.
+fn App.read_rang(mut a: App, alarm: Alarm) {
+    match alarm {
+        .Drag => a.drag_on(),
+        .Output => { a.poll_output(); a.ask_follow() },
+        .Toast => { a.read.toast.left_ms = 0 },
+        // The row counts the seconds.
+        .Retry => {
+            let i = a.chat.shown_to()
+            if i == 0 { return }
+            let .Some(r) = a.chat.messages[i - 1].retry else { return }
+            a.chat.now_ms += 1_000
+            if r.at > a.chat.now_ms { a.wake_in(.Retry, 1_000) }
+            a.chat.touch(i - 1)
+            a.chat.rev += 1
+        },
+        .Hint => { a.read.hinted = true; let i = a.chat.shown_to(); if i > 0 { a.chat.touch(i - 1); a.chat.rev += 1 } },
+        _ => {},
+    }
+}
+
+/// After every message and key: what has to be done outside the program, or asked for.
+fn App.read_tend(mut a: App) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    a.other_session()
+    a.read_on()
+    a.watch_slow()
+    a.watch_running()
+    if !a.read.asked_env { a.read.asked_env = true; a.read.counts = std.sys.Env.var_non_empty("OCB_TEST_ROWS").is_some() }
+    if !a.read.visit.is_empty() {
+        let url = std.mem.take(mut a.read.visit)
+        if !engine.open_link(url, std.sys.Env.snapshot()) { a.tell(.Error, "The browser cannot be opened: ${tidy(url)}") }
+    }
+    if !a.read.primary.is_empty() {
+        let seq = terminal.clip_seq_for(std.mem.take(mut a.read.primary), terminal.caps_from_env().mux)
+        std.sys.Stdio.write_out(seq.replace("]52;c;", "]52;p;")) ?? ()
+    }
+}
+
+// --- Rows that belong to no message ---
+
+/// What a click on these rows does.
+pub const UNDONE: str = "undone"
+pub const TO_BACK: str = "background"
+pub const DOCK: str = "queued"
+
+/// How long a command runs before the way to the background is told.
+priv const HINT_MS: u64 = 3_000
+
+/// Notices a command that begins to run in front, or ends.
+fn App.watch_slow(mut a: App) {
+    let n = a.chat.shown_to()
+    let id = ""
+    if n > 0 && a.chat.running && a.chat.messages[n - 1].completed == 0 {
+        for p in a.chat.messages[n - 1].parts { if p.kind == .Tool && p.status == .Running && tool_name(p.tool) == "shell" { id = p.key.clone() } }
+    }
+    if id == a.read.slow { return }
+    a.read.slow = id
+    a.read.hinted = false
+    if a.read.slow.is_empty() { a.hush(.Hint) } else { a.wake_in(.Hint, HINT_MS) }
+}
+
+/// Says how a command that takes long goes to the background, below everything else.
+fn App.put_hint(mut a: App, width: u64) {
+    if !a.read.hinted || a.read.slow.is_empty() || !a.ready("session.background") { return }
+    let keys = a.shown_keys("session.background")
+    if keys.is_empty() { return }
+    let s = Styled {}
+    s.push("Press ", Pen { ink: .Muted })
+    s.push(keys, Pen { ink: .Base })
+    s.push(" to move running work to the background", Pen { ink: .Muted })
+    a.rows.tail.blank(PLAIN)
+    let at = a.rows.tail.len()
+    wrap(s, Frame { width, indent: LEFT }, mut a.rows.tail)
+    a.rows.tail.toggle_from(at, TO_BACK)
+}
+
+/// Says what was taken back, and how it comes again.
+fn put_undone(c: Chat, r: Reverted, keys: str, width: u64, mut out: Page) {
+    out.blank(PLAIN)
+    let f = Frame { edge: .Undone, ..in_box(width) }
+    let at = out.len()
+    let n: u64 = 0
+    for m in c.messages.view_of()[c.shown_to()..] { if m.role == .User && !m.queued { n += 1 } }
+    out.blank(f)
+    wrap(styled("$n message${if n == 1 { "" } else { "s" }} reverted", .Muted), f, mut out)
+    if !r.files.is_empty() {
+        out.blank(f)
+        for x in r.files {
+            let (more, less) = (if x.added > 0 { " +${x.added}" } else { "" }, if x.removed > 0 { " -${x.removed}" } else { "" })
+            let s = Styled {}
+            s.push("${match x.status { "added" => "A", "deleted" => "D", _ => "M" }} ", Pen { ink: .Muted })
+            let room = if f.width > f.indent + 2 + more.len() + less.len() { f.width - f.indent - 2 - more.len() - less.len() } else { 2 }
+            s.push(ui.tokens.fit_with(tidy(x.file), room, .Left, .Unicode), Pen { ink: .Base })
+            s.push(more, Pen { ink: .Added })
+            s.push(less, Pen { ink: .Removed })
+            out.push_row(s, f)
+        }
+        out.blank(f)
+    }
+    let s = Styled {}
+    s.push(if keys.is_empty() { "/redo" } else { keys }, Pen { ink: .Base })
+    s.push(if keys.is_empty() { " to restore" } else { " or /redo to restore" }, Pen { ink: .Muted })
+    wrap(s, f, mut out)
+    out.blank(f)
+    out.toggle_from(at, UNDONE)
+}

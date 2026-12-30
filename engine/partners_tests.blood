@@ -1,0 +1,117 @@
+namespace engine
+
+/// Answers questions the way a server does: `slow` late, `deaf` never, `bye` by ending.
+priv const PARTNER: str = r#"
+import json, os, sys, time
+print("noise that is no message", flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    way = m.get("method")
+    if way == "bye":
+        print("it is all too much", file=sys.stderr, flush=True); sys.exit(3)
+    if way == "deaf" or "id" not in m: continue
+    if way == "slow": time.sleep(0.3)
+    if way == "big": print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": "x" * 300000}), flush=True); continue
+    if way == "wrong": print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "no such thing"}}), flush=True); continue
+    print(json.dumps({"jsonrpc": "2.0", "method": "note", "params": {"about": way}}), flush=True)
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {"way": way, "got": m["params"], "env": os.environ.get(m["params"].get("name", ""), "none")}}), flush=True)
+"#
+
+priv fn partner_command(script: str, env: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/python3")
+    cmd.args = ["-I", "-u", "-c", script.clone()]
+    cmd.env = .Some(env.clone())
+    cmd
+}
+
+/// Runs a partner while `f` speaks with it. Gives why it ended and what it said by itself.
+@inline
+priv fn with_partner(setup: Setup, script: str, f: (Hub) -> ()) -> (str, str) needs { Io, Parts } {
+    let why = ""
+    let notes = std.sync.Mutex.new("")
+    defer { let _ = std.sync.Mutex.into_inner(move notes) }
+    let heard = ""
+    with_hub(setup) { h =>
+        let _ = h.open_partner("p")
+        scope {
+            let work = fork { h.run_partner("p", partner_command(script, h.env_for([("MINE", "given")])), { line => notes.with { mut n => n.push("[$line]") } }) }
+            f(h)
+            h.stop_partner("p")
+            why = std.tasks.Task.join_ok(move work)
+        }
+        heard = notes.with { mut n => n.clone() }
+    }
+    (why, heard)
+}
+
+test "questions to a program get their own answers, also when many ask at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("partners")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (why, heard) = with_partner(stage_setup(t.path(), false), PARTNER, { h =>
+            let first = h.partner_call("p", "hello", "{\"n\":1}", 0, 5_000)
+            assert first == .Ok("{\"way\":\"hello\",\"got\":{\"n\":1},\"env\":\"none\"}")
+            let got = std.tasks.for_n_bounded(6, 6, { i => h.partner_call("p", if i == 0 { "slow" } else { "w$i" }, "{\"n\":$i}", i, 5_000) })
+            for i in 0..6 { assert got[i] is .Ok(x) && x.contains("\"got\":{\"n\":$i}") }
+            assert h.partner_call("p", "big", "{}", 1, 5_000) is .Ok(x) && x.len() == 300_002
+            assert h.partner_call("p", "wrong", "{}", 1, 5_000) == .Err(.Refused { code: 0 - 32601, message: "no such thing" })
+            let late = h.partner_call("p", "deaf", "{}", 1, 100)
+            assert late == .Err(.TooSlow)
+            h.slots[2].set(true)
+            let ended = h.partner_call("p", "deaf", "{}", 2, 5_000)
+            assert ended == .Err(.Stopped)
+            assert h.has_partner("p") && h.open_partner("p").is_none() && h.partner_call("q", "x", "{}", 1, 100) == .Err(.Gone)
+        })
+        assert why.is_empty() && heard.starts_with("[][noise that is no message]") && heard.contains("\"about\": \"hello\"")
+    }
+}
+
+test "a program that ends says why, and leaves nobody waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("partners")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (why, _) = with_partner(stage_setup(t.path(), false), PARTNER, { h =>
+            let left = h.partner_call("p", "bye", "{}", 1, 5_000)
+            assert left == .Err(.Gone)
+            assert !h.has_partner("p") && !h.partner_send("p", "{}")
+        })
+        assert why == "it ended with exit code 3: it is all too much"
+        with_hub(stage_setup(t.path(), false)) { h =>
+            let _ = h.open_partner("p")
+            let none = h.run_partner("p", std.sys.command("/nowhere/program"), { _ => })
+            assert none == "it could not be started: it does not exist (/nowhere/program)" && !h.has_partner("p")
+        }
+    }
+}
+
+test "a program goes with everything it started" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("partners")?
+        defer std.test.TempDir.close_quiet(move t)
+        let mark = "ocb-partner-${std.sys.Process.pid()}"
+        // It does not end when its input is closed.
+        let stubborn = "import subprocess, time, sys\nsubprocess.Popen(['/bin/sleep', '77', ])\nprint('{\"up\":1}', flush=True)\nopen('${t.path()}/$mark', 'w').close()\ntime.sleep(77)\n"
+        let (why, _) = with_partner(stage_setup(t.path(), false), stubborn, { _ =>
+            let pause = std.sync.Semaphore.new(0)
+            for _ in 0..200 { if std.sys.Fs.exists("${t.path()}/$mark") ?? false { break } else { let _ = pause.acquire_timeout(1, std.time.millis(20)) } }
+        })
+        assert why.is_empty()
+    }
+}
+
+test "programs do without the keys of the providers and what the settings name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("partners")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all("${t.path()}/home/.config/opencode")?
+        std.sys.write_text("${t.path()}/home/.config/opencode/opencode.json", "{\"mcp\":{\"x\":{\"type\":\"local\",\"command\":[\"x\"],\"environment\":{\"T\":\"{env:TEAM_TOKEN}\"}}}}")?
+        let env = std.sys.EnvMap.from([("OPENAI_API_KEY", "sk-1"), ("CEREBRAS_API_KEY", "sk-2"), ("HF_TOKEN", "sk-3"), ("TEAM_TOKEN", "tt-1"), ("PLAIN", "a=b"), ("PATH", "/usr/bin:relative:/bin")])?
+        with_hub(Setup { env, ..stage_setup(t.path(), false) }) { h =>
+            let all = h.env_for([("T", "tt-1"), ("PLAIN", "new"), ("BAD NAME", "x")])
+            all.sort()
+            assert all == ["PATH=/usr/bin:relative:/bin", "PLAIN=new", "T=tt-1"]
+            assert find_program("python3", "/p", h.setup.env) == .Some("/usr/bin/python3") && find_program("nosuchprogram", "/p", h.setup.env).is_none()
+            assert find_program("./run.sh", "/p/q", h.setup.env) == .Some("/p/q/run.sh") && find_program("", "/", h.setup.env).is_none()
+        }
+    }
+}

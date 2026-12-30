@@ -1,0 +1,422 @@
+namespace ocb
+
+/// Colours one line of code into `out`.
+fn push_code(mut lexer: syntax.Lexer, line: str, mut out: Styled) {
+    let spans: Vec<syntax.Span> = []
+    syntax.lex_line(mut lexer, line, mut spans)
+    let at: u64 = 0
+    for s in spans {
+        if s.start > at { out.push(line[at..s.start], Pen { ink: .Base }) }
+        if s.end > s.start { out.push(line[s.start..s.end], code_pen(s.tone)) }
+        at = std.num.max(at, s.end)
+    }
+    if at < line.len() { out.push(line[at..line.len()], Pen { ink: .Base }) }
+}
+
+fn code_pen(t: syntax.Tone) -> Pen {
+    match t {
+        .Keyword => Pen { ink: .Keyword, italic: true },
+        .StringLit => Pen { ink: .Code },
+        .Comment => Pen { ink: .Muted, italic: true },
+        .Number | .Constant => Pen { ink: .Number },
+        .Type => Pen { ink: .Type },
+        .Function => Pen { ink: .Accent },
+        .Property | .Parameter | .Variable => Pen { ink: .Ident },
+        .Operator | .Punctuation => Pen { ink: .Operator },
+        .Addition => Pen { ink: .Added },
+        .Deletion => Pen { ink: .Removed },
+        _ => Pen { ink: .Base },
+    }
+}
+
+/// A place in a piece of code before one of its lines, to go on from when that line changes.
+pub struct Spot {
+    pub lexer: syntax.Lexer
+    /// Bytes of code before it, and rows there were in all.
+    pub done: u64 = 0
+    pub rows: u64 = 0
+    /// What the row of that line begins with.
+    pub lead: Styled = Styled {}
+}
+
+/// Adds source code after `from`, one row per line, wrapped only when a line is too wide.
+/// Returns the place before the last line.
+pub fn code_lines(code: [u8], from: Spot, f: Frame, mut out: Page) -> Spot {
+    let end = if code.len() > 0 && code[code.len() - 1] == '\n' { code.len() - 1 } else { code.len() }
+    let last = from.clone()
+    let lexer = from.lexer
+    let at = from.done
+    if !from.lead.text.is_empty() { out.lead = from.lead.clone() }
+    while at <= end {
+        last = Spot { lexer, done: at, rows: out.len(), lead: out.lead.clone() }
+        let stop = std.bytes.find_byte(code, at, end, '\n')
+        let s = Styled {}
+        push_code(mut lexer, text_of(code[at..stop]), mut s)
+        wrap(s, f, mut out)
+        at = stop + 1
+    }
+    last
+}
+
+priv fn text_of(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+/// How inline text is drawn, carried from one event to the next.
+priv struct Pens {
+    base: Pen
+    now: Pen
+    /// Where the open link leads, and where its text starts.
+    link: str = ""
+    from: u64 = 0
+}
+
+/// Turns one inline event into styled text.
+priv fn put_inline(ev: md.Inline, mut p: Pens, mut out: Styled) {
+    match ev {
+        .Text { text } => out.push(text_of(text), p.now),
+        .Code { text } => out.push(text_of(text), Pen { ink: .Code, ..p.now }),
+        .Html { text } => out.push(text_of(text), Pen { ink: .Muted, ..p.now }),
+        .Autolink { text, .. } => {
+            let link = out.link_to(address_of(text_of(text)))
+            out.push(text_of(text), Pen { ink: .Link, link, ..p.now })
+        },
+        .Open { tag } => match tag {
+            .Em => { p.now.italic = true },
+            .Strong => { p.now.bold = true },
+            .Del => { p.now.strike = true },
+        },
+        .Close { tag } => match tag {
+            .Em => { p.now.italic = p.base.italic },
+            .Strong => { p.now.bold = p.base.bold },
+            .Del => { p.now.strike = p.base.strike },
+        },
+        .Link { dest, .. } => {
+            p.now.ink = .Link
+            p.link = text_of(dest)
+            p.now.link = out.link_to(p.link)
+            p.from = out.text.len()
+        },
+        .Image { .. } => { p.now.ink = .Link },
+        .EndImage => { p.now.ink = if p.link.is_empty() { p.base.ink } else { .Link } },
+        .EndLink => {
+            let link = std.mem.take(mut p.link)
+            // Where a click leads has to be readable before it.
+            if !link.is_empty() && link != out.text[p.from..out.text.len()] { out.push(" ", Pen { ink: p.base.ink, link: 0, ..p.now }); out.push("($link)", p.now) }
+            p.now.ink = p.base.ink
+            p.now.link = 0
+        },
+        .Break { .. } => out.push("\n", p.now),
+    }
+}
+
+/// Where a bare address leads: one for mail has no scheme, and one that starts with `www.` neither.
+priv fn address_of(text: str) -> str { if text.contains("://") || text.starts_with("mailto:") { text.clone() } else if text.contains("@") { "mailto:$text" } else { "https://$text" } }
+
+/// A quote or a list that a block sits in.
+@derive(Copy)
+priv struct Layer {
+    /// How far it pushes its text in. In a list that is as wide as the marker of the item.
+    cols: u64
+    list: bool = false
+    /// Whether nothing stands apart in a list, and what its next item has for a number, in how many digits.
+    tight: bool = false
+    next: u64 = 0
+    digits: u64 = 0
+}
+
+/// Where in quotes and lists a block sits.
+pub struct Lists {
+    priv layers: Vec<Layer> = []
+    /// The markers that wait for what their item starts with, and the bars of quotes after them.
+    priv lead: str = ""
+    /// Whether the innermost of them is still empty.
+    priv fresh: bool = true
+}
+
+/// Adds Markdown as wrapped rows.
+pub fn markdown(src: str, base: Frame, mut out: Page) {
+    let (from, ls) = (out.len(), Lists {})
+    let stream = md.EventStream.new(.Gfm)
+    stream.feed(src) { batch, mut inlines => put_batch(batch, mut inlines, base, mut ls, mut out) }
+    stream.finish { batch, mut inlines => put_batch(batch, mut inlines, base, mut ls, mut out) }
+    while out.len() > from && out.is_blank(out.len() - 1) { out.truncate(out.len() - 1) }
+}
+
+priv fn put_batch(batch: md.Batch, mut inlines: md.Inlines, base: Frame, mut ls: Lists, mut out: Page) {
+    for i in 0..batch.events.len() {
+        put_block(batch, batch.events[i], mut inlines, ls.begin(batch.events[i], base, mut out), mut out)
+        ls.pass(batch.events[i], digits_at(batch.events, i))
+    }
+}
+
+/// How many digits the last number of the list has that starts with event `i`, or 0 when none does. All of its
+/// numbers are pushed in to end below each other.
+fn digits_at(events: [md.Block], i: u64) -> u64 {
+    let .Item { kind: .Ordered { start, .. }, position: .First { .. }, .. } = events[i] else { return 0 }
+    let (last, depth): (u64, u64) = (start, 1)
+    for ev in events[i + 1..events.len()] {
+        match ev {
+            .Item { position, .. } => { if position is .First { .. } { depth += 1 } else if depth == 1 { last += 1 } },
+            .EndList { count, .. } => { if count >= depth { break }; depth -= count },
+            _ => {},
+        }
+    }
+    "$last".len()
+}
+
+/// How a block is laid out that sits in all of them.
+fn Lists.frame(ls: Lists, base: Frame) -> Frame {
+    let f = base
+    for l in ls.layers {
+        if !l.list && f.indent < MOST_BARS { f.bars = f.bars | (1u32 << f.indent.to_u32()) }
+        f.indent += l.cols
+    }
+    f
+}
+
+/// The marks that wait, in their colours.
+priv fn Lists.marks(ls: Lists) -> Styled {
+    let s = Styled {}
+    let parts = ls.lead.split(QUOTE_BAR)
+    for i in 0..parts.len() {
+        if i > 0 { s.push(QUOTE_BAR, Pen { ink: .Muted }) }
+        s.push(parts[i], Pen { ink: .Accent })
+    }
+    s
+}
+
+/// Makes way for one block: a blank row after the one before it, unless a tight list holds them together. What it
+/// starts with then goes behind the markers that wait. An item or a quote that ends empty still shows its own.
+fn Lists.begin(ls: Lists, ev: md.Block, base: Frame, mut out: Page) -> Frame {
+    let f = ls.frame(base)
+    if ev is .EndItem | .EndList { .. } | .EndQuote { .. } {
+        if !ls.lead.is_empty() { out.lead = ls.marks(); out.push(Styled {}, 0, 0, f.indent, f) } else if ls.fresh { out.blank(f) }
+        return f
+    }
+    let n = ls.layers.len()
+    if !ls.fresh && !(n > 0 && ls.layers[n - 1].tight) { out.blank(f) }
+    if !(ev is .Item { .. } | .Quote { .. }) && !ls.lead.is_empty() { out.lead = ls.marks() }
+    f
+}
+
+/// Follows quotes, lists and markers past one block. `digits` is for the first item of a list.
+fn Lists.pass(mut ls: Lists, ev: md.Block, digits: u64) {
+    ls.fresh = false
+    match ev {
+        .Quote { count } => {
+            for _ in 0..count { ls.layers.push(Layer { cols: 2 }); if !ls.lead.is_empty() { ls.lead.push("$QUOTE_BAR ") } }
+            ls.fresh = true
+            return
+        },
+        .EndQuote { count } | .EndList { count, .. } => ls.layers.truncate(ls.layers.len() - std.num.min(count, ls.layers.len())),
+        .Item { kind, position, task } => {
+            if position is .First { fit } { ls.layers.push(Layer { cols: 0, list: true, tight: fit is .Tight, next: if kind is .Ordered { start, .. } { start } else { 0 }, digits }) }
+            let top = ls.layers.len() - 1
+            let l = ls.layers[top]
+            let number = "${l.next}"
+            let mark = if l.digits == 0 { "- " } else { "${std.text.repeat(" ", l.digits - std.num.min(number.len(), l.digits))}$number. " }
+            match task { .Checked => mark.push("☑ "), .Unchecked => mark.push("☐ "), .None => {} }
+            ls.layers[top] = Layer { cols: width_of(mark), next: l.next + 1, ..l }
+            ls.lead.push(mark)
+            ls.fresh = true
+            return
+        },
+        _ => {},
+    }
+    ls.lead = ""
+}
+
+/// Adds a paragraph or a heading.
+priv fn put_text(text: [u8], base: Pen, mut inlines: md.Inlines, f: Frame, mut out: Page) {
+    let s = Styled {}
+    let p = Pens { base, now: base }
+    inlines.parse(text) { iev => put_inline(iev, mut p, mut s) }
+    wrap(s, f, mut out)
+}
+
+priv fn put_block(batch: md.Batch, ev: md.Block, mut inlines: md.Inlines, f: Frame, mut out: Page) {
+    match ev {
+        .Quote { .. } | .EndQuote { .. } | .Item { .. } | .EndItem | .EndList { .. } => {},
+        .Heading { text, .. } => put_text(text.slice(batch.text), Pen { ink: .Keyword, bold: true }, mut inlines, f, mut out),
+        .Para { text, .. } => put_text(text.slice(batch.text), if f.bars == 0 { Pen {} } else { Pen { ink: .Warn, italic: true } }, mut inlines, f, mut out),
+        .Rule => wrap(styled(std.text.repeat("─", if f.width > f.indent { f.width - f.indent } else { 1 }), .Muted), f, mut out),
+        .Code { info, text } => { let _ = put_code(batch, info, text, .None, f, mut out) },
+        .Raw { text } => wrap(styled(text_of(text.slice(batch.text)).trim(), .Muted), f, mut out),
+        .Table { text, layout } => { let _ = put_table(batch, mut inlines, text, layout, .None, f, mut out) },
+    }
+}
+
+/// Draws a code block, from `spot` on when the rows before it are still there.
+fn put_code(batch: md.Batch, info: md.Span, text: md.Span, spot: Option<Spot>, f: Frame, mut out: Page) -> Spot {
+    let from = spot ?? {
+        let lang = text_of(info.slice(batch.text)).trim()
+        Spot { lexer: syntax.start(if lang.is_empty() { "generic" } else { lang }) }
+    }
+    code_lines(text.slice(batch.text), from, f, mut out)
+}
+
+/// A cell of a table: its text, and how wide its longest line is.
+priv struct Cell { s: Styled, cols: u64 }
+
+priv fn cell_of(mut inlines: md.Inlines, bytes: [u8], base: Pen) -> Cell {
+    let p = Pens { base, now: base }
+    let s = Styled {}
+    inlines.parse_cell(bytes) { iev => put_inline(iev, mut p, mut s) }
+    let cols: u64 = 0
+    for l in s.text.split("\n") { cols = std.num.max(cols, width_of(l)) }
+    Cell { s, cols }
+}
+
+/// How wide the columns of a table are, with a blank at both sides of each: all of the width is used, and what is
+/// too much is taken from the wide ones.
+fn column_widths(wanted: Vec<u64>, room: u64) -> Vec<u64> {
+    let out = [w + 2 for w in wanted]
+    let n = out.len()
+    let sum: u64 = 0
+    for w in out { sum += w }
+    if sum <= room {
+        for i in 0..n { out[i] += (room - sum) / n + (if i < (room - sum) % n { 1 } else { 0 }) }
+        return out
+    }
+    // Each starts with room for a letter, and every further cell goes to the column that needs it most: the one with
+    // the largest root of what it wants for each cell it got. So short words stay whole.
+    let got = [1u64 for _ in 0..n]
+    let need = [w - LEAST_COLUMN for w in out]
+    for _ in LEAST_COLUMN * n..std.num.max(room, LEAST_COLUMN * n) {
+        let best: u64 = 0
+        for i in 1..n { if need[i] * got[best] * got[best] > need[best] * got[i] * got[i] { best = i } }
+        got[best] += 1
+        if got[best] + LEAST_COLUMN - 1 == out[best] { need[best] = 0 }
+    }
+    [g + LEAST_COLUMN - 1 for g in got]
+}
+
+/// A letter with a blank at both sides.
+priv const LEAST_COLUMN: u64 = 3
+
+/// A place in a table before its last row, to go on from when that changes or more follow, as long as no column
+/// becomes wider.
+pub struct TableSpot {
+    /// How wide the columns are, and what the rows before the last one want.
+    pub widths: Vec<u64>
+    pub wanted: Vec<u64>
+    /// Bytes of the table before that row, and rows there were in all before it and before the table.
+    pub done: u64
+    pub rows: u64
+    pub top: u64
+    /// What the first row of the table begins with.
+    pub lead: Styled
+}
+
+/// Draws a table, from `spot` on when the rows before it are still there. Returns the place before its last row.
+fn put_table(
+    batch: md.Batch, mut inlines: md.Inlines, text: md.Span, layout: md.TableLayout, spot: Option<TableSpot>, f: Frame, mut out: Page,
+) -> Option<TableSpot> {
+    let tbl = text.slice(batch.text)
+    let columns = layout.end - layout.start
+    if columns == 0 { return .None }
+    let rows: Vec<Vec<Cell>> = []
+    let wanted: Vec<u64> = if spot is .Some(at) { at.wanted.clone() } else { Vec.filled<u64>(columns, 1) }
+    let from = layout.body
+    if spot is .Some(at) { from = at.done } else {
+        let head: Vec<Cell> = []
+        for c in layout.start..layout.end { head.push(cell_of(mut inlines, batch.columns[c].cell.slice(tbl), Pen { ink: .Keyword, bold: true })) }
+        widen(mut wanted, head)
+        rows.push(move head)
+    }
+    // What the rows before the last one want, and where that one starts.
+    let (before, last) = (wanted.clone(), from)
+    while from < tbl.len() {
+        let stop = std.bytes.find_byte(tbl, from, tbl.len(), '\n')
+        let line = text_of(tbl[from..stop])
+        if !line.trim_view().is_empty() {
+            let bytes = std.bytes.of_str(line)
+            let row: Vec<Cell> = []
+            let cells: Vec<md.Span> = []
+            md.split_table_row(bytes, mut cells)
+            for sp in cells {
+                if row.len() == columns { break }
+                row.push(cell_of(mut inlines, bytes[sp.start..sp.end], Pen {}))
+            }
+            before = wanted.clone()
+            last = from
+            widen(mut wanted, row)
+            rows.push(move row)
+        }
+        from = stop + 1
+    }
+    let room = if f.width > f.indent + columns + 1 { f.width - f.indent - columns - 1 } else { 1 }
+    let widths = column_widths(wanted, room)
+    if spot is .Some(at) {
+        if widths != at.widths || rows.is_empty() {
+            out.truncate(at.top)
+            out.lead = at.lead.clone()
+            return put_table(batch, mut inlines, text, layout, .None, f, mut out)
+        }
+    }
+    let lead = if spot is .Some(at) { at.lead.clone() } else { out.lead.clone() }
+    if spot.is_none() { out.push_row(rule_of(widths, "┌", "┬", "┐"), f) }
+    let top = if spot is .Some(at) { at.top } else { out.len() - 1 }
+    let next: Option<TableSpot> = .None
+    for at in 0..rows.len() {
+        if at + 1 == rows.len() && (at > 0 || spot.is_some()) { next = .Some(TableSpot { widths: widths.clone(), wanted: before.clone(), done: last, rows: out.len(), top, lead: lead.clone() }) }
+        if at > 0 || spot.is_some() { out.push_row(rule_of(widths, "├", "┼", "┤"), f) }
+        // Each cell is wrapped by itself, and the highest one says how many rows there are.
+        let cuts: Vec<Vec<(u64, u64)>> = [cell_cuts(rows[at][i].s.text, widths[i] - 2) for i in 0..rows[at].len()]
+        let high: u64 = 1
+        for c in cuts { high = std.num.max(high, c.len()) }
+        for k in 0..high {
+            let s = Styled {}
+            for i in 0..columns {
+                s.push("│ ", Pen { ink: .Muted, drawn: true })
+                let used: u64 = 0
+                let blank = widths[i] - 2
+                if i < cuts.len() && k < cuts[i].len() {
+                    let (from, to) = cuts[i][k]
+                    let cell = rows[at][i].s
+                    used = std.num.min(width_of(cell.text[from..to]), blank)
+                    let left = match batch.columns[layout.start + i].align { .Right => blank - used, .Center => (blank - used) / 2, _ => 0 }
+                    if left > 0 { s.push(std.text.repeat(" ", left), Pen { drawn: true }) }
+                    used += left
+                    let base = s.links.len()
+                    for url in cell.links { s.links.push(url.clone()) }
+                    for r in cell.runs {
+                        let (x, y) = (std.num.max(r.start, from), std.num.min(r.end, to))
+                        if x < y { s.push(cell.text[x..y], Pen { link: if r.link == 0 { 0 } else { base + r.link }, ..r.pen() }) }
+                    }
+                }
+                s.push("${std.text.repeat(" ", blank - used)} ", Pen { drawn: true })
+            }
+            s.push("│", Pen { ink: .Muted, drawn: true })
+            out.push_linked(s, f)
+        }
+    }
+    out.push_row(rule_of(widths, "└", "┴", "┘"), f)
+    next
+}
+
+priv fn widen(mut wanted: Vec<u64>, row: Vec<Cell>) { for i in 0..row.len() { wanted[i] = std.num.max(wanted[i], row[i].cols) } }
+
+/// Where the rows of a cell start and end in its text.
+priv fn cell_cuts(text: str, room: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while true {
+        let stop = text.find_from("\n", at) ?? text.len()
+        let pos = at
+        while true {
+            let b = ui.tokens.wrap_break_with(text, pos, stop, room, .Unicode)
+            out.push((pos, b.end))
+            pos = if b.next > pos { b.next } else { stop }
+            if pos >= stop { break }
+        }
+        if stop >= text.len() { break }
+        at = stop + 1
+    }
+    out
+}
+
+priv fn rule_of(widths: Vec<u64>, left: str, middle: str, right: str) -> Styled {
+    let s = Styled {}
+    s.push("$left${std.text.join([std.text.repeat("─", w) for w in widths], middle)}$right", Pen { ink: .Muted, drawn: true })
+    s
+}

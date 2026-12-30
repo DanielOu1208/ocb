@@ -1,0 +1,99 @@
+namespace ocb
+
+// The bar beside the conversation, with `"session": {"scrollbar": true}`, and how far a turn of the wheel goes.
+
+/// Columns that the bar takes from the conversation: itself, and two that are free.
+priv const BAR_COLS: u64 = 3
+
+/// Columns for the bar in a conversation of `wide`, or 0 without one.
+fn App.bar_cols(a: App, wide: u64) -> u64 { if a.options.scrollbar && wide > 4 * BAR_COLS { BAR_COLS } else { 0 } }
+
+/// Columns of the conversation with its bar.
+fn Window.wide(w: Window) -> u64 { w.cols + (if w.bar { BAR_COLS } else { 0 }) }
+
+/// Where the grip of a bar is, in halves of a row: its beginning and its length. The bar is `rows` high, and so is what is
+/// seen of the `total` rows, from row `from` on.
+fn grip_of(rows: u64, total: u64, from: u64) -> (u64, u64) {
+    let whole = 2 * rows
+    if total <= rows || rows == 0 { return (0, whole) }
+    let long = std.num.max(whole * rows / total, 1)
+    let range = total - rows
+    ((2 * std.num.min(from, range) * (whole - long) + range) / (2 * range), long)
+}
+
+/// Draws the bar with its grip.
+fn App.draw_bar(a: App, w: Window, mut v: tui.View<Msg>) {
+    let (start, long) = grip_of(w.rows, w.total, w.from)
+    v.col(tui.Box { width: .Fixed { cells: 1 }, height: cells(w.rows), background: a.colors.raised }) { mut v =>
+        for row in 0..w.rows {
+            let (up, down) = (2 * row >= start && 2 * row < start + long, 2 * row + 1 >= start && 2 * row + 1 < start + long)
+            v.text(if up && down { "█" } else if up { "▀" } else if down { "▄" } else { " " }, .{ foreground: a.colors.ink(.Muted), background: a.colors.raised })
+        }
+    }
+}
+
+/// The mouse on the bar, or while its grip is held. True when it was meant for that.
+fn App.on_bar_mouse(mut a: App, kind: u8, button: u8, col: u64, row: u64) -> bool {
+    let w = a.read.window
+    if a.read.grip is .Some(hold) {
+        if kind == terminal.MOUSE_RELEASE { a.read.grip = .None; return true }
+        if kind != terminal.MOUSE_DRAG { return false }
+        a.pull_bar(row, hold)
+        return true
+    }
+    if kind != terminal.MOUSE_PRESS || button != 0 || !w.bar || a.menu != .None || col + 1 != w.x + w.wide() || row < w.y || row >= w.y + w.rows { return false }
+    let (start, long) = grip_of(w.rows, w.total, w.from)
+    let at = 2 * (row - w.y)
+    // Beside the grip it comes to the mouse.
+    let on = at + 1 >= start && at < start + long
+    let hold = if on { at - std.num.min(at, start) } else { long / 2 }
+    a.read.grip = .Some(hold)
+    if !on { a.pull_bar(row, hold) }
+    true
+}
+
+/// Has the grip follow the mouse, which holds it `hold` halves of a row below its beginning.
+priv fn App.pull_bar(mut a: App, row: u64, hold: u64) {
+    let w = a.read.window
+    let (_, long) = grip_of(w.rows, w.total, w.from)
+    let free = 2 * w.rows - long
+    if free == 0 { return }
+    let at = 2 * (row - std.num.min(row, w.y))
+    let start = std.num.min(at - std.num.min(at, hold), free)
+    a.stay()
+    a.show_row((start * (w.total - w.rows) + free / 2) / free)
+}
+
+// --- The wheel ---
+
+/// What is left of turns of the wheel that were less than a row, and when the last ones came.
+pub struct Wheel { left: f64 = 0.0, last_ms: u64 = 0, gaps: Vec<u64> = [] }
+
+/// How far the next turn goes when scrolling gets faster: as far as on macOS, by how close together the last ones came.
+fn Wheel.hurry(mut w: Wheel, now: u64) -> f64 {
+    let gap = now - std.num.min(w.last_ms, now)
+    if w.last_ms == 0 || gap > 150 { w.last_ms = now; w.gaps.clear(); return 1.0 }
+    if gap < 6 { return 1.0 }
+    w.last_ms = now
+    w.gaps.push(gap)
+    if w.gaps.len() > 3 { let _ = std.Vec.remove(mut w.gaps, 0) ?? 0 }
+    let sum: u64 = 0
+    for g in w.gaps { sum += g }
+    let fast = 100.0 * w.gaps.len().to_f64() / sum.to_f64()
+    std.f64.min(1.0 + 0.8 * (std.f64.exp(fast / 3.0) - 1.0), 6.0)
+}
+
+/// Whole rows for a turn that goes `by` rows. What is over counts for the next one.
+fn Wheel.turn(mut w: Wheel, by: f64, back: bool) -> u64 {
+    w.left += if back { 0.0 - by } else { by }
+    let rows = std.f64.floor(std.f64.abs(w.left))
+    if (w.left < 0.0) != back { return 0 }
+    w.left = if back { w.left + rows } else { w.left - rows }
+    rows.to_u64()
+}
+
+/// Rows that a turn of the wheel goes.
+fn App.wheel_rows(mut a: App, back: bool) -> u64 {
+    let by = if a.options.scroll_faster { a.read.wheel.hurry(std.perf.now_ns() / 1_000_000) } else { a.options.scroll_speed }
+    std.num.min(a.read.wheel.turn(by, back), std.num.max(a.rows.room, 1))
+}

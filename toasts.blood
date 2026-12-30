@@ -1,0 +1,85 @@
+namespace ocb
+
+// What is told for a while, at the top right of the screen. It stays as long as the mouse is on it.
+
+/// Where the toast is, and how much of its time was left when the mouse came. 0 while the time runs.
+@derive(Copy)
+pub struct ToastBox { pub x: u64 = 0, pub y: u64 = 0, pub cols: u64 = 0, pub rows: u64 = 0, pub left_ms: u64 = 0 }
+
+fn ToastBox.has(b: ToastBox, col: u64, row: u64) -> bool { b.cols > 0 && col >= b.x && col < b.x + b.cols && row >= b.y && row < b.y + b.rows }
+
+priv const WIDEST_TOAST: u64 = 60
+
+/// Draws the first of what is told, over the conversation and under every box.
+fn App.draw_toasts(mut a: App, sp: Space, mut v: tui.View<Msg>) {
+    let left = a.read.toast.left_ms
+    a.read.toast = ToastBox { left_ms: left }
+    if a.toasts.is_empty() || sp.cols < 12 || sp.rows < 5 { return }
+    let t = a.toasts[0]
+    let p = a.colors
+    let color = match t.tone { .Info => p.ink(.Accent), .Success => p.ink(.Added), .Warning => p.ink(.Warn), .Error => p.ink(.Error) }
+    let sign = if t.act.is_empty() { "x" } else { "› ${a.title_of(t.act)}" }
+    // Bars and two columns at each side, and in the first row the sign after two more.
+    let most = std.num.min(WIDEST_TOAST, sp.cols - 6) - std.num.min(6, sp.cols - 6)
+    let beside = width_of(sign) + 2
+    let titled = !t.title.is_empty()
+    let text = clean(t.text)
+    let widest: u64 = 0
+    for l in text.split("\\n") { widest = std.num.max(widest, width_of(l)) }
+    let wide = std.num.max(std.num.min(std.num.max(if titled { widest } else { widest + beside }, if titled { width_of(t.title) + beside } else { 0 }), most), 1)
+    let page = Page.new()
+    wrap(styled(text, .Base), Frame { width: if titled || wide <= beside { wide } else { wide - beside } }, mut page)
+    let shown = std.num.min(page.len(), if sp.rows > 8 { sp.rows - 8 } else { 1 })
+    let more = a.toasts.len() - 1
+    let rows = shown + 2 + (if titled { 2 } else { 0 }) + (if more > 0 { 2 } else { 0 })
+    let cols = wide + 6
+    a.read.toast = ToastBox { x: a.tabs.rail.cols - a.shift() + sp.cols - cols - 2, y: 1, cols, rows, left_ms: left }
+    v.overlay("toast", tui.Overlay { anchor: .Absolute, offset_x: (a.tabs.rail.cols + sp.cols - cols - 2).to_i16(), offset_y: 1, width: cells(cols), height: cells(rows), background: p.raised, backdrop: false, trap_focus: false }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            v.col(tui.Box { width: .Fixed { cells: 1 } }) { mut v => for _ in 0..rows { v.text("┃", .{ foreground: color, background: p.page }) } }
+            v.col(tui.Box { width: .Fill, height: .Fill, background: p.raised, padding: .xy(2, 1) }) { mut v =>
+                let hint = p.ink(if left > 0 { .Primary } else { .Muted })
+                if titled {
+                    v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 } }) { mut v =>
+                        v.text(tidy(t.title), .{ foreground: p.ink(.Base), bold: true, width: .Fill })
+                        v.text("  $sign", .{ foreground: hint })
+                    }
+                    v.spacer(.Hug, .Fixed { cells: 1 })
+                }
+                for i in 0..shown {
+                    v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 } }) { mut v =>
+                        v.text(page.line(i).text, .{ foreground: p.ink(.Base), width: .Fill })
+                        if i == 0 && !titled { v.text("  $sign", .{ foreground: hint }) }
+                    }
+                }
+                if more > 0 { v.spacer(.Hug, .Fixed { cells: 1 }); v.text("+$more more", .{ foreground: p.ink(.Muted) }) }
+            }
+            v.col(tui.Box { width: .Fixed { cells: 1 } }) { mut v => for _ in 0..rows { v.text("┃", .{ foreground: color, background: p.page }) } }
+        }
+    }
+}
+
+/// The mouse is at a place: a toast under it stays. Returns whether that changed.
+fn App.toast_under(mut a: App, col: u64, row: u64) -> bool {
+    let on = a.read.toast.has(col, row) && !a.toasts.is_empty()
+    if on == (a.read.toast.left_ms > 0) { return false }
+    if on {
+        let due = a.alarms.list.find({ x => x.0 == .Toast }) ?? return false
+        let now = std.perf.now_ns()
+        a.read.toast.left_ms = std.num.max((due.1 - std.num.min(now, due.1)) / 1_000_000, 1)
+        a.hush(.Toast)
+    } else {
+        if !a.toasts.is_empty() { a.wake_in(.Toast, a.read.toast.left_ms) }
+        a.read.toast.left_ms = 0
+    }
+    true
+}
+
+/// A click on a toast takes it away, and does what it offers.
+fn App.toast_clicked(mut a: App) -> tui.Action {
+    if a.toasts.is_empty() { return .Redraw }
+    let act = a.toasts[0].act.clone()
+    a.read.toast.left_ms = 0
+    a.next_toast()
+    if act.is_empty() { .Redraw } else { a.run_command(act) }
+}

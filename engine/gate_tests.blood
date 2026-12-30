@@ -1,0 +1,244 @@
+namespace engine
+
+/// A project, a home and a data directory side by side in a temporary directory.
+priv fn make_place(base: str) -> Place needs { std.sys.Fs } fails { std.sys.IoError } {
+    let place = Place { root: "$base/proj", home: "$base/home", data: "$base/home/.data" }
+    for d in ["proj/src", "proj/.git/hooks", "home/.data/tool-output", "home/.ssh", "other/lib"] { std.sys.Fs.make_dir_all("$base/$d")? }
+    for f in ["proj/a.txt", "proj/src/b.txt", "proj/.env", "proj/.git/config", "home/.data/auth.json", "home/notes.txt", "other/lib/c.txt", "other/.env"] {
+        std.sys.write_text("$base/$f", "one\n")?
+    }
+    place
+}
+
+priv fn json_of(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn path_args(path: str) -> std.json.Value { json_of("{\"path\":${ocb.quote(path)},\"content\":\"x\",\"oldString\":\"one\",\"newString\":\"two\"}") }
+
+/// What the rules make of a call.
+priv fn weigh(rules: Vec<Rule>, tool: str, args: std.json.Value, place: Place) -> Judged needs { Io } { judge(rules, tool_wants(tool, args, place), { w => gate_asked_by_rule(w, tool, args, place) }) }
+
+/// What is asked for, as `action resource, resource`, one after the other. `no` when it is refused.
+priv fn asks(rules: Vec<Rule>, tool: str, args: std.json.Value, place: Place) -> Vec<str> needs { Io } {
+    match weigh(rules, tool, args, place) {
+        .Free => [],
+        .Refused { .. } => ["no"],
+        .Asks { gate } => {
+            let all: Vec<Gate> = [gate.clone()]
+            all.append_cloned(gate.then)
+            ["${g.action} ${std.text.join(g.resources, ", ")}" for g in all]
+        },
+    }
+}
+
+priv fn on_path(rules: Vec<Rule>, tool: str, path: str, place: Place) -> Vec<str> needs { Io } { asks(rules, tool, path_args(path), place) }
+
+priv fn all_ask() -> Vec<Rule> { [Rule { action: "*", resource: "*", effect: .Ask }] }
+
+test "without settings only files with keys are asked for, and only to read them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("gate")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.sys.Fs.resolve(t.path())?
+        let place = make_place(base)?
+        std.sys.Fs.symlink("${place.root}/.env", "${place.root}/plain")?
+        std.sys.Fs.symlink("${place.root}/a.txt", "${place.root}/.env.link")?
+        let build = built_in_rules("build", place.home)
+        for (path, asked) in [
+            ("a.txt", ""), (".", ""), ("../other/lib/c.txt", ""), ("~/notes.txt", ""), (".git/config", ""), ("~/.data/auth.json", ""), (".envrc", ""), (".env.example", ""), ("environment.ts", ""),
+            (".env", "read .env"), (".env.local", "read .env.local"), ("src/.env", "read src/.env"), (".ENV", "read .ENV"), ("../other/.env", "read $base/other/.env"),
+            // A link to such a file, and one that is called like it.
+            ("plain", "read .env"), (".env.link", "read a.txt"),
+        ] {
+            let got = on_path(build, "read", path, place)
+            assert if asked.is_empty() { got.is_empty() } else { got == [asked.clone()] }
+            for tool in ["write", "edit"] { assert on_path(build, tool, path, place).is_empty() }
+        }
+        for args in ["{\"pattern\":\"A=\"}", "{\"pattern\":\"x\",\"path\":\"../other\"}", "{\"pattern\":\"A=\",\"path\":\".env\"}"] { for tool in ["glob", "grep"] { assert asks(build, tool, json_of(args), place).is_empty() } }
+        for line in ["ls", "cat .env", "cd ../other && ls", "rm -rf build", "sudo true", "git push --force", "echo hi > ../other/x", "FOO=1 make all", "bash -c 'ls; pwd'", "ls *(e:x:)", "eval \"$$X\""] {
+            assert asks(build, "shell", json_of("{\"command\":${ocb.quote(line)}}"), place).is_empty()
+        }
+    }
+}
+
+test "Plan changes files in its folder alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("gate")?
+        defer std.test.TempDir.close_quiet(move t)
+        // The home folder can be reached through a link, as `/tmp` is.
+        let place = make_place(std.sys.Fs.resolve(t.path())?)?
+        std.sys.Fs.symlink(place.home, "${t.path()}/linked")?
+        for home in [place.home.clone(), "${t.path()}/linked"] {
+            let at = Place { home: home.clone(), ..place.clone() }
+            let plan = built_in_rules("plan", home)
+            for tool in ["write", "edit"] {
+                for path in ["a.txt", ".env", "../other/x", "~/.opencode/plan/../x.md", "~/.opencode/planned.md"] { assert on_path(plan, tool, path, at) == ["no"] }
+                for path in ["~/.opencode/plan/a.md", "$home/.opencode/plan/deep/b.md"] { assert on_path(plan, tool, path, at).is_empty() }
+            }
+            assert asks(plan, "shell", json_of("{\"command\":\"rm -rf build\"}"), at).is_empty() && on_path(plan, "read", ".env", at) == ["read .env"]
+        }
+    }
+}
+
+test "when everything is asked for, it is asked as OpenCode does" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("gate")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.sys.Fs.resolve(t.path())?
+        let place = make_place(base)?
+        let r = all_ask()
+        assert on_path(r, "read", "a.txt", place) == ["read a.txt"] && on_path(r, "read", ".", place) == ["read ."]
+        assert on_path(r, "read", "../other/lib/c.txt", place) == ["external_directory $base/other/lib/*", "read $base/other/lib/c.txt"]
+        assert on_path(r, "read", "../other/lib", place) == ["external_directory $base/other/lib/*", "read $base/other/lib"]
+        assert on_path(r, "write", "../other/new.txt", place) == ["external_directory $base/other/*", "edit $base/other/new.txt"]
+        assert asks(r, "glob", json_of("{\"pattern\":\"*\",\"path\":\"../other\"}"), place) == ["external_directory $base/other/*", "glob *"]
+        assert asks(r, "grep", json_of("{\"pattern\":\"A=\"}"), place) == ["grep A="]
+        assert asks(r, "shell", json_of("{\"command\":\"cd ../other && ls | sort\"}"), place) == ["external_directory $base/other/*", "shell ls, sort"]
+        assert asks(r, "shell", json_of("{\"command\":\"ls\",\"workdir\":\"../other\"}"), place) == ["external_directory $base/other/*", "shell ls"]
+        // One that cannot be taken apart may go anywhere.
+        assert asks(r, "shell", json_of("{\"command\":\"ls *(e:x:)\"}"), place) == ["external_directory *", "shell ls *(e:x:)"]
+        let .Asks { gate } = weigh(r, "shell", json_of("{\"command\":\"git push origin x && npm run build\"}"), place) else { assert false; return }
+        assert gate.save == ["git push *", "npm run build *"] && ocb.text_at(json_of(gate.metadata), "command") == "git push origin x && npm run build"
+        // "Always allow" is for the whole project that an outside folder belongs to.
+        std.sys.Fs.make_dir_all("$base/other/.git")?
+        std.sys.write_text("$base/other/.git/HEAD", "ref: refs/heads/main\n")?
+        let .Asks { gate: far } = weigh(r, "read", path_args("../other/lib/c.txt"), place) else { assert false; return }
+        assert far.save == ["$base/other/*"] && far.then[0].save == ["*"]
+    }
+}
+
+test "what is forbidden stays so behind links and other spellings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("gate")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.sys.Fs.resolve(t.path())?
+        let place = make_place(base)?
+        let root = place.root
+        std.sys.Fs.symlink("src", "$root/link")?
+        std.sys.Fs.symlink("$base/other", "$root/out")?
+        let rules = usual_rules()
+        for (action, on) in [("read", "src/*"), ("edit", "src/*"), ("external_directory", "$base/other/*")] { rules.push(Rule { action: action.clone(), resource: on.clone(), effect: .Deny }) }
+        for path in ["src/b.txt", "link/b.txt", "SRC/b.txt", "./x/../src/b.txt", "$root/src/b.txt", "out/lib/c.txt", "../other/new", "${root.replace("/proj", "/PROJ")}/src/b.txt", "/System/Volumes/Data$root/src/b.txt"] {
+            for tool in ["read", "write", "edit"] { assert on_path(rules, tool, path, place) == ["no"] }
+        }
+        // Looking for words in a file is reading it.
+        assert on_path(rules, "grep", "link/b.txt", place) == ["no"] && asks(rules, "shell", json_of("{\"command\":\"cd out && ls\"}"), place) == ["no"]
+        // A rule can name the link as well.
+        let by_link: Vec<Rule> = [usual_rules()[0].clone(), Rule { action: "read", resource: "link/*", effect: .Deny }]
+        assert on_path(by_link, "read", "link/b.txt", place) == ["no"] && on_path(by_link, "read", "src/b.txt", place).is_empty()
+        assert on_path(rules, "read", "a.txt", place).is_empty()
+    }
+}
+
+test "looking for words in a folder passes over what must not be read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Live } {
+        let t = std.test.TempDir.with_prefix("gate")?
+        defer std.test.TempDir.close_quiet(move t)
+        let place = make_place(std.sys.Fs.resolve(t.path())?)?
+        let stop = std.sync.Atomic.new(false)
+        let args = json_of("{\"pattern\":\"one\"}")
+        with_hub(Setup { place: place.clone(), ..stage_setup(t.path(), false) }) { h =>
+            let r = Run { sid: "ses_1", slot: 0, place: place.clone() }
+            let c = Asked { id: "c", name: "grep", args: "", at: 0 }
+            for (forbidden, sees) in [("", true), ("src/*", false), ("${place.root}/src/b.txt", false)] {
+                let rules = usual_rules()
+                if !forbidden.is_empty() { rules.push(Rule { action: "read", resource: forbidden.clone(), effect: .Deny }) }
+                let (judged, given) = h.judge_call(r, rules, .None, c, args)
+                let o = run_allowed("grep", args, place, given, stop, { _ => })
+                assert judged == .Free && o.text.contains("a.txt") && o.text.contains("b.txt") == sees
+            }
+        }
+    }
+}
+
+test "a tool goes nowhere else than where the rules were asked about" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("gate")?
+        defer std.test.TempDir.close_quiet(move t)
+        let place = make_place(std.sys.Fs.resolve(t.path())?)?
+        std.sys.Fs.make_dir_all("${place.root}/tmp")?
+        let stop = std.sync.Atomic.new(false)
+        for (tool, args) in [("shell", "{\"command\":\"pwd\",\"workdir\":\"at\"}"), ("read", "{\"path\":\"at\"}"), ("glob", "{\"path\":\"at\",\"pattern\":\"*\"}"), ("write", "{\"path\":\"at/x\",\"content\":\"y\"}")] {
+            std.sys.Fs.symlink("src", "${place.root}/at")?
+            let given = tool_gate(tool, json_of(args), place)
+            assert given.action.is_empty() && given.paths.len() == 1
+            std.sys.Fs.remove("${place.root}/at")?
+            std.sys.Fs.symlink("tmp", "${place.root}/at")?
+            let said = if tool == SHELL { try { start_folder(json_of(args), place, .Some(given))? } catch { ToolFault { text, .. } => text } } else { run_allowed(tool, json_of(args), place, given, stop, { _ => }).text }
+            assert said.contains(" now leads to ")
+            std.sys.Fs.remove("${place.root}/at")?
+        }
+    }
+}
+
+test "bad arguments need nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("gate")?
+        defer std.test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        for tool in ["read", "write", "edit", "shell"] { for args in ["{}", "[1]"] { assert tool_gate(tool, json_of(args), place) == Gate {} || tool == "shell"; assert asks(all_ask(), tool, json_of(args), place).is_empty() } }
+    }
+}
+
+test "an edit that asks shows its patch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("gate")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.sys.Fs.resolve(t.path())?
+        let place = make_place(base)?
+        let .Asks { gate } = weigh(all_ask(), "edit", path_args("$base/other/lib/c.txt"), place) else { assert false; return }
+        assert gate.metadata == "{}" && gate.then.len() == 1
+        let files = json_of(gate.then[0].metadata).get("files")?
+        assert files.len() == 1
+        assert ocb.text_at(files.at(0)?, "file") == "$base/other/lib/c.txt"
+        assert ocb.text_at(files.at(0)?, "patch").ends_with("@@ -1,1 +1,1 @@\n-one\n+two\n")
+        assert ocb.num_at(files.at(0)?, "additions") == 1
+    }
+}
+
+priv fn ask(action: str, on: Vec<str>) -> Gate { Gate { action: action.clone(), resources: on.clone() } }
+
+test "what was always allowed settles later questions, and only those" {
+    // From the recording of OpenCode, always.md.
+    let saved: Vec<(str, str)> = [("shell", "git commit *"), ("external_directory", "/x/out/*"), ("webfetch", "http://127.0.0.1:9"), ("webfetch", "http://127.0.0.1:9/*")]
+    for on in ["git commit --amend --no-edit", "git commit", "git commit --allow-empty -m x > out.txt"] { assert allowed(ask("shell", [on.clone()]), saved) }
+    for on in ["git -C . commit -m x", "git push", "git status", "FOO=1 git commit -m x", "sudo git commit", "/usr/bin/git commit -m x", "git  commit -m x"] { assert !allowed(ask("shell", [on.clone()]), saved) }
+    assert !allowed(ask("shell", ["git commit -m x", "rm nothing"]), saved) && allowed(ask("external_directory", ["/x/out/sub/*"]), saved) && !allowed(ask("external_directory", ["/x/other/*"]), saved)
+    assert allowed(ask("webfetch", ["http://127.0.0.1:9/b?c=d"]), saved) && !allowed(ask("webfetch", ["http://127.0.0.1:10/"]), saved) && !allowed(ask("webfetch", ["https://127.0.0.1:9/"]), saved)
+    assert !allowed(ask("read", ["git commit"]), saved) && !allowed(ask("shell", []), saved) && allowed(Gate {}, []) && !allowed(ask("read", ["a"]), [])
+    // What rules allow already needs no saved one.
+    assert allowed(Gate { open: [["rm x"]], ..ask("shell", ["ls", "rm x"]) }, [("shell", "rm *")])
+}
+
+test "a site is what is saved of an address" {
+    for (url, saves) in [
+        ("https://a.b/c?d", "https://a.b https://a.b/*"), ("http://127.0.0.1:9/page?x=1", "http://127.0.0.1:9 http://127.0.0.1:9/*"), ("HTTPS://A.b", "HTTPS://A.b HTTPS://A.b/*"),
+        ("https://a.b\\@evil/x", "https://a.b https://a.b/*"), ("https://a.b@evil.com", "https://a.b@evil.com"), ("https://*", ""), ("https://a.b@c/?x", ""), ("ftp://x", "ftp://x"),
+    ] { assert std.text.join(site_of(url), " ") == saves }
+}
+
+/// The path that names a file by its number, as macOS allows.
+priv fn by_number(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    let .Some(id) = st.file_id() else { return "" }
+    "/.vol/${id.dev}/${id.low}"
+}
+
+test "a file or folder named by its number is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("gate")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = t.path()
+        let place = make_place(base)?
+        let key = by_number("${place.data}/auth.json")?
+        let stop = std.sync.Atomic.new(false)
+        assert run_tool("read", path_args(key), place, stop, { _ => }).text.starts_with("Unable to follow /.vol/")
+        // Also through a link.
+        std.sys.Fs.symlink(key, "${place.root}/key")?
+        assert run_tool("read", path_args("key"), place, stop, { _ => }).failed
+        for path in ["${by_number("$base/other")?}/lib/c.txt", "${by_number(place.data)?}/auth.json", "/.nofollow${place.data}/auth.json", "/dev/fd/0", "/DEV/fd/0"] {
+            for tool in ["read", "write"] {
+                assert run_tool(tool, path_args(path), place, stop, { _ => }).text.starts_with(if tool == "read" { "Unable to follow /" } else { "Unable to write /" })
+            }
+        }
+    }
+}

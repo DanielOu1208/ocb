@@ -1,0 +1,905 @@
+namespace engine
+
+test "a turn answers a prompt and is saved" {
+    let first = Stage { replies: [[say("Hel"), say("lo"), used(10, 2), done(.Stop)]] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.does("hi")
+            let list = saved(sid)
+            assert list.len() == 2
+            assert list[0].kind == .User && list[0].text == "hi"
+            assert list[1].pieces == [Piece.Text { text: "Hello" }]
+            assert list[1].tokens.input == 10
+            assert list[1].finish == .Stop && list[1].completed > 0
+        }
+    }
+}
+
+/// The keys and types of a JSON value, however deep, without its values.
+priv fn shape(v: std.json.Value) -> str {
+    if v is .Object { keys, .. } {
+        let parts: Vec<str> = []
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            // A tool's own metadata and arguments are its business.
+            if k == "metadata" || k == "input" { parts.push("$k") } else if v.get_view(k) is .Some(x) { parts.push("$k:${shape(x)}") }
+        }
+        parts.sort()
+        return "{${std.text.join(parts, ",")}}"
+    }
+    if v.is_array() { return if v.at_view(0) is .Some(x) { "[${shape(x)}]" } else { "[]" } }
+    if v.is_str() { "s" } else if v.is_number() { "n" } else if v.is_bool() { "b" } else { "null" }
+}
+
+/// Events of OpenCode's that this engine does not send: they are about parts it does not have.
+priv fn unsent(kind: str) -> bool {
+    match kind { "session.instructions.updated" | "shell.created" | "shell.exited" | "experimental.job.updated" => true, _ => false }
+}
+
+test "a turn sends the events OpenCode recorded, in the same shapes" {
+    let read: Vec<StageAct> = [.Say { delta: .Thought { text: "Let me look." } }]
+    for a in calling([("read", "{\"path\":\"notes.txt\"}")]) { read.push(a.clone()) }
+    let first = Stage {
+        replies: [read, calling([("shell", "{\"command\":\"cat notes.txt\"}")]), [say("Done"), used(52, 1), done(.Stop)]],
+        tools: [StageTool { name: "read", text: "1: hello" }, StageTool { name: "shell", text: "hello\n" }],
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        let known: Map<str, str> = Map.new()
+        for e in ocb.recorded_events()? { known.insert(ocb.text_at(e, "type"), shape(e)) }
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.does("look")
+            let sent: Set<str> = Set.new()
+            for e in p.events {
+                let kind = ocb.text_at(e, "type")
+                let _ = sent.insert(kind.clone())
+                // It has no counterpart in the recording.
+                if kind is "model.updated" | "integration.updated" { continue }
+                let want = known.lookup(kind) ?? "not recorded"
+                // OpenCode adds how a provider spells some things, which nobody needs here.
+                want = want.replace("native:{reasoningField:s},", "").replace(",rawFinish:s", "")
+                assert "$kind ${shape(e)}" == "$kind $want"
+            }
+            for e in known.keys() { assert sent.contains(e) || unsent(e) }
+            // The screen draws the same from them as from OpenCode's.
+            let chat = ocb.Chat { sid: sid.clone() }
+            for e in p.events { let _ = chat.apply(e) }
+            assert chat.messages.len() == 4
+            assert chat.messages[1].parts.len() == 2
+            assert chat.messages[1].parts[0].text == "Let me look."
+            assert chat.messages[1].parts[1].subject == "notes.txt"
+            assert chat.messages[1].parts[1].status == .Done
+            assert chat.messages[3].parts[0].text == "Done"
+            assert chat.context == 53
+            assert chat.title == "A title"
+            assert !chat.running
+        }
+    }
+}
+
+test "tool results go back to the model until it stops" {
+    let first = Stage {
+        replies: [calling([("read", "{\"path\":\"a\"}")]), [say("It says done"), done(.Stop)]],
+        tools: [StageTool { name: "read" }],
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let _ = p.does("read a")
+            let asked = seen_calls()
+            assert asked.len() == 2
+            let turns = asked[1].turns
+            assert turns.len() == 3
+            assert turns[1].blocks == [Block.Call { id: "call_0", name: "read", args: "{\"path\":\"a\"}" }]
+            assert turns[2].blocks == [Block.Result { id: "call_0", text: "done", failed: false }]
+        }
+    }
+}
+
+priv fn seen_calls() -> Vec<ModelCall> needs { Curtain } {
+    let out: Vec<ModelCall> = []
+    Curtain.open { mut s => { out = s.asked.clone() } }
+    out
+}
+
+priv fn seen_log() -> Vec<str> needs { Curtain } {
+    let out: Vec<str> = []
+    Curtain.open { mut s => { out = s.log.clone() } }
+    out
+}
+
+test "calls run at the same time, and those that change files one after the other" {
+    let first = Stage {
+        replies: [calling([("shell", "{\"n\":1}"), ("write", "{\"n\":2}"), ("shell", "{\"n\":3}"), ("edit", "{\"n\":4}")])],
+        tools: [StageTool { name: "shell", takes_ms: 150 }, StageTool { name: "write", takes_ms: 40 }, StageTool { name: "edit", takes_ms: 40 }],
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.does("go")
+            let log = seen_log()
+            assert log.len() == 8
+            assert [l.clone() for l in log if l.contains("write") || l.contains("edit")] == ["start write {\"n\":2}", "end write {\"n\":2}", "start edit {\"n\":4}", "end edit {\"n\":4}"]
+            assert log[6].starts_with("end shell") && log[7].starts_with("end shell")
+            // The answers stand in the order of the calls, whichever came first.
+            let texts: Vec<str> = []
+            for x in saved(sid)[1].pieces { if x is .Tool { name, state, .. } { assert state == .Done; texts.push(name.clone()) } }
+            assert texts == ["shell", "write", "shell", "edit"]
+        }
+    }
+}
+
+test "plan mode changes files in its own folder alone and tells the model" {
+    let first = Stage {
+        replies: [calling([("write", "{\"path\":\"a\",\"content\":\"x\"}"), ("edit", "{\"path\":\"a\"}"), ("read", "{}"), ("write", "{\"path\":\"~/.opencode/plan/a.md\",\"content\":\"x\"}")])],
+        tools: [StageTool { name: "write" }, StageTool { name: "edit" }, StageTool { name: "read" }],
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), true)) { mut p =>
+            let sid = p.starts("plan")
+            p.says(sid, "change it")
+            let _ = p.sees("session.execution.succeeded")
+            assert seen_log().len() == 4 && seen_log()[0] == "start read {}" && seen_log()[2].starts_with("start write {\"path\":\"~/.opencode/plan/a.md\"")
+            let asked = seen_calls()
+            let folder = plan_folder("${t.path()}/home")
+            assert asked[0].system.contains("You are in Plan mode") && asked[0].system.contains("write them only in:\n$folder\n")
+            let results = asked[1].turns[2].blocks
+            assert results[0] == Block.Result { id: "call_0", text: "Cannot use write to modify files outside the Plan directory: $folder", failed: true }
+            assert results[1] == Block.Result { id: "call_1", text: "Cannot use edit to modify files outside the Plan directory: $folder", failed: true }
+            // Back in build mode the model hears that the restriction is over.
+            assert p.post("/api/session/$sid/agent", "{\"agent\":\"build\"}").0 == 204
+            p.says(sid, "now do it")
+            let _ = p.sees("session.execution.succeeded")
+            let last = seen_calls()[2]
+            let n = last.turns.len()
+            assert last.system == asked[0].system && last.turns[n - 2] == Turn { who: .User, blocks: [.Text { text: wrapped_update(PLAN_OVER) }] } && last.turns[n - 1].blocks == [.Text { text: "now do it" }]
+        }
+    }
+}
+
+test "a prompt sent during a turn reaches the model at the next step" {
+    let first = Stage {
+        replies: [calling([("shell", "{}")]), [say("both done"), done(.Stop)]],
+        tools: [StageTool { name: "shell", takes_ms: 150 }],
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "first")
+            let _ = p.sees("session.tool.called")
+            p.says(sid, "second")
+            let _ = p.sees("session.execution.succeeded")
+            let asked = seen_calls()
+            assert asked.len() == 2
+            let last = asked[1].turns[asked[1].turns.len() - 1]
+            assert last.blocks == [Block.Text { text: "second" }]
+            assert p.count("session.execution.started") == 1
+            assert p.count("session.inbox.delivered") == 2
+            assert [m.kind for m in saved(sid)] == [SavedKind.User, SavedKind.Assistant, SavedKind.User, SavedKind.Assistant]
+        }
+    }
+}
+
+test "a model chosen during a turn takes over at the next step" {
+    let first = Stage { replies: [calling([("shell", "{}")])], tools: [StageTool { name: "shell", takes_ms: 150 }] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.starts("build")
+            p.says(sid, "go")
+            let _ = p.sees("session.tool.called")
+            let _ = p.post("/api/session/$sid/model", "{\"model\":{\"id\":\"m2\",\"providerID\":\"acme\"}}")
+            let _ = p.sees("session.execution.succeeded")
+            assert [c.model.clone() for c in seen_calls()] == ["m1", "m2"]
+            let named: Vec<str> = []
+            Curtain.open { mut s => { named = s.meant_for.clone() } }
+            assert named == ["m1", "m2"]
+            assert [m.model.clone() for m in saved(sid) if m.note != SWITCHED] == ["m1", "m1", "m2"]
+            // And it is said in the session.
+            assert saved(sid).any({ m => m.note == SWITCHED && m.about == "Switched model to m2" && m.text.is_empty() })
+        }
+    }
+}
+
+priv fn busy(after_ms: u64) -> StageAct { .Break { error: ModelError { status: 429, message: "Slow down", again: true, retry_after_ms: after_ms } } }
+
+test "an overloaded model is tried again, no sooner than it asks" {
+    let first = Stage { replies: [[busy(0)], [busy(120)], [say("here"), done(.Stop)]] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "hi")
+            let one = p.sees("session.retry.scheduled")
+            assert ocb.num_at(one, "attempt") == 2
+            let since = std.time.Timer.start()
+            let two = p.sees("session.retry.scheduled")
+            assert ocb.num_at(two, "attempt") == 3
+            assert under(two, "error", "message") == "Slow down"
+            assert under(two, "error", "type") == "provider.rate-limit"
+            let _ = p.sees("session.execution.succeeded")
+            assert since.elapsed_ms() >= 110
+            // It is one message all along.
+            assert saved(sid).len() == 2
+            assert saved(sid)[1].error == ""
+        }
+    }
+}
+
+priv fn first_wait(e: ModelError, now: u64) -> u64 { let t = Tries {}; t.next_wait(e, Pace {}, now) }
+
+test "tries again as often and as far apart as OpenCode" {
+    let pace = Pace {}
+    let full = ModelError { status: 529, message: "Overloaded", again: true }
+    let t = Tries {}
+    // The clock decides how much shorter or longer: here by nothing.
+    let now: u64 = 200_000
+    let got: Vec<u64> = []
+    while t.may(full, now) { got.push(t.next_wait(full, pace, now)) }
+    assert got == [2_000, 4_000, 8_000, 10_000, 10_000, 10_000, 10_000, 10_000, 10_000, 10_000] && t.attempt == 11
+    assert first_wait(full, 0) == 1_600 && first_wait(full, 400_000) == 2_400
+    // One that says how long is not asked sooner, but nobody waits for hours.
+    assert first_wait(ModelError { retry_after_ms: 30_000, ..full.clone() }, now) == 30_000 && first_wait(ModelError { retry_after_ms: 9_000_000, ..full.clone() }, now) == 900_000
+    // Without a network it goes on for an hour, and that does not count for the others.
+    let away = ModelError { message: "Can't reach a.example. Check the network connection.", again: true }
+    let (a, at, n): (Tries, u64, u64) = (Tries {}, now, 0)
+    let far: Vec<u64> = []
+    while a.may(away, at) { let ms = a.next_wait(away, pace, at); far.push(ms); at += ms * 1_000_000; n += 1 }
+    assert n > 110 && n < 160 && far[0] == 2_000 && far[3] >= 12_800 && !far.any({ x => x > 30_000 }) && (at - now) / 1_000_000_000 >= 3_600 && a.may(full, at)
+    // A provider that stays silent is asked three times more, and a wrong certificate does not get better.
+    let late = ModelError { message: "a.example stopped answering.", again: true }
+    let (l, k): (Tries, u64) = (Tries {}, 0)
+    while l.may(late, now) { let _ = l.next_wait(late, pace, now); k += 1 }
+    assert k == 3 && l.may(full, now) && !Tries {}.may(ModelError { message: "The certificate of a.example is not trusted." }, now)
+}
+
+test "it gives up after ten retries" {
+    let replies: Vec<Vec<StageAct>> = []
+    for _ in 0..11 { replies.push([busy(0)]) }
+    replies.push([say("too late")])
+    let first = Stage { replies }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "hi")
+            let failed = p.sees("session.execution.failed")
+            assert under(failed, "error", "message") == "Slow down"
+            assert p.count("session.retry.scheduled") == 10
+            assert p.count("session.step.failed") == 1
+            assert seen_calls().len() == 11
+            assert saved(sid)[1].error == "Slow down"
+        }
+    }
+}
+
+test "a reply that breaks off is kept as failed and asked for again in a new message" {
+    let lost: StageAct = .Break { error: ModelError { message: "The connection was lost.", again: true } }
+    let half: Vec<StageAct> = [say("Half a"), .Say { delta: .CallStart { id: "c", name: "read" } }, lost]
+    let first = Stage { replies: [half, [busy(0)], [say("Whole"), done(.Stop)]], tools: [StageTool { name: "read" }] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.does("hi")
+            let list = saved(sid)
+            assert list.len() == 3
+            assert list[1].pieces[0] == Piece.Text { text: "Half a" } && list[1].error == "The connection was lost."
+            assert list[2].pieces == [Piece.Text { text: "Whole" }] && list[2].error.is_empty()
+            // The model gets the same question again, without the half.
+            let asked = seen_calls()
+            assert asked.len() == 3 && p.count("session.retry.scheduled") == 2 && p.count("session.step.failed") == 1
+            assert to_turns(list)[..1] == [Turn { who: .User, blocks: [.Text("hi")] }] && to_turns(list)[1].blocks == [.Text("Whole")]
+            assert seen_log().is_empty()
+        }
+    }
+}
+
+test "a broken reply is not asked for without end, nor when it cannot help" {
+    let lost: Vec<StageAct> = [say("Half"), busy(0)]
+    let refused: StageAct = .Break { error: ModelError { status: 401, message: "Bad key" } }
+    let replies: Vec<Vec<StageAct>> = [lost.clone(), [busy(0)]]
+    for _ in 0..9 { replies.push(lost.clone()) }
+    replies.push([say("Half"), refused.clone()])
+    replies.push([refused])
+    let first = Stage { replies }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "hi")
+            assert under(p.sees("session.execution.failed"), "error", "message") == "Slow down"
+            assert p.count("session.retry.scheduled") == 10 && seen_calls().len() == 11
+            for _ in 0..2 {
+                p.says(sid, "again")
+                assert under(p.sees("session.execution.failed"), "error", "type") == "provider.auth"
+            }
+            assert seen_calls().len() == 13
+        }
+    }
+}
+
+priv fn waits_for(sid: str, id: str) -> str { "/api/session/$sid/inbox/$id" }
+
+/// Sends a prompt that waits until all is done, and gives its ID.
+priv fn Person.queues(mut p: Person, sid: str, text: str) -> str {
+    let (_, body) = p.post("/api/session/$sid/prompt", "{\"text\":${ocb.quote(text)},\"delivery\":\"queue\"}")
+    under(std.json.Value.parse(body) ?? std.json.Value.Null, "data", "id")
+}
+
+test "a prompt that waits comes after the work and what was typed meanwhile, one at a time" {
+    let first = Stage {
+        replies: [calling([("read", "{\"n\":1}")]), calling([("read", "{\"n\":2}")]), [say("first done"), done(.Stop)], calling([("read", "{\"n\":3}")]), [say("second done"), done(.Stop)], [say("third done"), done(.Stop)]],
+        tools: [StageTool { name: "read", takes_ms: 60 }],
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "one")
+            let _ = p.sees("session.tool.called")
+            let _ = p.queues(sid, "two, later")
+            let _ = p.queues(sid, "three, later")
+            p.says(sid, "now")
+            assert p.ask("GET", "/api/session/$sid/inbox", "").1.count("\"delivery\":\"queue\"") == 2
+            let _ = p.sees("session.execution.succeeded")
+            assert [m.text.clone() for m in saved(sid) if m.kind == .User] == ["one", "now", "two, later", "three, later"]
+            // Each of them had all its steps before the next one came.
+            let last = seen_calls()[4].turns
+            assert !last.any({ x => x.blocks.any({ b => b == Block.Text { text: "three, later" } }) })
+            assert p.count("session.execution.started") == 1 && seen_calls().len() == 6
+        }
+    }
+}
+
+test "prompts that wait outlive an interrupt, can be sent at once and taken back" {
+    let first = Stage { replies: [[say("a"), .Hang], [say("sent"), done(.Stop)], [say("b"), .Hang], [say("c"), done(.Stop)], [say("d"), done(.Stop)]] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "one")
+            let _ = p.sees("session.text.delta")
+            let (gone, now, stays) = (p.queues(sid, "drop me"), p.queues(sid, "send me"), p.queues(sid, "I wait"))
+            assert p.ask("DELETE", waits_for(sid, gone), "").0 == 204 && ocb.text_at(p.sees("session.inbox.cancelled"), "inboxID") == gone
+            let _ = p.post("/api/session/$sid/interrupt?resume=true", "")
+            let _ = p.sees("session.execution.interrupted")
+            // Nothing goes on by itself, and what waits is still there.
+            assert seen_calls().len() == 1 && p.ask("GET", "/api/session/$sid/inbox", "").1.count("\"delivery\":\"queue\"") == 2
+            assert p.ask("PATCH", waits_for(sid, now), "{\"delivery\":\"later\"}").0 == 400
+            assert p.ask("PATCH", waits_for(sid, now), "{\"delivery\":\"steer\"}").0 == 204
+            // It wakes the session, and the other one follows once that is done.
+            let _ = p.sees("session.inbox.delivery.changed")
+            while !p.kinds().contains("session.text.delta") || seen_calls().len() < 3 { let _ = p.read() }
+            assert [m.text.clone() for m in saved(sid) if m.kind == .User] == ["one", "send me", "I wait"]
+            // Both are gone from where they waited.
+            assert p.ask("PATCH", waits_for(sid, now), "{\"delivery\":\"queue\"}").0 == 409 && p.ask("DELETE", waits_for(sid, stays), "").0 == 204
+            let _ = p.post("/api/session/$sid/interrupt", "")
+            let _ = p.sees("session.execution.interrupted")
+            assert [m.text.clone() for m in saved(sid) if m.kind == .User] == ["one", "send me", "I wait"] && p.ask("GET", "/api/session/$sid/inbox", "").1.contains("\"data\":[]")
+            // One for an idle session does not wait for anything, and one can be told to wait after all.
+            let _ = p.queues(sid, "at once")
+            let _ = p.sees("session.execution.succeeded")
+            assert seen_calls().len() == 4
+        }
+    }
+}
+
+/// A clock whose time of day runs backwards, as when somebody sets it back over and over.
+layer std.sys.Clock.SetBack: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_798_000_000_000_000_000 - std.sys.Clock.now().to_i64() % 1_000_000_000_000_000 } }
+    ..
+}
+
+test "setting the clock back makes no wait longer" {
+    let first = Stage { replies: [[busy(30)], calling([("read", "{}")]), [say("here"), done(.Stop)]], tools: [StageTool { name: "read" }] }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.Clock.SetBack, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let since = std.time.Timer.start()
+            let sid = p.does("hi")
+            assert since.elapsed_ms() < 2_000 && saved(sid).len() == 3
+            assert p.count("session.tool.progress") == 1
+        }
+    }
+}
+
+test "an interrupt ends the wait before a retry" {
+    let slow: StageAct = .Break { error: ModelError { status: 429, message: "Slow down", again: true, retry_after_ms: 60_000 } }
+    let first = Stage { replies: [[say("Half"), slow]] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "hi")
+            let _ = p.sees("session.retry.scheduled")
+            let since = std.time.Timer.start()
+            let _ = p.post("/api/session/$sid/interrupt", "")
+            let _ = p.sees("session.execution.interrupted")
+            assert since.elapsed_ms() < 200 && seen_calls().len() == 1
+        }
+    }
+}
+
+test "a turn goes on for as long as it needs, also with the same call again and again" {
+    let replies: Vec<Vec<StageAct>> = []
+    for i in 0..120 { replies.push(calling([("read", "{\"path\":\"a\"}")])) }
+    let first = Stage { replies, tools: [StageTool { name: "read" }] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let _ = p.does("count")
+            assert seen_calls().len() == 121 && seen_log().len() == 240 && p.count("permission.asked") == 0
+        }
+    }
+}
+
+test "an agent with a limit stops there, and its model is told at the last step" {
+    let replies: Vec<Vec<StageAct>> = []
+    for i in 0..5 { replies.push(calling([("read", "{\"n\":$i}")])) }
+    let first = Stage { replies, tools: [StageTool { name: "read" }] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all("${t.path()}/home/.config/opencode")?
+        std.sys.write_text("${t.path()}/home/.config/opencode/opencode.json", "{\"agent\":{\"build\":{\"steps\":3}}}")?
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let _ = p.does("count")
+            let asked = seen_calls()
+            assert asked.len() == 3
+            let end = asked[2].turns[asked[2].turns.len() - 1]
+            assert end.blocks[end.blocks.len() - 1] == Block.Text { text: LAST_STEP }
+            // The call of the last step did not run.
+            assert seen_log().len() == 4
+        }
+    }
+}
+
+test "sessions work side by side" {
+    let first = Stage { replies: [[say("one"), .Hang], [say("two"), done(.Stop)]] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let slow = p.starts("build")
+            p.says(slow, "hi")
+            let _ = p.sees("session.text.delta")
+            let quick = p.does("hi")
+            assert saved(quick)[1].pieces == [Piece.Text { text: "two" }]
+            assert p.ask("GET", "/api/session/$slow", "").1.contains("\"busy\":")
+            // Stopping one leaves the other alone.
+            assert p.post("/api/session/$quick/interrupt", "").1 == "{\"interrupted\":false}"
+            assert p.post("/api/session/$slow/interrupt", "").1 == "{\"interrupted\":true}"
+            assert ocb.text_at(p.sees("session.execution.interrupted"), "sessionID") == slow
+        }
+    }
+}
+
+test "an interrupt stops the model at once and the session goes on" {
+    let first = Stage { replies: [[say("Thinking ab"), .Hang], [say("Hello again"), done(.Stop)]] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "hi")
+            let _ = p.sees("session.text.delta")
+            let since = std.time.Timer.start()
+            assert p.post("/api/session/$sid/interrupt", "") == (200, "{\"interrupted\":true}")
+            let end = p.sees("session.execution.interrupted")
+            assert since.elapsed_ms() < 150
+            assert ocb.text_at(end, "reason") == "user"
+            let half = saved(sid)[1]
+            assert half.pieces == [Piece.Text { text: "Thinking ab" }]
+            assert half.error == "Step interrupted"
+            assert p.post("/api/session/$sid/interrupt", "") == (200, "{\"interrupted\":false}")
+            p.says(sid, "go on")
+            let _ = p.sees("session.execution.succeeded")
+            assert seen_calls()[1].turns.len() == 3
+        }
+    }
+}
+
+test "an interrupt stops all the tools of a step" {
+    let first = Stage {
+        replies: [calling([("shell", "{\"n\":1}"), ("shell", "{\"n\":2}")])],
+        tools: [StageTool { name: "shell", hangs: true }],
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "run")
+            let _ = p.sees("session.tool.progress")
+            // Queued before the interrupt: kept, but not acted on. After it: a turn of its own.
+            p.says(sid, "queued")
+            let _ = p.post("/api/session/$sid/interrupt", "")
+            p.says(sid, "after")
+            let _ = p.sees("session.execution.interrupted")
+            let _ = p.sees("session.execution.succeeded")
+            assert seen_log().len() == 4
+            let list = saved(sid)
+            assert [m.text.clone() for m in list] == ["run", "", "queued", "after", ""]
+            for piece in list[1].pieces {
+                let .Tool { state, error, .. } = piece else { continue }
+                assert state == .Failed && error == INTERRUPTED
+            }
+            assert p.count("session.tool.failed") == 2
+            // The model hears everything at once.
+            let asked = seen_calls()
+            assert asked.len() == 2
+            assert asked[1].turns[asked[1].turns.len() - 1].blocks == [Block.Text { text: "after" }]
+        }
+    }
+}
+
+test "a save that fails is shown" {
+    // Creating the session and saving the prompt, once typed and once delivered, work. The reply does not.
+    let first = Stage { saves_left: 4, replies: [[say("lost"), done(.Stop)]] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            Curtain.open { mut s => { s.title = "" } }
+            p.says(sid, "hi")
+            let failed = p.sees("session.execution.failed")
+            assert under(failed, "error", "message") == "Could not save the session: the disk is full (/data)"
+            // A session that cannot be created says so too.
+            let (status, body) = p.post("/api/session", "{}")
+            assert status == 500
+            assert body.contains("the disk is full")
+        }
+    }
+}
+
+/// What the model was told last with a call.
+priv fn last_word(call: ModelCall) -> str {
+    let blocks = call.turns[call.turns.len() - 1].blocks
+    if blocks[blocks.len() - 1] is .Text { text } { text.clone() } else { "" }
+}
+
+test "the model goes on after an empty reply and one that was cut off" {
+    let nothing: Vec<StageAct> = [done(.Stop)]
+    let cut: Vec<StageAct> = [say("half"), done(.Length)]
+    let first = Stage { replies: [nothing.clone(), cut.clone(), [say("whole"), done(.Stop)], cut, nothing, calling([("read", "{}")]), [say("end"), done(.Stop)]], tools: [StageTool { name: "read" }] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let _ = p.does("one")
+            let _ = p.does("two")
+            assert [last_word(c) for c in seen_calls()] == ["one", AFTER_NOTHING, AFTER_CUT, "two", AFTER_CUT, AFTER_NOTHING, ""]
+        }
+    }
+}
+
+test "empty, filtered and cut replies are errors a person can read, also after a restart" {
+    let nothing: Vec<StageAct> = [done(.Stop)]
+    let cut: Vec<StageAct> = [say("half"), used(5, 5), done(.Length)]
+    let first = Stage { replies: [nothing.clone(), nothing.clone(), nothing, [say("no"), done(.Filtered)], cut.clone(), cut.clone(), cut] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            for (want, asked) in [("empty-response", 3u64), ("provider.content-filter", 4), ("output-limit", 7)] {
+                p.says(sid, "hi")
+                let error = p.sees("session.execution.failed").get("error") ?? std.json.Value.Null
+                assert ocb.text_at(error, "type") == want && seen_calls().len() == asked
+                let list = saved(sid)
+                assert list[list.len() - 1].error == ocb.text_at(error, "message")
+            }
+        }
+    }
+}
+
+test "a failure before any reply is kept with the conversation" {
+    let first = Stage { key: "" }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let (_, body) = p.post("/api/session", "{\"model\":{\"id\":\"m1\",\"providerID\":\"acme\"}}")
+            let sid = under(json_of(body), "data", "id")
+            p.says(sid, "hi")
+            let why = under(p.sees("session.execution.failed"), "error", "message")
+            assert why.starts_with("Acme is not connected.")
+            assert [m.error.clone() for m in saved(sid)] == ["", why]
+        }
+    }
+}
+
+test "the screen shows the same live and after a restart" {
+    let broken: StageAct = .Break { error: ModelError { status: 400, message: "Too long" } }
+    let read = calling([("read", "{}")])
+    read.insert(0, used(84_000, 5))?
+    // A reply without a count, one that breaks off with one, and a summary that fails in the middle of a turn.
+    let first = Stage {
+        replies: [[say("a"), used(7, 1), done(.Stop)], [say("b"), done(.Stop)], [say("c"), used(9, 1), busy(0)], [say("d"), done(.Stop)], read, [broken]],
+        tools: [StageTool { name: "read" }],
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.does("one")
+            for _ in 0..2 { p.says(sid, "more"); let _ = p.sees("session.execution.succeeded") }
+            let part = p.count("session.step.failed")
+            p.says(sid, "last")
+            let _ = p.sees("session.execution.failed")
+            let live = ocb.Chat { sid: sid.clone() }
+            let contexts: Vec<u64> = []
+            for e in p.events {
+                let _ = live.apply(e)
+                if ocb.text_at(e, "type") is "session.step.ended" { contexts.push(live.context) }
+                // OpenCode's schema has a place for the tokens of a step that failed.
+                if ocb.text_at(e, "type") is "session.step.failed" { assert e.encode().contains("\"tokens\":{\"input\":9,") }
+            }
+            assert part == 1 && contexts == [8, 8, 10, 84_005]
+            let again = ocb.Chat { sid: sid.clone() }
+            again.load(mut ocb.page_from(json_of(messages_json(saved(sid), true, 0, "")), true))
+            assert [m.error.clone() for m in live.messages] == [m.error.clone() for m in again.messages if m.role != .Summary] && again.messages.any({ m => m.role == .Summary && m.error == "Too long" })
+            assert live.context == again.context
+            assert live.messages[live.messages.len() - 1].error == "Too long"
+        }
+    }
+}
+
+test "a prompt that cannot be saved is refused, and one that cannot be delivered is not lost" {
+    let first = Stage { title: "", replies: [[say("one"), done(.Stop)]] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.does("hi")
+            Curtain.open { mut s => { s.saves_left = 0 } }
+            let (status, body) = p.post("/api/session/$sid/prompt", "{\"text\":\"lost?\"}")
+            assert status == 500 && body.contains("the disk is full")
+            assert p.count("session.inbox.enqueued") == 1
+            // There is room to accept it, and then no more.
+            Curtain.open { mut s => { s.saves_left = 1 } }
+            p.says(sid, "kept")
+            assert under(p.sees("session.execution.failed"), "error", "message").contains("the disk is full")
+            assert p.ask("GET", "/api/session/$sid/message", "").1.split("msg_").len() == 3
+            assert p.ask("GET", "/api/session/$sid/inbox", "").1.contains("\"text\":\"kept\"")
+            // It reaches the model once there is room, before what is typed then.
+            Curtain.open { mut s => { s.saves_left = 100 } }
+            p.says(sid, "next")
+            let _ = p.sees("session.execution.succeeded")
+            assert [m.text.clone() for m in saved(sid) if m.kind == .User] == ["hi", "kept", "next"]
+            assert texts(seen_calls()[1]) == ["hi", "one", "kept", "next"]
+        }
+    }
+}
+
+test "a prompt that a crash left queued is delivered with the next one, another program's is not" {
+    let info = SessionInfo { id: "ses_x", directory: "/", title: "t", provider: "acme", model: "m1" }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        // This process has ended, and the one with number 1 never does.
+        let gone = std.sys.spawn_io(command_of("/usr/bin/true", []), std.sys.SpawnOptions.piped())?
+        let pid = gone.pid().to_u64()
+        let _ = gone.wait()?
+        let first = Stage { sessions: [Session { info, messages: [] }], queued: [("ses_x", Queued { prompt: user_said("msg_1", "from before"), pid }), ("ses_x", Queued { prompt: user_said("msg_2", "elsewhere"), pid: 1 })] }
+        provide { Parts.Staged(move first) } {
+            perform(stage_setup(t.path(), true)) { mut p =>
+                assert p.ask("GET", "/api/session/ses_x/inbox", "").1.contains("msg_2")
+                p.says("ses_x", "now")
+                let _ = p.sees("session.execution.succeeded")
+                assert texts(seen_calls()[0]) == ["from before", "now"]
+            }
+        }
+    }
+}
+
+test "a prompt that is still being saved is not taken for one that a crash left behind" {
+    // The run for the first prompt looks at the disk while the second one is on it but not queued yet.
+    let first = Stage { title: "", loads_take_ms: 30, queueing_takes_ms: 60 }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "first")
+            p.says(sid, "second")
+            let asked: Vec<str> = []
+            while !asked.contains("second") {
+                let _ = p.sees("session.execution.succeeded")
+                let calls = seen_calls()
+                asked = texts(calls[calls.len() - 1])
+            }
+            assert [m.text.clone() for m in saved(sid) if m.kind == .User] == ["first", "second"]
+        }
+    }
+}
+
+test "a prompt typed after an interrupt is answered, however quickly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage { title: "" }) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        // Saving takes a while, so that the interrupt arrives while the first prompt is delivered.
+        perform(stage_setup(t.path(), false)) { mut p =>
+            for i in 0..20 {
+                let sid = p.starts("build")
+                Curtain.open { mut s => { s.saves_take_ms = i } }
+                p.says(sid, "first")
+                let _ = p.post("/api/session/$sid/interrupt", "")
+                Curtain.open { mut s => { s.saves_take_ms = 0 } }
+                p.says(sid, "second")
+                let _ = p.sees("session.execution.succeeded")
+                let list = saved(sid)
+                assert list[list.len() - 1].kind == .Assistant && list[list.len() - 1].error.is_empty()
+                assert [m.text.clone() for m in list if m.kind == .User] == ["first", "second"]
+            }
+        }
+    }
+}
+
+test "a session without a directory is not worked on" {
+    let first = Stage { sessions: [Session { info: SessionInfo { id: "ses_x", directory: "" }, messages: [] }] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), true)) { mut p =>
+            p.says("ses_x", "hi")
+            assert under(p.sees("session.execution.failed"), "error", "message").contains("does not say which directory")
+            assert seen_calls().is_empty()
+        }
+    }
+}
+
+test "what a tool finds is passed on without the providers' keys" {
+    let key = Stage {}.key
+    let shell = StageTool { name: "shell", text: "KEY=$key\n", metadata: "{\"files\":[{\"patch\":\"+$key\"}]}" }
+    let first = Stage { replies: [calling([("shell", "{}")])], tools: [shell] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), true)) { mut p =>
+            let sid = p.does("show it")
+            assert seen_calls()[1].turns[2].blocks == [Block.Result { id: "call_0", text: "KEY=[key]\n", failed: false }]
+            assert if saved(sid)[1].pieces[0] is .Tool { metadata, .. } { metadata == "{\"files\":[{\"patch\":\"+[key]\"}]}" } else { false }
+            assert !p.heard.contains(key)
+        }
+    }
+}
+
+test "arguments that are not JSON fail the call and do not spoil the conversation" {
+    let first = Stage { replies: [calling([("read", "{\"path\":"), ("read", "")])], tools: [StageTool { name: "read" }] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let _ = p.does("read")
+            let turns = seen_calls()[1].turns
+            assert turns[1].blocks[0] == Block.Call { id: "call_0", name: "read", args: "{}" }
+            assert if turns[2].blocks[0] is .Result { text, failed, .. } { failed && text == broken_arguments("{\"path\":") && text.contains("Input excerpt (first 8 of 8 characters)") } else { false }
+            assert turns[2].blocks[1] == Block.Result { id: "call_1", text: "done", failed: false }
+        }
+    }
+}
+
+test "thoughts keep their signatures" {
+    let think: StageAct = .Say { delta: .Thought { text: "hm" } }
+    let sign: StageAct = .Say { delta: .Signature { text: "sig" } }
+    let first = Stage { replies: [[think.clone(), sign.clone(), think.clone(), sign.clone(), say("ok"), done(.Stop)]] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.does("think")
+            let pieces = saved(sid)[1].pieces.clone()
+            assert pieces.len() == 3 && pieces[2] == Piece.Text { text: "ok" }
+            // With when they began and ended, for whoever opens them later.
+            for x in pieces[..2] { assert x is .Thought { text, signature, began, ended } && text == "hm" && signature == "sig" && began > 0 && ended >= began }
+            assert p.count("session.reasoning.ended") == 2
+        }
+    }
+}
+
+test "a session that vanished from the disk takes no prompt" {
+    // Saving a title would bring the session back.
+    let first = Stage { title: "" }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            Curtain.open { mut s => s.sessions.clear() }
+            assert p.post("/api/session/$sid/prompt", "{\"text\":\"hi\"}").0 == 404
+            assert p.ask("GET", "/api/session", "").0 == 200
+            assert p.count("session.execution.started") == 0
+        }
+    }
+}
+
+test "metadata that is not JSON does not break the events" {
+    let first = Stage { replies: [calling([("read", "{}")])], tools: [StageTool { name: "read", metadata: "oh {no" }] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let _ = p.does("read")
+            assert p.count("session.tool.success") == 1
+        }
+    }
+}
+
+test "a session without a model waits for the lists that are being loaded" {
+    let first = Stage { models_take_ms: 150 }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            assert !p.ask("GET", "/api/session/$sid", "").1.contains("\"model\"")
+            p.says(sid, "hi")
+            let _ = p.sees("session.execution.succeeded")
+            assert saved(sid)[1].model == "m1"
+        }
+    }
+}
+
+test "a run for one provider loads no other's models" {
+    let first = Stage {}
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(Setup { only: "other", ..stage_setup(t.path(), false) }) { mut p =>
+            assert p.get("/api/model").get_view("data") is .Some(list) && list.len() == 0
+        }
+        perform(Setup { only: "acme", ..stage_setup(t.path(), false) }) { mut p => assert !p.sees("model.updated").is_null() }
+    }
+}
+
+test "a session that another copy of the program works on is left alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage { replies: [[say("one"), done(.Stop)] for _ in 0u64..20] }) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        let data = "${t.path()}/data"
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            // A program that holds the lock, as the other copy does while it works.
+            std.sys.Fs.make_dir_all("$data/$LOCKS") ?? ()
+            let cmd = std.sys.command("/usr/bin/python3")
+            cmd.args = ["-I", "-u", "-c", "import fcntl,sys; f=open(sys.argv[1],'w'); fcntl.flock(f,fcntl.LOCK_EX); print('held'); sys.stdin.read()", session_lock(data, sid)]
+            let other = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) ?? { assert false; return }
+            let said = std.bytes.Bytes.new()
+            let _ = other.read_stdout_within(mut said, 5_000_000_000) ?? 0
+            let (status, why) = p.post("/api/session/$sid/prompt", "{\"text\":\"hi\"}")
+            assert status == 409 && why.contains("Another window") && p.ask("GET", "/api/session/$sid", "").1.contains("\"elsewhere\":true")
+            std.sys.IoChild.abort(move other)
+            assert !p.ask("GET", "/api/session/$sid", "").1.contains("elsewhere")
+            // This program's own lock is gone by the time the end of a turn is told.
+            for _ in 0u64..20 {
+                assert p.post("/api/session/$sid/prompt", "{\"text\":\"hi\"}").0 == 200
+                let _ = p.sees("session.execution.succeeded")
+            }
+            assert saved(sid).len() == 40 && !(std.sys.Fs.exists(session_lock(data, sid)) ?? true)
+        }
+    }
+}

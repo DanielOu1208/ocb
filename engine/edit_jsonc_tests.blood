@@ -1,0 +1,23 @@
+namespace engine
+
+test "a setting is put into a file, and all else stays as it was written" {
+    let v = json_of("{\"type\":\"local\",\"command\":[\"npx\",\"x\"]}")
+    let path: Vec<str> = ["mcp", "servers", "files"]
+    for text in [
+        "", "{}", "{\n  // Mine.\n}", "{\"a\": 1}", "{\n  \"model\": \"a/b\", // the best\n}\n", "{\n  \"mcp\": {\n    \"servers\": {\n      \"other\": {\"type\": \"remote\", \"url\": \"https://x\"} /* , */\n    }\n  },\n  \"theme\": \"x\"\n}\n",
+        "{\"mcp\":{\"servers\":{\"files\":{\"type\":\"old\"},\"z\":{}}}}", "{\"mcp\": {\"old\": {\"type\": \"local\", \"command\": [\"a\"]},},}", "{\"s\": \"// no comment { \\\" \", \"mcp\": {}}", "\u{feff}{\"é\": [1, {\"mcp\": 2}]}",
+    ] {
+        let new = with_setting(text, path, v) ?? "nothing"
+        let got = read_jsonc(new) ?? .Null
+        let there = got.get("mcp")?.get("servers")?.get("files")?
+        assert canonical(there) == canonical(v)
+        // The rest means what it meant.
+        let old = read_jsonc(text) ?? json_of("{}")
+        for k in fields_of(old) { if k != "mcp" { assert old.get(k)? == got.get(k)? } }
+        for mark in ["// Mine.", "// the best", "/* , */", "// no comment", "\"other\"", "\"old\"", "\"z\""] { assert new.contains(mark) == (text.contains(mark)) || mark == "\"old\"" }
+        // Once more changes nothing.
+        assert (with_setting(new, path, v) ?? "") == new
+    }
+    assert with_setting("{\"a\": 1}", ["b"], json_of("true")) == .Some("{\"a\": 1,\n  \"b\": true\n}")
+    for bad in ["[1]", "nonsense", "{\"mcp\": 5}", "{\"mcp\": {\"servers\": []}}"] { assert with_setting(bad, path, v).is_none() }
+}

@@ -1,0 +1,508 @@
+namespace ocb
+
+// One test, or more, for each thing that once went wrong.
+
+priv fn event(mut a: App, kind: str, data: str) -> tui.Action {
+    let next = a.on(.Event { json: "{\"type\":\"$kind\",\"created\":50,\"data\":$data}" })
+    // In a session that works the tests say themselves how much time passes.
+    if !a.busy() { a_moment(mut a) }
+    next
+}
+
+priv fn press(mut a: App, code: u32, mods: u8 = 0) -> tui.Action { a.on_input(key(code, mods), b"") }
+
+/// The path of the only request of its kind waiting to be sent, or what there is instead.
+priv fn sent(a: App, tag: Tag) -> str {
+    let out: Vec<str> = []
+    for r in a.outbox { if r.tag == tag { out.push(r.path.clone()) } }
+    std.text.join(out, " ")
+}
+
+/// An app with session ses_1 open, loaded and idle.
+priv fn opened() -> App {
+    let a = ready()
+    a.open_session("ses_1")
+    let _ = a.on(.Reply { tag: .Session, status: 200, body: "{\"data\":[]}", about: "ses_1" })
+    for tag in [Tag.Inbox, .Asks, .Forms] { let _ = a.on(listed(tag, "{\"data\":[]}", "ses_1")) }
+    let _ = a.on(listed(.History, r#"{"data":[{"id":"a0","type":"assistant","agent":"build","model":{"id":"glm","providerID":"zai"},"content":[{"type":"text","text":"Earlier reply"}],"finish":"stop","time":{"created":2,"completed":3}},{"id":"u0","type":"user","text":"Earlier prompt","time":{"created":1}}]}"#, "ses_1"))
+    a.outbox.clear()
+    a
+}
+
+/// The same with a turn running: prompt u1, and step a1 with text begun.
+priv fn running() -> App {
+    let a = opened()
+    let _ = event(mut a, "session.inbox.enqueued", r#"{"sessionID":"ses_1","inboxID":"u1","item":{"type":"user","payload":{"text":"Second prompt"}}}"#)
+    let _ = event(mut a, "session.execution.started", r#"{"sessionID":"ses_1"}"#)
+    let _ = event(mut a, "session.inbox.delivered", r#"{"sessionID":"ses_1","inboxID":"u1"}"#)
+    let _ = event(mut a, "session.step.started", r#"{"sessionID":"ses_1","assistantMessageID":"a1","agent":"build","model":{"id":"glm","providerID":"zai"},"started":51}"#)
+    let _ = event(mut a, "session.text.started", r#"{"sessionID":"ses_1","assistantMessageID":"a1","ordinal":0}"#)
+    let _ = say(mut a, "Once upon a time")
+    a
+}
+
+priv fn say(mut a: App, text: str) -> tui.Action {
+    event(mut a, "session.text.delta", "{\"sessionID\":\"ses_1\",\"assistantMessageID\":\"a1\",\"ordinal\":0,\"delta\":${quote(text)}}")
+}
+
+priv fn order(a: App) -> str {
+    let out: Vec<str> = []
+    for m in a.chat.messages { out.push(m.id.clone()) }
+    std.text.join(out, " ")
+}
+
+const OTHER_HISTORY: str = r#"{"data":[{"id":"x1","type":"user","text":"not yours","time":{"created":1}}]}"#
+
+test "a slow reply cannot load one session into another" {
+    let a = ready()
+    a.open_session("ses_a")
+    a.open_session("ses_b")
+    let _ = a.on(listed(.History, OTHER_HISTORY, "ses_a"))
+    let _ = a.on(listed(.Asks, r#"{"data":[{"id":"per_1","sessionID":"ses_b","action":"shell","resources":["x"]}]}"#, "ses_a"))
+    assert a.chat.messages.is_empty()
+    assert a.front() == .Prompt
+    a.new_session()
+    let _ = a.on(listed(.History, OTHER_HISTORY, "ses_b"))
+    let _ = a.on(.Reply { tag: .Session, status: 500, about: "ses_b", body: "late trouble" })
+    assert a.chat.messages.is_empty()
+    assert a.told_last().is_empty()
+}
+
+test "events that arrive while the messages load are not lost" {
+    let a = opened()
+    let _ = a.on(.Online)
+    let _ = event(mut a, "session.inbox.enqueued", r#"{"sessionID":"ses_1","inboxID":"u1","item":{"type":"user","payload":{"text":"Second prompt"}}}"#)
+    let _ = event(mut a, "session.execution.started", r#"{"sessionID":"ses_1"}"#)
+    let _ = event(mut a, "session.inbox.delivered", r#"{"sessionID":"ses_1","inboxID":"u1"}"#)
+    let _ = event(mut a, "session.step.started", r#"{"sessionID":"ses_1","assistantMessageID":"a1","agent":"build","model":{"id":"glm","providerID":"zai"},"started":51}"#)
+    let _ = event(mut a, "session.tool.called", r#"{"sessionID":"ses_1","assistantMessageID":"a1","id":"t1","input":{"command":"ls"}}"#)
+    let _ = event(mut a, "session.text.started", r#"{"sessionID":"ses_1","assistantMessageID":"a1","ordinal":0}"#)
+    let _ = say(mut a, "Hel")
+    // The server read the messages before any of that, and says the session is idle.
+    let _ = a.on(.Reply { tag: .Session, status: 200, about: "ses_1", body: r#"{"data":{"id":"ses_1","title":"T","time":{"busy":1,"idle":2}}}"# })
+    let _ = a.on(listed(.Inbox, r#"{"data":[]}"#, "ses_1"))
+    let _ = a.on(listed(.History, r#"{"data":[{"id":"u0","type":"user","text":"Earlier prompt","time":{"created":1}}]}"#, "ses_1"))
+    let _ = say(mut a, "lo")
+    assert order(a) == "u0 u1 a1"
+    assert a.chat.running
+    assert a.chat.messages[2].parts.len() == 2
+    assert a.chat.messages[2].parts[0].subject == "ls"
+    assert a.chat.messages[2].parts[1].text == "Hello"
+}
+
+test "applying kept events twice changes nothing" {
+    provide { std.sys.Host } {
+        let c = Chat { sid: RECORDED }
+        for ev in recorded_events()? {
+            c.keep(ev)
+            let _ = c.apply(ev)
+        }
+        let once = c.messages.clone()
+        assert c.missed.len() > 20
+        c.replay("session.")
+        assert c.messages == once
+        assert !c.running
+    }
+}
+
+test "a request asked for while the list of requests loads is not lost" {
+    let a = opened()
+    let _ = a.on(.Online)
+    let _ = event(mut a, "permission.asked", r#"{"id":"per_1","sessionID":"ses_1","action":"shell","resources":["ls"]}"#)
+    let _ = event(mut a, "form.created", r#"{"form":{"id":"frm_1","sessionID":"ses_1","title":"Q","fields":[{"key":"k","type":"string"}]}}"#)
+    let _ = a.on(listed(.Asks, r#"{"data":[]}"#, "ses_1"))
+    let _ = a.on(listed(.Forms, r#"{"data":[]}"#, "ses_1"))
+    assert a.chat.asks.len() == 1
+    assert a.chat.forms.len() == 1
+}
+
+test "a reply keeps growing on screen above a waiting prompt" {
+    let a = running()
+    let _ = screen(mut a, 80, 40)
+    let _ = event(mut a, "session.inbox.enqueued", r#"{"sessionID":"ses_1","inboxID":"q1","item":{"type":"user","payload":{"text":"And then?"}}}"#)
+    assert screen(mut a, 80, 40).contains("And then?")
+    let _ = say(mut a, " there was a parser")
+    assert screen(mut a, 80, 40).contains("Once upon a time there was a parser")
+    // Only what comes before the running turn is kept laid out.
+    assert a.chat.messages[a.rows.settled_to].id == "u1"
+    // The turn is still running, so it has no footer yet, and its tools are listed as they run.
+    let _ = event(mut a, "session.step.started", r#"{"sessionID":"ses_1","assistantMessageID":"a2","agent":"build","model":{"id":"glm","providerID":"zai"},"started":52}"#)
+    let _ = event(mut a, "session.tool.input.started", r#"{"sessionID":"ses_1","assistantMessageID":"a2","id":"t1","name":"edit"}"#)
+    let _ = event(mut a, "session.tool.called", r#"{"sessionID":"ses_1","assistantMessageID":"a2","id":"t1","input":{"path":"parser.c"}}"#)
+    assert order(a) == "u0 a0 u1 a1 a2 q1"
+    assert screen(mut a, 80, 40).contains("Running edit…")
+    let _ = event(mut a, "session.inbox.delivered", r#"{"sessionID":"ses_1","inboxID":"q1"}"#)
+    let _ = event(mut a, "session.step.started", r#"{"sessionID":"ses_1","assistantMessageID":"a3","agent":"build","model":{"id":"glm","providerID":"zai"},"started":53}"#)
+    assert order(a) == "u0 a0 u1 a1 a2 q1 a3"
+    // A tool of the step before can still finish late.
+    let _ = event(mut a, "session.tool.success", r#"{"sessionID":"ses_1","assistantMessageID":"a2","id":"t1","metadata":{"files":[{"file":"late.c","patch":"@@ -1 +1 @@\n-a\n+b","additions":1,"deletions":1}]}}"#)
+    a.options.verbosity = "medium"
+    assert screen(mut a, 80, 60).contains("late.c")
+}
+
+test "a second prompt joins the session being created" {
+    let a = ready()
+    write(mut a, "first")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    write(mut a, "second")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert sent(a, .Created) == "/api/session"
+    a.outbox.clear()
+    let _ = a.on(.Reply { tag: .Created, status: 200, body: r#"{"data":{"id":"ses_1","title":""}}"# })
+    assert a.outbox.len() == 2
+    assert a.outbox[0].body == "{\"text\":\"first\"}"
+    assert a.outbox[1].body == "{\"text\":\"second\"}"
+    assert a.outbox[1].path == "/api/session/ses_1/prompt"
+}
+
+test "leaving while a session is created keeps the prompt and the new screen" {
+    let a = ready()
+    write(mut a, "first")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    a.open_session("ses_9")
+    a.outbox.clear()
+    let _ = a.on(.Reply { tag: .Created, status: 200, body: r#"{"data":{"id":"ses_1","title":""}}"# })
+    assert a.chat.sid == "ses_9"
+    assert !a.busy()
+    assert sent(a, .Sent) == "/api/session/ses_1/prompt"
+}
+
+test "a prompt that could not be sent is given back" {
+    let a = ready()
+    write(mut a, "precious")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let _ = a.on(.Reply { tag: .Created, status: 200, body: r#"{"data":{"id":"ses_1","title":""}}"# })
+    let about = a.outbox[a.outbox.len() - 1].about.clone()
+    write(mut a, "typed since")
+    let _ = a.on(.Reply { tag: .Sent, status: 0, body: "connection refused", about })
+    assert a.input.text() == "precious\n\ntyped since"
+    assert a.told_last() == "connection refused"
+    assert !a.busy()
+}
+
+test "a permission request shows all it asks for" {
+    let a = opened()
+    let lines: Vec<str> = []
+    for i in 0..50 { lines.push("echo $i") }
+    let command = std.text.join(lines, "\n")
+    let _ = event(mut a, "permission.asked", "{\"id\":\"per_1\",\"sessionID\":\"ses_1\",\"action\":\"shell\",\"resources\":[${quote(command)}],\"save\":[\"echo *\",\"rm -rf *\"]}")
+    let s = screen(mut a, 100, 40)
+    assert s.contains("Rows 1 to 23 of 50")
+    assert !s.contains("echo 49")
+    for _ in 0..60 { let _ = press(mut a, terminal.KEY_DOWN) }
+    let end = screen(mut a, 100, 40)
+    assert end.contains("echo 49")
+    assert end.contains("Rows 28 to 50 of 50")
+    let _ = press(mut a, terminal.KEY_UP)
+    assert screen(mut a, 100, 40).contains("Rows 27 to 49 of 50")
+    for w in [1u16, 4, 10, 30, 200] { for h in [1u16, 3, 8, 20] { let _ = screen(mut a, w, h) } }
+}
+
+test "a permission request for an edit names the file" {
+    let a = opened()
+    let _ = event(mut a, "permission.asked", r#"{"id":"per_1","sessionID":"ses_1","action":"edit","resources":["src/map.ts"],"metadata":{"files":[{"file":"src/map.ts","patch":"@@ -1 +1 @@\n-old\n+new","additions":1,"deletions":1}]}}"#)
+    let s = screen(mut a, 100, 40)
+    assert s.contains("Edit src/map.ts")
+    assert s.contains("+ new")
+}
+
+test "a subagent's permission request is shown and answered where it was asked" {
+    let a = running()
+    let _ = event(mut a, "session.created", r#"{"sessionID":"ses_kid","parentID":"ses_1"}"#)
+    let _ = event(mut a, "permission.asked", r#"{"id":"per_1","sessionID":"ses_kid","action":"shell","resources":["make"]}"#)
+    assert screen(mut a, 100, 40).contains("$$ make")
+    for _ in 0u64..GUARD { let _ = a.on(.Tick) }
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert sent(a, .Answered) == "/api/session/ses_kid/permission/per_1/reply"
+}
+
+test "a request from an unknown session is traced to its parents" {
+    let a = opened()
+    let _ = event(mut a, "form.created", r#"{"form":{"id":"frm_1","sessionID":"ses_grandkid","title":"Q","fields":[{"key":"k","type":"string"}]}}"#)
+    assert a.front() == .Prompt
+    assert sent(a, .Parent) == "/api/session/ses_grandkid"
+    a.outbox.clear()
+    let _ = a.on(.Reply { tag: .Parent, status: 200, about: "ses_grandkid", body: r#"{"data":{"id":"ses_grandkid","parentID":"ses_kid"}}"# })
+    assert sent(a, .Parent) == "/api/session/ses_kid"
+    let _ = a.on(.Reply { tag: .Parent, status: 200, about: "ses_kid", body: r#"{"data":{"id":"ses_kid","parentID":"ses_1"}}"# })
+    assert a.front() == .Form { at: 0 }
+    // Another chat's request stays out of this one, and is asked about once.
+    let b = opened()
+    let _ = event(mut b, "permission.asked", r#"{"id":"per_1","sessionID":"ses_far","action":"shell","resources":["x"]}"#)
+    let _ = b.on(.Reply { tag: .Parent, status: 200, about: "ses_far", body: r#"{"data":{"id":"ses_far"}}"# })
+    let _ = event(mut b, "session.idle", r#"{"sessionID":"ses_elsewhere"}"#)
+    assert b.front() == .Prompt
+    assert sent(b, .Parent) == "/api/session/ses_far"
+}
+
+test "opening a session asks for every request waiting in its directory" {
+    let a = ready()
+    a.open_session("ses_1")
+    assert sent(a, .Asks) == "/api/permission/request?location%5Bdirectory%5D=/Users/me/demo"
+    assert sent(a, .Forms) == "/api/form?location%5Bdirectory%5D=/Users/me/demo"
+    a.outbox.clear()
+    let _ = a.on(.Reply { tag: .Session, status: 200, about: "ses_1", body: r#"{"data":{"id":"ses_1","title":"T","location":{"directory":"/elsewhere"}}}"# })
+    assert sent(a, .Asks) == "/api/permission/request?location%5Bdirectory%5D=/elsewhere"
+}
+
+test "text from elsewhere cannot steer the terminal" {
+    let bad = "\u{1b}[31mred\u{202e}\u{7}"
+    let a = App.new("/w/$bad", "")
+    let _ = a.on(.Offline { why: "gone $bad" })
+    assert !dirty(screen(mut a, 120, 40))
+    let _ = a.on(.Online)
+    let model = "{\"data\":[{\"id\":\"m\",\"providerID\":\"p\",\"name\":${quote(bad)},\"enabled\":true}]}"
+    a.recent = [("p", "m")]
+    let _ = a.on(listed(.Models, model))
+    let _ = a.on(listed(.Providers, "{\"data\":[{\"id\":\"p\",\"name\":${quote(bad)}}]}"))
+    let _ = a.on(listed(.Agents, "{\"data\":[{\"id\":\"b\",\"name\":${quote(bad)}}]}"))
+    let _ = a.on(listed(.Commands, "{\"data\":[{\"name\":${quote("x$bad")},\"description\":${quote(bad)}}]}"))
+    assert !dirty(screen(mut a, 120, 40))
+    write(mut a, "/x")
+    assert a.menu == .Slash
+    assert !dirty(screen(mut a, 120, 40))
+    for menu in [Menu.Models, .Agents, .Commands] {
+        a.show(menu)
+        assert !dirty(screen(mut a, 120, 40))
+    }
+    a.menu = .None
+    a.chat.sid = "ses_1"
+    let _ = event(mut a, "permission.asked", "{\"id\":\"per_1\",\"sessionID\":\"ses_1\",\"action\":${quote(bad)},\"resources\":[${quote(bad)}],\"save\":[${quote(bad)}]}")
+    // What is asked for is not left out but spelled out.
+    let s = screen(mut a, 120, 40)
+    assert !terminal.has_term_hazard(s.replace("\n", "")) && s.contains("\\u{1b}[31mred\\u{202e}\\u{7}")
+    a.chat.asks.clear()
+    a.chat.messages = [Message { id: "a", role: .Assistant, agent: bad.clone(), model: "m", parts: [Part { kind: .Tool, key: "t", tool: bad.clone() }], completed: 1 }, Message { id: "n", role: .Note, text: bad.clone() }]
+    a.chat.rev += 1
+    a.chat.touched = 0
+    assert !dirty(screen(mut a, 120, 40))
+}
+
+/// Whether a screen holds anything a terminal could act on, or what is left of it once the
+/// screen has dropped the control characters.
+priv fn dirty(s: str) -> bool { s.contains("[31m") || terminal.has_term_hazard(s.replace("\n", "")) }
+
+test "new rows do not push away what a reader scrolled up to" {
+    let a = running()
+    for i in 0..60 { let _ = say(mut a, "\n\nParagraph $i") }
+    let _ = screen(mut a, 80, 30)
+    a.scroll(20, true)
+    let before = screen(mut a, 80, 30).split("\n")
+    for i in 60..70 { let _ = say(mut a, "\n\nParagraph $i") }
+    let after = screen(mut a, 80, 30).split("\n")
+    assert before[3].contains("Paragraph") || before[4].contains("Paragraph")
+    for i in 2..18 { assert before[i] == after[i] }
+    // At the bottom, the newest stays in view.
+    a.scroll(500, false)
+    let _ = say(mut a, "\n\nParagraph 70")
+    assert screen(mut a, 80, 30).contains("Paragraph 70")
+}
+
+test "exit and quit typed in full leave the app" {
+    for word in ["/exit", "/quit"] {
+        let a = ready()
+        a.input.set_text(word.clone())
+        assert press(mut a, terminal.KEY_ENTER) == .Quit
+        assert a.outbox.is_empty()
+    }
+}
+
+test "an enter meant for the prompt does not answer a request that just appeared" {
+    let a = running()
+    write(mut a, "wait, do no")
+    let _ = event(mut a, "permission.asked", r#"{"id":"per_1","sessionID":"ses_1","action":"shell","resources":["rm -rf build"]}"#)
+    let _ = press(mut a, 't')
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.outbox.is_empty()
+    for _ in 1u64..GUARD { let _ = a.on(.Tick) }
+    // Still typing, so still not looking.
+    let _ = press(mut a, 'x')
+    let _ = a.on(.Tick)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.outbox.is_empty()
+    for _ in 0u64..GUARD { let _ = a.on(.Tick) }
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.outbox[0].body == "{\"decision\":\"once\"}"
+    // The next one in line gets the same grace.
+    let _ = event(mut a, "form.created", r#"{"form":{"id":"frm_1","sessionID":"ses_1","title":"Q","fields":[{"key":"k","type":"boolean"}]}}"#)
+    a.outbox.clear()
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.outbox.is_empty()
+}
+
+test "a compaction, a revert and a shell command read the messages again" {
+    for kind in ["session.compaction.started", "session.compaction.ended", "session.compaction.failed", "session.revert.committed", "session.shell.started", "session.shell.ended"] {
+        let a = opened()
+        let _ = event(mut a, kind, r#"{"sessionID":"ses_1"}"#)
+        assert sent(a, .History) == "/api/session/ses_1/message?order=desc&limit=200"
+        // Another one while that is on its way needs one more look afterwards, not two at once.
+        let _ = event(mut a, "session.shell.ended", r#"{"sessionID":"ses_1"}"#)
+        assert sent(a, .History) == "/api/session/ses_1/message?order=desc&limit=200"
+        a.outbox.clear()
+        let _ = a.on(listed(.History, r#"{"data":[{"id":"c1","type":"compaction","status":"completed","time":{"created":9}},{"id":"s1","type":"shell","status":"exited","command":"make all","time":{"created":8}}]}"#, "ses_1"))
+        assert sent(a, .History) == "/api/session/ses_1/message?order=desc&limit=200"
+        let s = screen(mut a, 100, 40)
+        assert s.contains("── Compaction ──")
+        assert s.contains("make all")
+        assert !s.contains("Earlier reply")
+    }
+}
+
+test "reading the messages again keeps the text that streamed in" {
+    let a = running()
+    let _ = event(mut a, "session.shell.ended", r#"{"sessionID":"ses_1"}"#)
+    let _ = say(mut a, " there was")
+    // The stored copy is behind: the server keeps a text only once it is complete.
+    let _ = a.on(listed(.History, r#"{"data":[{"id":"a1","type":"assistant","agent":"build","model":{"id":"glm","providerID":"zai"},"content":[{"type":"text","text":""}],"time":{"created":51}},{"id":"u1","type":"user","text":"Second prompt","time":{"created":50}}]}"#, "ses_1"))
+    let _ = say(mut a, " a parser")
+    assert order(a) == "u1 a1"
+    assert a.chat.messages[1].parts[0].text == "Once upon a time there was a parser"
+}
+
+test "events survive a refresh too, up to its last reply" {
+    let a = running()
+    let _ = event(mut a, "session.shell.ended", r#"{"sessionID":"ses_1"}"#)
+    let _ = event(mut a, "session.tool.called", r#"{"sessionID":"ses_1","assistantMessageID":"a1","id":"t1","input":{"command":"ls"}}"#)
+    let _ = event(mut a, "session.step.ended", r#"{"sessionID":"ses_1","assistantMessageID":"a1"}"#)
+    let _ = event(mut a, "session.step.started", r#"{"sessionID":"ses_1","assistantMessageID":"a2","agent":"build","model":{"id":"glm","providerID":"zai"},"started":52}"#)
+    let _ = a.on(listed(.Inbox, "{\"data\":[]}", "ses_1"))
+    let _ = a.on(listed(.History, r#"{"data":[{"id":"a1","type":"assistant","agent":"build","model":{"id":"glm","providerID":"zai"},"content":[],"time":{"created":51}},{"id":"u1","type":"user","text":"Second prompt","time":{"created":50}}]}"#, "ses_1"))
+    assert order(a) == "u1 a1 a2"
+    assert a.chat.messages[1].parts[0].subject == "ls"
+    // Nothing is kept once every reply is in.
+    assert a.chat.missed.is_empty()
+    assert a.loads.is_empty()
+}
+
+test "a failed look at a session's parent is tried again after reconnecting" {
+    let a = opened()
+    let _ = event(mut a, "permission.asked", r#"{"id":"per_1","sessionID":"ses_kid","action":"shell","resources":["x"]}"#)
+    a.outbox.clear()
+    let _ = a.on(.Reply { tag: .Parent, status: 0, about: "ses_kid", body: "connection refused" })
+    assert a.outbox.is_empty()
+    let _ = a.on(.Online)
+    assert sent(a, .Parent) == "/api/session/ses_kid"
+}
+
+test "a turn that failed before its first step says why after a reload" {
+    let a = ready()
+    a.open_session("ses_1")
+    let _ = a.on(listed(.History, r#"{"data":[{"id":"i1","type":"idle","outcome":"failed","error":{"type":"provider","message":"No credit left"},"time":{"created":2}},{"id":"u1","type":"user","text":"Hi","time":{"created":1}}]}"#, "ses_1"))
+    assert screen(mut a, 100, 30).contains("Error: No credit left")
+}
+
+test "waiting prompts are read from the inbox and outlive a reload" {
+    let a = opened()
+    let inbox = r#"{"data":[{"id":"q1","type":"user","payload":{"text":"Waiting"},"time":{"created":5}}]}"#
+    let _ = a.on(listed(.Inbox, inbox, "ses_1"))
+    let _ = a.on(listed(.History, OTHER_HISTORY, "ses_1"))
+    assert order(a) == "x1 q1"
+    assert a.chat.messages[1].queued
+    let _ = a.on(listed(.Inbox, "{\"data\":[]}", "ses_1"))
+    assert order(a) == "x1"
+}
+
+/// A page of messages from `from` up, newest first, the way the server sends it.
+priv fn page(from: u64, count: u64, next: str) -> str {
+    let out: Vec<str> = []
+    for i in 0..count { out.push("{\"id\":\"m${from + count - 1 - i}\",\"type\":\"user\",\"text\":\"Number ${from + count - 1 - i}.\",\"time\":{\"created\":1}}") }
+    "{\"data\":[${std.text.join(out, ",")}],\"cursor\":{\"next\":\"$next\"}}"
+}
+
+test "a long chat says there is more, and scrolling up reads it" {
+    let a = ready()
+    a.open_session("ses_1")
+    let _ = a.on(listed(.History, page(200, 200, "abc"), "ses_1"))
+    a.outbox.clear()
+    let _ = screen(mut a, 80, 30)
+    a.scroll(5, true)
+    assert a.outbox.is_empty()
+    a.scroll(5000, true)
+    assert screen(mut a, 80, 30).contains("Scroll up for earlier messages")
+    a.scroll(3, true)
+    a.scroll(3, true)
+    assert sent(a, .Older) == "/api/session/ses_1/message?limit=200&cursor=abc"
+    let _ = a.on(listed(.Older, page(150, 50, "def"), "ses_1 abc"))
+    assert a.chat.messages.len() == 250
+    assert a.chat.messages[0].id == "m150"
+    assert a.chat.older.is_empty()
+    assert screen(mut a, 80, 30).contains("Number 200.")
+    // Reading the newest page again keeps the older ones.
+    let _ = a.on(listed(.History, page(201, 200, "ghi"), "ses_1"))
+    assert a.chat.messages.len() == 251
+    assert a.chat.older.is_empty()
+}
+
+test "the server's own choice of a model is shown and not sent" {
+    let a = App.new("/w", "/home/me")
+    let _ = a.on(.Online)
+    let _ = a.on(listed(.Agents, r#"{"data":[{"id":"build","name":"Build"}]}"#, ""))
+    let _ = a.on(listed(.Models, r#"{"data":[{"id":"m","providerID":"p","name":"Big One","enabled":true}]}"#, ""))
+    assert sent(a, .Default).starts_with("/api/model/default?location")
+    // A server that is still starting does not know, or does not have this yet.
+    let _ = a.on(.Reply { tag: .Default, status: 200, body: "{}" })
+    let _ = a.on(.Reply { tag: .Default, status: 404, body: "" })
+    assert a.told_last().is_empty() && !screen(mut a, 90, 24).contains("Big One")
+    let _ = a.on(.Reply { tag: .Default, status: 200, body: r#"{"data":{"id":"m","providerID":"p","name":"Big One"}}"# })
+    assert screen(mut a, 90, 24).contains("Build · Big One p")
+    let _ = a.input.insert("hello")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.outbox.any({ r => r.tag == .Created && !r.body.contains("model") })
+}
+
+test "a model used before is not asked for" {
+    let a = App.new("/w", "/home/me")
+    a.recent = [("p", "m")]
+    let _ = a.on(.Online)
+    let _ = a.on(listed(.Models, r#"{"data":[{"id":"m","providerID":"p","name":"Big One","enabled":true}]}"#, ""))
+    assert a.chat.model == "m" && sent(a, .Default).is_empty()
+}
+
+test "copy takes the last reply" {
+    let a = opened()
+    write(mut a, "/cop")
+    assert a.items[0].label == "/copy"
+    assert screen(mut a, 100, 30).contains("Copy last assistant message")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.clips[0].0 == "Earlier reply"
+    assert a.outbox.is_empty()
+    let b = ready()
+    b.input.set_text("/copy")
+    let _ = press(mut b, terminal.KEY_ENTER)
+    assert b.told_last() == "/copy cannot be used now" && b.input.text() == "/copy" && b.outbox.is_empty()
+}
+
+test "the ctrl-p menu leaves what is typed alone" {
+    for (name, typed_as, after) in [("models", "model", Menu.Models), ("agents", "agent", .Agents), ("copy", "copy last", .None)] {
+        let a = opened()
+        write(mut a, "my long draft")
+        let _ = press(mut a, 'p', terminal.MOD_CTRL)
+        write(mut a, typed_as)
+        let _ = press(mut a, terminal.KEY_ENTER)
+        assert a.menu == after && a.input.text() == "my long draft"
+        // What was typed to open a menu goes.
+        for typed in ["/$name", "/$name "] {
+            let b = opened()
+            write(mut b, typed)
+            let _ = press(mut b, terminal.KEY_ENTER)
+            assert b.menu == after && b.input.is_empty()
+        }
+    }
+}
+
+test "a new session leaves what is typed with the old one, and brings back its own" {
+    let a = opened()
+    write(mut a, "my long draft")
+    let _ = press(mut a, 'p', terminal.MOD_CTRL)
+    write(mut a, "new")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.chat.sid.is_empty() && a.input.is_empty()
+    write(mut a, "for the new one")
+    a.go_tab("ses_1")
+    assert a.chat.sid == "ses_1" && a.input.text() == "my long draft"
+    // The command itself is no draft.
+    a.fill_input("/new")
+    assert !a.submit() && a.chat.sid.is_empty() && a.input.text() == "for the new one"
+    a.go_tab("ses_1")
+    assert a.input.is_empty()
+}

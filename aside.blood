@@ -1,0 +1,95 @@
+namespace ocb
+
+// `/btw`: a question about the conversation that does not become a part of it. The answer comes in a box.
+
+pub struct Aside {
+    /// The answer in the box, what was asked, and the rows of the box that are scrolled past.
+    pub question: str = ""
+    pub answer: str = ""
+    pub down: u64 = 0
+    pub copied: bool = false
+    /// How many answers are awaited.
+    pub waiting: u64 = 0
+}
+
+/// What is said before the question, in OpenCode's words.
+const ASIDE_WORDS: str = "The user is asking a quick side question about the conversation so far. Answer directly and concisely in markdown from what you already know. Do not call any tools and do not take any actions."
+
+fn App.ask_aside(mut a: App, text: str) {
+    if a.chat.sid.is_empty() { a.tell(.Warning, "Open a session first"); return }
+    let question = text.trim().clone()
+    if question.is_empty() { a.show(.SideAsk); return }
+    a.choose.aside.waiting += 1
+    a.ask_part(.Choose, .Post, "/api/session/${a.chat.sid}/generate", "{\"prompt\":${quote("$ASIDE_WORDS\n\n$question")}}", "aside", question)
+}
+
+fn App.aside_came(mut a: App, ok: bool, body: str, question: str) {
+    a.choose.aside.waiting -= std.num.min(1, a.choose.aside.waiting)
+    if !ok { a.tell(.Error, why_of(body)); return }
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    let text = if v.get_view("data") is .Some(d) { text_at(d, "text") } else { text_at(v, "text") }
+    a.choose.aside.question = question.clone()
+    a.choose.aside.answer = text.trim().clone()
+    a.choose.aside.down = 0
+    a.choose.aside.copied = false
+    if a.menu != .None { a.close_menu() }
+    a.menu = .Answer
+}
+
+fn App.answer_key(mut a: App, code: u32, mods: u8) -> Option<tui.Action> {
+    let d = a.choose.aside.down
+    if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER { a.close_menu(); return .Some(.Redraw) }
+    if mods == 0 && code == 'c' { a.choose.aside.copied = true; a.copy_text(a.choose.aside.answer.clone(), ""); return .Some(.Redraw) }
+    a.choose.aside.down = scrolled(d, code)
+    .Some(.Redraw)
+}
+
+/// Where a key scrolls a box to that has `d` rows above it. Drawing keeps it within what there is.
+fn scrolled(d: u64, code: u32) -> u64 {
+    if code == terminal.KEY_UP || code == 'k' { d - std.num.min(d, 1) } else if code == terminal.KEY_DOWN || code == 'j' { d + 1 }
+        else if code == terminal.KEY_PAGE_UP { d - std.num.min(d, 10) } else if code == terminal.KEY_PAGE_DOWN { d + 10 }
+        else if code == terminal.KEY_HOME { 0 } else if code == terminal.KEY_END { 1_000_000 } else { d }
+}
+
+priv fn head_of(p: Palette, title: str, more: str, mut v: tui.View<Msg>) {
+    v.row(tui.Box { width: .Fill, gap: 2 }) { mut v =>
+        v.text(title, .{ foreground: p.ink(.Base), bold: true })
+        v.text(tidy(more), .{ foreground: p.ink(.Muted), width: .Fill })
+        v.text("esc", .{ foreground: p.ink(.Muted) })
+    }
+    v.spacer(.Hug, .Fixed { cells: 1 })
+}
+
+fn App.draw_question(mut a: App, cols: u64, mut v: tui.View<Msg>) {
+    let wide = std.num.min(60, if cols > 4 { cols - 4 } else { cols })
+    v.overlay("aside", tui.Overlay { width: cells(wide), background: a.colors.panel, padding: .xy(2, 1), backdrop_alpha: a.colors.veil() }) { mut v =>
+        head_of(a.colors, "/btw", "", mut v)
+        a.filter.sync_scroll((if wide > 5 { wide - 5 } else { 1 }).to_u16(), 1)
+        tui.text_input(mut v, "filter", mut a.filter, "Ask anything", .{ foreground: a.colors.ink(.Base), background: a.colors.panel, placeholder_color: a.colors.ink(.Muted) })
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        draw_hint(a.colors, "enter", "submit", mut v)
+    }
+}
+
+fn App.draw_answer(mut a: App, cols: u64, rows: u64, mut v: tui.View<Msg>) {
+    let wide = std.num.min(88, if cols > 4 { cols - 4 } else { cols })
+    let page = Page.new()
+    markdown(clean(a.choose.aside.answer), Frame { width: if wide > 4 { wide - 4 } else { 1 } }, mut page)
+    if page.len() == 0 { wrap(styled("The model gave no answer.", .Muted), Frame { width: wide - 4 }, mut page) }
+    let room = std.num.min(page.len(), std.num.max(std.num.min(8, if rows > 8 { rows - 8 } else { 1 }), rows * 6 / 10))
+    a.choose.aside.down = std.num.min(a.choose.aside.down, page.len() - room)
+    let from = a.choose.aside.down
+    v.overlay("answer", tui.Overlay { width: cells(wide), background: a.colors.panel, padding: .xy(2, 1), backdrop_alpha: a.colors.veil() }) { mut v =>
+        head_of(a.colors, "/btw", a.choose.aside.question, mut v)
+        let l = Line {}
+        for i in from..from + room {
+            page.read(i, mut l)
+            v.rich(.{ width: .Fill, height: .Fixed { cells: 1 } }) { mut v => draw_runs(a, l, l.indent, mut v) }
+        }
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        v.row(tui.Box { width: .Fill, gap: 3 }) { mut v =>
+            if a.choose.aside.copied { v.text("✓ copied", .{ foreground: a.colors.ink(.Primary) }) } else { draw_hint(a.colors, "c", "copy response", mut v) }
+            if page.len() > room { draw_hint(a.colors, "↑/↓", "scroll", mut v) }
+        }
+    }
+}

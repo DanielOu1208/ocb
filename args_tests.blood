@@ -1,0 +1,76 @@
+namespace ocb
+
+priv fn reads(words: str) -> Args { read_args(if words.is_empty() { [] } else { words.split(" ") }, { d => d is "work" | "." }) }
+
+priv fn faults(words: str) -> str { if reads(words) is .Wrong { why, .. } { std.text.join(why, "; ") } else { "nothing" } }
+
+test "the command line opens a folder and a session" {
+    let .Open { given: none } = reads("") else { assert false; return }
+    assert none == Given {}
+    let .Open { given } = reads("work -s ses_1 --opencode -p hi --auto") else { assert false; return }
+    assert given.operands == ["work"] && given.get("session") == "ses_1" && given.has("opencode") && given.get("prompt") == "hi" && given.has("auto") && !given.has("continue")
+    let .Open { given: last } = reads("-c --no-auto") else { assert false; return }
+    assert last.has("continue") && !last.has("auto")
+    assert reads("-v --nonsense") == .Say { text: "ocb v$VERSION\n" }
+}
+
+test "commands are read with their flags and what follows" {
+    let .Do { given } = reads("run -m a/b#high --format=json one -f x -f y two --thinking -w=fix") else { assert false; return }
+    assert given.verb == "run" && given.get("model") == "a/b#high" && given.get("format") == "json" && given.operands == ["one", "two"] && given.all("file") == ["x", "y"] && given.has("thinking") && given.get("worktree") == "fix"
+    // Without a name the worktree gets one, and what follows is the message.
+    let .Do { given: bare } = reads("run -w go") else { assert false; return }
+    assert bare.has("worktree") && bare.get("worktree").is_empty() && bare.operands == ["go"]
+    let .Do { given: raw } = reads("run -- --auto -x") else { assert false; return }
+    assert raw.operands == ["--auto", "-x"] && !raw.has("auto")
+    let .Do { given: server } = reads("mcp add files --env A=1 --env B=x=y -- npx -y files") else { assert false; return }
+    assert server.verb == "mcp add" && server.operands == ["files", "npx", "-y", "files"] && server.all("env") == ["A=1", "B=x=y"]
+    let .Do { given: list } = reads("session list -n 2") else { assert false; return }
+    assert list.verb == "session list" && list.get("max-count") == "2"
+}
+
+test "what is wrong is said in OpenCode's words" {
+    for (words, says) in [
+        ("nonsense", "No directory or command named \"nonsense\""), ("run --nonsense go", "Unrecognized flag: --nonsense in command ocb run"), ("run --format xml go", "Invalid value for flag --format: \"xml\". Expected: \"default\" | \"json\""),
+        ("models extra", "Unexpected positional argument: \"extra\""), ("session delete", "Missing required argument: sessionID"), ("session list -n 0", "Invalid value for flag --max-count: \"0\". Expected: Schema validation failed: Expected a value greater than or equal to 1"),
+        ("--session", "Missing value for flag --session. Expected: string"), ("session nonsense", "Unknown subcommand \"nonsense\" for \"ocb session\""), ("--auto session list", "Unrecognized flag: --auto in command ocb session"),
+        ("run -s a -s b go", "Invalid value for flag --session: \"2 occurrences\". Expected: at most 1 value"), ("mcp add x --env A", "Invalid value for flag --env: \"A\". Expected: Invalid key=value format. Expected format: key=value, got: A"),
+    ] { assert faults(words) == says }
+    // What ocb does not have is told by name, and why.
+    assert faults("serve").starts_with("\"serve\" is not supported: ") && faults("run --server http://x go").starts_with("--server is not supported: ")
+    assert reads("session") == .Say { text: help_of("session") } && reads("session list --help") == .Say { text: help_of("session list") }
+}
+
+test "the help looks like OpenCode's" {
+    assert help_of("session delete").starts_with("DESCRIPTION\n  Delete a session and its child sessions\n\nUSAGE\n  ocb session delete [flags] <sessionID>\n\nARGUMENTS\n  sessionID string    Session ID to delete\n\nGLOBAL FLAGS\n  --help, -h ")
+    let run = help_of("run")
+    assert run.contains("USAGE\n  ocb run [flags] [<message...>]\n") && run.contains("  --worktree, -w [=name]    Start a new session in a new git worktree") && run.contains("  --format choice           Output format (choices: default, json)\n")
+    let all = help_of("")
+    assert all.contains("  ocb <subcommand> [flags] [<directory>]\n") && all.contains("\nSUBCOMMANDS\n") && all.contains("  session    Manage sessions\n") && !all.contains("session list")
+    assert faults_text(["x"]) == "\nERROR\n  x\n"
+    assert faults_text(["a\u{1b}[2J\u{9b}2Jb"]) == "\nERROR\n  a[2J2Jb\n"
+    // In JSON they are written as numbers, and mean the same.
+    let odd = std.json.Value.parse("{\"k\u{9b}\":[\"a\u{80}é\u{9f}\",\"\u{a0}\"],\"\":1}") ?? std.json.Value.Null
+    assert pretty(odd) == "{\n  \"k\\u009b\": [\n    \"a\\u0080é\\u009f\",\n    \"\u{a0}\"\n  ],\n  \"\": 1\n}" && (std.json.Value.parse(pretty(odd)) ?? std.json.Value.Null).encode() == odd.encode()
+    for shell in ["bash", "zsh", "fish"] { assert completions(shell).contains("sanitize") }
+}
+
+test "a subcommand of OpenCode's that is not here is told by name" {
+    for (args, why) in [(["debug", "heap-dump"], "\"debug heap-dump\" is not supported: ")] {
+        let said = read_args([a.clone() for a in args], { _ => false })
+        assert said is .Wrong { why: lines, .. } && lines[0].starts_with(why)
+    }
+}
+
+test "numbers have their limits, and a server is only for the screen" {
+    let .Do { given } = reads("stats --days 0 --project . --full") else { assert false; return }
+    assert given.verb == "stats" && given.get("days") == "0" && given.get("project") == "." && given.has("full")
+    for (words, says) in [
+        ("stats --days -1", "Invalid value for flag --days: \"-1\". Expected: Schema validation failed: Expected a value greater than or equal to 0"),
+        ("stats --year 1969", "Invalid value for flag --year: \"1969\". Expected: Schema validation failed: Expected a value between 1970 and 9999"),
+        ("stats --limit 0", "Invalid value for flag --limit: \"0\". Expected: Schema validation failed: Expected a value greater than or equal to 1"),
+        ("plugin add", "Missing required argument: package"), ("--server http://localhost:1 --opencode", "--server and --opencode cannot be combined"), ("--server=localhost:1 --standalone", "--server and --standalone cannot be combined"),
+    ] { assert faults(words) == says }
+    let .Open { given: far } = reads("--server http://localhost:4096 work") else { assert false; return }
+    assert far.get("server") == "http://localhost:4096" && far.operands == ["work"]
+    assert faults("models --server=x").starts_with("--server is not supported: only the screen")
+}

@@ -1,0 +1,186 @@
+namespace ocb
+
+// Keys, pastes and the mouse.
+
+/// Whether an Enter among the bytes just read was a line feed. With both kinds there, the last one
+/// decides, because that is the key pressed last. Those inside a paste are not keys.
+fn is_line_feed(rx: [u8]) -> bool {
+    let after = if std.bytes.rfind(rx, PASTE_END) is .Some(i) { i + PASTE_END.len() } else { 0 }
+    let last = last_line_end(rx, after, std.bytes.find(rx, after, rx.len(), PASTE_START))
+    if last == 0 { last = last_line_end(rx, 0, std.bytes.find(rx, 0, rx.len(), PASTE_START)) }
+    last == '\n'
+}
+
+/// The last carriage return or line feed in `from..to`, or 0.
+priv fn last_line_end(d: [u8], from: u64, to: u64) -> u8 {
+    let i = to
+    while i > from {
+        i -= 1
+        if d[i] == '\n' || d[i] == '\r' { return d[i] }
+    }
+    0
+}
+
+/// Handles a key, a paste or the wheel.
+pub fn App.on_input(mut a: App, ev: terminal.Event, rx: [u8]) -> tui.Action {
+    match ev {
+        .Paste { span } => a.on_paste(rx, span.off.to_u64(), span.off.to_u64() + span.len.to_u64()),
+        .Mouse { kind, button, col: x, row: y, .. } => {
+            let (col, row) = (x.to_u64(), y.to_u64())
+            if a.on_rail_mouse(kind, button, col, row) is .Some(next) { return next }
+            col -= std.num.min(a.shift(), col)
+            if a.on_tab_mouse(kind, button, col, row) { return .Redraw }
+            if a.on_prompt_mouse(kind, button, col, row) { return .Redraw }
+            if a.read_mouse(kind, button, col, row) is .Some(next) { return next }
+            if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN { a.scroll(1, kind == terminal.MOUSE_SCROLL_UP); return .Redraw }
+            .None
+        },
+        .Focus { gained } => { a.compose.blurred = !gained; a.compose.look = a.compose.look || gained; a.compose.beside.look = a.compose.beside.look || gained; .None },
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            if a.select_key(code, mods) { return .Redraw }
+            a.may_look_at_options()
+            a.may_look_beside()
+            // Ctrl+J sends a line feed and Enter a carriage return, but both decode as Enter. Alt+Enter
+            // starts a new line wherever text is typed.
+            let feed = code == terminal.KEY_ENTER && mods == 0 && is_line_feed(rx)
+            let next = a.on_key(code, if feed { terminal.MOD_ALT } else { mods }, kind)
+            a.watch_front()
+            next
+        },
+        .Resize { .. } => .Redraw,
+        _ => a.terminal_told(ev),
+    }
+}
+
+/// Shows the newest row, and goes on doing so.
+fn App.to_end(mut a: App) {
+    a.up = 0
+    a.rows.hold.id = ""
+}
+
+/// Rows that Page Up and Page Down go. In a low window that is less, so that no row is passed unseen.
+fn App.leaf(a: App) -> u64 { std.num.clamp(a.rows.room, 2, 11) - 1 }
+
+fn App.scroll(mut a: App, by: u64, back: bool) {
+    if a.menu != .None {
+        if back { a.at -= std.num.min(by, a.at) } else if !a.items.is_empty() { a.at = std.num.min(a.at + by, a.items.len() - 1) }
+        a.part_moved()
+        return
+    }
+    // In a low window the chat makes way for a box, and nobody can scroll what is not there.
+    if a.rows.room == 0 || a.rows.len() == 0 { return }
+    if back { a.up = std.u64.saturating_add(a.up, by) } else if a.up > 0 { a.up -= std.num.min(by, a.up) } else { a.to_end() }
+    if back && a.rows.at_top && !a.chat.older.is_empty() && !a.loading(.Older) {
+        a.ask_older()
+        // Such as why the last try failed.
+        a.forget_told()
+    }
+}
+
+/// Whether a key types something.
+fn is_text_key(code: u32, mods: u8) -> bool {
+    // Keys without a sign of their own have numbers in between. Emoji come after those.
+    code >= 32 && code != 127 && (code < 0xE000 || code > 0xF8FF) && (mods & (terminal.MOD_CTRL | terminal.MOD_SUPER | terminal.MOD_HYPER | terminal.MOD_META)) == 0
+}
+
+/// Whether there is text in the box of a question, or in that of the reason for refusing something.
+fn App.answering(a: App) -> bool {
+    let typing = match a.front() { .Form { .. } => true, .Ask { at } => a.is_refusing(a.chat.asks[at]), .Prompt => false }
+    typing && !a.box.is_empty()
+}
+
+/// Whether a key belongs to typing: a letter, a new line or taking back the last letter.
+fn types(code: u32, mods: u8) -> bool {
+    is_text_key(code, mods) || code == terminal.KEY_BACKSPACE || (code == terminal.KEY_ENTER && mods == terminal.MOD_ALT)
+}
+
+fn App.on_key(mut a: App, code: u32, mods: u8, kind: u8) -> tui.Action {
+    if a.menu != .None { return a.on_menu_key(code, mods, kind) }
+    let front = a.front()
+    if front == .Prompt && is_key(code, mods, "escape") && !a.is_waiting() && a.unselect() { return .Redraw }
+    if front != .Prompt && is_key(code, mods, "ctrl+c") {
+        if a.answering() { a.box = tui.TextInputState.multiline(); return .Redraw }
+        // It refuses a request, as in OpenCode. The prompt behind that can hold text nobody sees now.
+        return if a.on_key(terminal.KEY_ESCAPE, 0, kind) == .None { .Quit } else { .Redraw }
+    }
+    // A request takes the plain keys. All others work over it too, and it waits: the answer may have to be
+    // looked for in another session.
+    let plain = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_META | terminal.MOD_SUPER | terminal.MOD_HYPER)) == 0
+    if front == .Prompt || !plain || a.is_waiting() {
+        match a.press(code, mods) {
+            .Runs { id } => {
+                if id == "session.interrupt" && a.armed { a.stops_turn() }
+                return a.run_command(id)
+            },
+            .Waits | .Eaten => return .Redraw,
+            .Nothing => {},
+        }
+    }
+    match front {
+        .Ask { at } => return a.on_ask_key(at, code, mods, kind),
+        .Form { at } => return a.on_form_key(at, code, mods, kind),
+        .Prompt => {},
+    }
+    if !is_typed(code, mods) || a.reads_diff() { return .None }
+    a.type_key(tui.KeyEvent { code, mods, kind })
+    .Redraw
+}
+
+/// Whether a text box gets a key that no command has: what types something, and Home and End.
+priv fn is_typed(code: u32, mods: u8) -> bool { is_text_key(code, mods) || code == terminal.KEY_HOME || code == terminal.KEY_END }
+
+/// Opens, updates or closes the lists above the prompt to match what is typed.
+fn App.after_edit(mut a: App) {
+    let text = a.input.text()
+    a.held = std.num.max(a.held, text.len())
+    a.compose.typed_in = a.chat.sid.clone()
+    if text.is_empty() && a.held > BULK { let shell = a.compose.shell; a.fill_input(""); a.compose.shell = shell }
+    let named = !a.compose.shell && is_slash_word(text[..a.input.caret()])
+    if named {
+        a.menu = .Slash
+        a.at = 0
+        a.fill()
+    } else if a.menu == .Slash { a.menu = .None }
+    a.follow_edit()
+    if named || a.compose.shell || a.folders_edited() {
+        if a.menu == .Files { a.menu = .None }
+        return
+    }
+    a.mentions_edited()
+}
+
+/// Whether this is the beginning of a command's name. A path has a second slash.
+priv fn is_slash_word(typed: str) -> bool { typed.starts_with("/") && typed.skip_bytes(1, { b => b != ' ' && b != '\n' && b != '\t' && b != '/' }) == typed.len() }
+
+/// Closes a menu without choosing anything.
+fn App.close_menu(mut a: App) {
+    let menu = a.menu
+    a.menu = .None
+    a.part_left(menu)
+}
+
+fn App.on_menu_key(mut a: App, code: u32, mods: u8, kind: u8) -> tui.Action {
+    let menu = a.menu
+    if is_key(code, mods, "ctrl+c") {
+        a.close_menu()
+        // The beginning of a name goes with its list.
+        if menu == .Slash && a.input.replace_range(0, a.input.caret(), "") { a.after_edit() }
+        return .Redraw
+    }
+    if !a.is_waiting() { if a.part_key(menu, code, mods, kind) is .Some(next) { return next } }
+    a.unfit = ""
+    match a.press(code, mods) {
+        .Runs { id } => return a.run_command(id),
+        .Waits | .Eaten => return .Redraw,
+        .Nothing => {},
+    }
+    if code == terminal.KEY_ESCAPE { a.close_menu(); return .Redraw }
+    if menu.is_inline() {
+        if is_typed(code, mods) { a.type_key(tui.KeyEvent { code, mods, kind }) }
+        return .Redraw
+    }
+    let (key, with) = plain_key(code, mods)
+    if a.filter.handle_key(tui.KeyEvent { code: key, mods: with, kind }) == .Changed { a.at = 0; a.fill(); a.part_moved(); a.look_for_session() }
+    .Redraw
+}

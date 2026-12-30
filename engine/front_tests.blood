@@ -1,0 +1,34 @@
+namespace engine
+
+/// The description in a file, `-` when it has none, and `!` when OpenCode leaves the file out.
+priv fn about_in(text: str) -> str {
+    let .Some((v, _)) = split_front(text) else { return "!" }
+    if !is_text_or_none(v, "description") { return "!" }
+    if v.get_view("description").is_none() { "-" } else { ocb.text_at(v, "description") }
+}
+
+test "front matter is read as OpenCode 2.6.6 does it" {
+    // What was seen there, with the same files. See bench/commands_test.sh.
+    for (head, about) in [
+        ("description: No placeholder", "No placeholder"), ("description: Fix: the thing", "Fix: the thing"), ("description: [Tag] text after", "[Tag] text after"),
+        ("description: 123", "!"), ("description: 2024-01-01", "!"), ("description:", "!"), ("description: ~", "!"), ("description: yes", "yes"), ("description: true", "!"),
+        ("description: 1.5e3", "!"), ("description: 1.2.3", "1.2.3"), ("description: \"no end\nfoo: [", "!"), ("description: one\ndescription: two", "!"),
+        ("description: >-\n  folded\n  text", "folded text"), ("description: |\n  first\n  second", "first\nsecond\n"), ("# only a comment", "-"),
+        ("description: extra\nwhatever: {a: 1}\nallowed-tools: Bash(git add:*), Bash(git status:*)\nargument-hint: [message]", "extra"),
+        ("description: text # comment", "text"), ("description: \"a \\\"b\\\" \\u00e9\"", "a \"b\" é"), ("description: 'it''s'", "it's"), ("description: one\n  two\n  three", "one two three"),
+        ("\tdescription: tab", "tab"), ("description: 0o17", "0o17"), ("description: 2024-01-01 was a Monday", "2024-01-01 was a Monday"), ("description: \"2024-01-01\"", "2024-01-01"),
+    ] { assert about_in("---\n$head\n---\nbody") == about }
+}
+
+test "where front matter ends" {
+    for (text, about, body) in [
+        ("---\r\ndescription: windows\r\n---\r\nline one\r\nline two\r\n", "windows", "line one\r\nline two\r\n"),
+        ("\u{feff}---\ndescription: with bom\n---\nbom", "with bom", "bom"), ("----\ndescription: four\n----\nfour", "-", "----\ndescription: four\n----\nfour"),
+        ("\n---\ndescription: late\n---\nlate", "-", "\n---\ndescription: late\n---\nlate"), ("---json\n{\"description\": \"json head\"}\n---\nlang", "json head", "lang"),
+        ("---\ndescription: end\n--- tail\nrest", "end", " tail\nrest"), ("---\ndescription: Never closed\n", "Never closed", ""), ("---\n---\nbody", "-", "body"), ("", "-", ""),
+    ] {
+        let .Some((_, rest)) = split_front(text) else { assert false; return }
+        assert about_in(text) == about && rest == body
+    }
+    assert split_front("---js\nprocess.exit()\n---\nx").is_none() && split_front("---\ndescription: Never closed\nSome text that goes on.\n").is_none()
+}

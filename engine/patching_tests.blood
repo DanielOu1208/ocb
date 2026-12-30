@@ -1,0 +1,109 @@
+namespace engine
+
+priv fn said_of(text: str) -> str { try { let _ = read_patch(text)?; "fine" } catch { BadPatch { text: why } => why } }
+priv fn chunk(old: Vec<str>, new: Vec<str>) -> Chunk { Chunk { old: old.clone(), new: new.clone() } }
+priv fn after_chunk(c: Chunk, text: str) -> str { try { patched("update.txt", [c.clone()], text)? } catch { BadPatch { text: why } => why } }
+
+test "patches are read as OpenCode reads them" {
+    let body = "*** Begin Patch\n*** Add File: add.txt\n+added\n*** End Patch"
+    let added: Vec<FilePatch> = [.Add { path: "add.txt", text: "added\n" }]
+    for text in [body.clone(), "$body\n \t\n", "cat <<'EOF'\n$body\nEOF", "<<EOF\n$body\nEOF", "<<\"EOF\"\n$body\nEOF", body.replace("\n", "\r\n"), body.replace("Begin Patch\n", "Begin Patch\n*** Environment ID: remote\n"), " ${body.replace("*** Add", "  *** Add")} "] { assert read_patch(text)? == added }
+    assert read_patch("*** Begin Patch\n*** End Patch")?.is_empty()
+    for (lines, want) in [("+# Title\n+\n", "# Title\n\n"), ("+\n", "\n"), ("", "")] { assert read_patch("*** Begin Patch\n*** Add File: a.md\n$lines*** End Patch")? == [FilePatch.Add { path: "a.md", text: want.clone() }] }
+    let many = read_patch("*** Begin Patch\n*** Add File: add.txt\n+added\n*** Update File: old.txt\n*** Move to: new.txt\n@@ section\n-old\n+new\n@@   deep\n context\n\n+x\n*** End of File\n\n*** Delete File: gone.txt\n*** End Patch")?
+    assert many == [FilePatch.Add { path: "add.txt", text: "added\n" }, .Update { path: "old.txt", to: "new.txt", chunks: [Chunk { old: ["old"], new: ["new"], context: "section" }, Chunk { old: ["context", ""], new: ["context", "", "x"], context: "  deep", at_end: true }] }, .Delete { path: "gone.txt" }]
+    // Without a first mark, with an end of the file before it, and with marks that are only context.
+    for text in ["*** Update File: f\n import foo\n+bar", "*** Update File: f\n*** End of File\n import foo\n+bar"] { assert read_patch("*** Begin Patch\n$text\n*** End Patch")? == [FilePatch.Update { path: "f", to: "", chunks: [chunk(["import foo"], ["import foo", "bar"])] }] }
+    assert read_patch("*** Begin Patch\n*** Update File: f\n@@\n before\n *** Move to: moved.txt\n *** End of File\n*** End Patch")? == [FilePatch.Update { path: "f", to: "", chunks: [chunk(["before", "*** Move to: moved.txt", "*** End of File"], ["before", "*** Move to: moved.txt", "*** End of File"])] }]
+}
+
+test "a patch that is wrong is told where, in OpenCode's words" {
+    for text in ["This is not a valid patch", "extra\n*** Begin Patch\n*** End Patch", "<<\"EOF'\n*** Begin Patch\n*** End Patch\nEOF", ""] { assert said_of(text) == "The first line of the patch must be '*** Begin Patch'" }
+    for text in ["*** Begin Patch\n*** Add File: add.txt\n+added", "*** Begin Patch\n*** End Patch\nextra", "*** Begin Patch"] { assert said_of(text) == "The last line of the patch must be '*** End Patch'" }
+    let wrong = [
+        ("*** Add File: file.txt\nbad", "Invalid hunk at line 3: Invalid Add File line for 'file.txt': expected a line starting with '+', got 'bad'"),
+        ("*** Delete File: file.txt\nbad", "Invalid hunk at line 3: Unexpected line after Delete File 'file.txt': 'bad'. Delete hunks do not contain body lines"),
+        ("*** Delete File: file.txt\n*** Frobnicate File: next.txt", "Invalid hunk at line 3: '*** Frobnicate File: next.txt' is not a valid hunk header"),
+        ("*** Update File: file.txt", "Invalid hunk at line 2: Update file hunk for path 'file.txt' is empty"),
+        ("*** Update File: old.txt\n*** Move to: new.txt\n*** Delete File: other.txt", "Invalid hunk at line 2: Update file hunk for path 'old.txt' is empty"),
+        ("*** Update File: file.txt\n*** End of File", "Invalid hunk at line 2: Update file hunk for path 'file.txt' is empty"),
+        ("*** Update File: file.txt\n@@", "Invalid hunk at line 4: Update hunk does not contain any lines"),
+        ("*** Update File: file.txt\n@@\n*** End of File", "Invalid hunk at line 4: Update hunk does not contain any lines"),
+        ("*** Update File: file.txt\n@@\n@@\n-old\n+new", "Invalid hunk at line 4: Unexpected line found in update hunk: '@@'"),
+        ("*** Update File: file.txt\n@@\n*** Update File: other.txt\n@@\n-old\n+new", "Invalid hunk at line 4: Unexpected line found in update hunk: '*** Update File: other.txt'"),
+        ("*** Update File: file.txt\n@@\nbad", "Invalid hunk at line 4: Unexpected line found in update hunk: 'bad'"),
+        ("*** Update File: file.txt\n@@\n-old\nbad", "Invalid hunk at line 5: Expected update hunk to start with a @@ context marker, got: 'bad'"),
+        ("*** Update File: file.txt\n@@foo", "Invalid hunk at line 3: Unexpected line found in update hunk: '@@foo'"),
+        ("*** Frobnicate File: foo", "Invalid hunk at line 2: '*** Frobnicate File: foo' is not a valid hunk header"),
+        ("*** Add File: ", "Invalid hunk at line 2: '*** Add File:' is not a valid hunk header"),
+        ("*** Update File: old.txt\n*** Move to: \n@@\n-old\n+new", "Invalid hunk at line 3: Move destination for 'old.txt' must not be empty"),
+    ]
+    for (text, want) in wrong { assert said_of("*** Begin Patch\n$text\n*** End Patch").starts_with(want) }
+}
+
+test "the lines of a patch are found as OpenCode finds them" {
+    assert patched("f", [chunk(["line 2"], ["LINE 2"]), chunk(["line 4"], ["LINE 4"])], "line 1\nline 2\nline 3\nline 4\n")? == "line 1\nLINE 2\nline 3\nLINE 4\n"
+    for text in ["", "original\n"] { assert patched("f", [chunk([], ["first"]), chunk([], ["second", "third"])], text)? == "${text}first\nsecond\nthird\n" }
+    assert patched("f", [chunk([], ["after", "second"]), chunk(["line1", "line2", "line3"], ["line1", "other"])], "line1\nline2\nline3\n")? == "line1\nother\nafter\nsecond\n"
+    assert after_chunk(chunk(["old"], ["new"]), "old") == "new\n" && after_chunk(chunk(["a"], ["b"]), "a\n\n\n") == "b\n\n\n" && patched("f", [], "a\n\n")? == "a\n\n"
+    assert after_chunk(Chunk { old: ["x=10"], new: ["x=11"], context: "fn b" }, "fn a\nx=10\nfn b\nx=10\n") == "fn a\nx=10\nfn b\nx=11\n"
+    // Blanks at the ends, typographic signs, and letters written in two ways.
+    for (old, new, text, want) in [("line", "next", "  line  \n", "next\n"), ("He said \"hello\"", "hi", "He said “hello”\n", "hi\n"), ("value - 1", "value - 2", "value − 1\n", "value - 2\n"), ("a b", "c", "a\u{2009}b\n", "c\n"), ("the\u{301}", "tea", "thé\n", "tea\n")] { assert after_chunk(chunk([old.clone()], [new.clone()]), text) == want }
+    assert after_chunk(chunk(["say \"a\""], ["say b"]), "say “a”\nmiddle\nsay \"a\"\n") == "say “a”\nmiddle\nsay b\n"
+    assert after_chunk(chunk(["wait..."], ["done"]), "wait…\n") == "Failed to find expected lines in update.txt:\nwait..."
+    assert after_chunk(Chunk { old: ["marker", "end"], new: ["changed", "end"], at_end: true }, "marker\nmiddle\nmarker\nend\n") == "marker\nmiddle\nchanged\nend\n"
+    assert after_chunk(Chunk { old: ["marker", "end"], new: ["changed", "end"], at_end: true }, "marker\nend\nmiddle\n").starts_with("Failed to find expected lines")
+    assert after_chunk(chunk([""], ["added"]), "content\n") == "Failed to find an expected blank line in update.txt"
+    assert after_chunk(Chunk { old: ["x"], new: ["y"], context: "nowhere" }, "x\n") == "Failed to find context 'nowhere' in update.txt"
+}
+
+priv fn patching(body: str, place: Place) -> str needs { Io } { try { run_patch(json_of("{\"patchText\":${ocb.quote("*** Begin Patch\n$body\n*** End Patch")}}"), place)?.0.text } catch { ToolFault { text, .. } => text } }
+
+test "a patch adds, changes, moves and deletes files, all of them or none" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("patch")?
+        defer std.test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        let root = place.root.clone()
+        assert patching("*** Add File: n/p.txt\n+one\n+two", place) == "Success. Updated the following files:\nA n/p.txt" && std.sys.Fs.read_text("$root/n/p.txt")? == "one\ntwo\n"
+        // One that does not fit leaves the others alone too.
+        assert patching("*** Add File: q.txt\n+x\n*** Update File: n/p.txt\n@@\n-nope\n+x", place) == "patch verification failed: Failed to find expected lines in n/p.txt:\nnope"
+        assert !std.sys.Fs.exists("$root/q.txt")?
+        assert patching("*** Update File: n/p.txt\n*** Move to: m/r.txt\n@@\n-one\n+1\n*** Delete File: a.txt\n*** Add File: n/p.txt\n+back", place) == "Success. Updated the following files:\nM m/r.txt\nD a.txt\nA n/p.txt"
+        assert std.sys.Fs.read_text("$root/m/r.txt")? == "1\ntwo\n" && std.sys.Fs.read_text("$root/n/p.txt")? == "back\n" && !std.sys.Fs.exists("$root/a.txt")?
+        // The same file twice, and what one part made is there for the next.
+        assert patching("*** Add File: s.txt\n+a\n+b\n*** Update File: s.txt\n@@\n-a\n+A\n*** Update File: s.txt\n@@\n-b\n+B", place).starts_with("Success.") && std.sys.Fs.read_text("$root/s.txt")? == "A\nB\n"
+        assert patching("*** Delete File: none.txt", place) == "patch verification failed: Failed to delete none.txt: file does not exist"
+        assert patching("*** Update File: none.txt\n@@\n-a\n+b", place) == "patch verification failed: Failed to read file to update $root/none.txt: file does not exist"
+        assert patching("", place) == "patch verification failed: Invalid hunk at line 2: '' is not a valid hunk header. Valid hunk headers: '*** Add File: {path}', '*** Delete File: {path}', '*** Update File: {path}'"
+        // Of a link only the link goes.
+        std.sys.Fs.symlink("s.txt", "$root/link")?
+        assert patching("*** Delete File: link", place).starts_with("Success.") && std.sys.Fs.exists("$root/s.txt")? && !std.sys.Fs.exists("$root/link")?
+        // The rules hear of every file, also of where one goes.
+        let wants = patch_wants(json_of("{\"patchText\":\"*** Begin Patch\\n*** Update File: s.txt\\n*** Move to: ../out.txt\\n@@\\n-A\\n+a\\n*** Delete File: m/r.txt\\n*** End Patch\"}"), place)
+        assert [w.action.clone() for w in wants] == ["edit", "external_directory", "edit", "edit"] && wants[0].on[0][0] == "s.txt" && wants[3].on[0][0] == "m/r.txt"
+    }
+}
+
+test "the files of a patch are found however its lines are pushed in, and it goes nowhere else" {
+    let text = "*** Begin Patch\n  *** Add File: at/new.txt\n+x\n *** Update File: a.txt\n*** Move to: b.txt\n-one\n+two\n*** End Patch"
+    assert patch_files(text) == ["at/new.txt", "a.txt", "b.txt"] && patch_files("*** Add File: a.txt").is_empty()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("patch")?
+        defer std.test.TempDir.close_quiet(move t)
+        let place = make_place(std.sys.Fs.resolve(t.path())?)?
+        for d in ["tmp", "src"] { std.sys.Fs.make_dir_all("${place.root}/$d")? }
+        std.sys.write_text("${place.root}/a.txt", "one\n")?
+        std.sys.Fs.symlink("src", "${place.root}/at")?
+        let args = json_of("{\"patchText\":${ocb.quote(text)}}")
+        let given = patch_gate(args, place)
+        std.sys.Fs.remove("${place.root}/at")?
+        std.sys.Fs.symlink("tmp", "${place.root}/at")?
+        let why = try { run_patch(args, place, .Some(given))?.0.text } catch { ToolFault { text: said, .. } => said }
+        assert why.contains(" now leads to ") && std.sys.Fs.exists("${place.root}/a.txt")? && std.sys.Fs.list("${place.root}/tmp")?.is_empty()
+    }
+}
+
+test "models that were taught to write patches get that tool in place of the others" {
+    for (id, yes) in [("gpt-5.5", true), ("openai/gpt-6-luna", true), ("GPT-5", true), ("gpt-4.1", false), ("gpt-oss-120b", false), ("claude-opus-5-5", false), ("my-gpt", false)] { assert uses_patch(id) == yes }
+}

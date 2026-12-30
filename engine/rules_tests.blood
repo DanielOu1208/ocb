@@ -1,0 +1,196 @@
+namespace engine
+
+priv fn rules(text: str) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for line in text.trim().split("\n") {
+        let w = line.trim().split("|")
+        out.push(Rule { action: w[0].clone(), resource: w[1].clone(), effect: effect_of(w[2]) ?? .Deny })
+    }
+    out
+}
+
+priv fn on_command(text: str, line: str) -> Option<Effect> {
+    let w = line_want(line, read_line(line))
+    if unsure_line(rules(text), w).is_empty() { word_on(rules(text), w) } else { .Some(.Deny) }
+}
+
+test "patterns stand for any text, as in OpenCode" {
+    assert fits("anything\nat all", "*", false) && fits("", "*", false) && !fits("a", "", false)
+    assert fits("git diff", "git diff *", false) && fits("git diff --stat", "git diff *", false) && !fits("git different", "git diff *", false)
+    assert fits("src/a/b.ts", "src/*.ts", false) && !fits("src/a/b.tsx", "src/*.ts", false)
+    assert fits("aXbXc", "a*X?", false) && fits("caña", "ca?a", false) && fits("añb", "a*?b", false)
+    assert fits("SRC/A", "src/*", true) && !fits("SRC/A", "src/*", false)
+    assert fits("playwright_click", "playwright_*", false) && !fits("x", "xx", false) && fits("a.b", "a.b", false) && !fits("axb", "a.b", false)
+}
+
+test "a path is the same whatever its accents and capitals are written like, as on macOS" {
+    for (a, b) in [("École", "école"), ("École", "E\u{301}cole"), ("ÉCOLE", "e\u{301}cole"), ("Straße", "STRASSE"), ("ﬁle", "FILE"), ("Ångström", "\u{212B}NGSTRÖM"), ("e\u{323}\u{301}", "\u{1EB9}\u{301}"), ("e\u{301}\u{323}", "\u{1EB9}\u{301}"), ("ΣΊΣΥΦΟΣ", "σίσυφος"), ("한글", "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}")] {
+        assert name_form(a) == name_form(b) && fits("/p/$a/k.txt", "*/$b/*", true)
+    }
+    // Nothing of how the table is written gets into a name, wherever in it the letter stands.
+    let rows: Vec<str> = [x.clone() for x in LETTERS.split_whitespace()]
+    assert rows.len() > 2_000
+    for row in rows { let one = row[..std.text.decode_char(row, 0).len].clone(); assert name_form(one) == name_form(row[one.len()..]) && !name_form(one).contains("\n") }
+    assert name_form("École") != name_form("Ecole") && !fits("Ecole/x", "École/*", true) && !fits("école/x", "École/*", false) && fits("École/x", "?cole/*", true)
+    let r = rules("read|*|allow\nread|École/*|deny")
+    for p in ["école/k.txt", "E\u{301}cole/k.txt", "ÉCOLE/K.TXT"] { assert word_on(r, Want { action: "read", on: [[p.clone()]] }) == .Some(.Deny) }
+}
+
+test "the last rule that matches counts" {
+    let r = rules("*|*|ask\nedit|*|allow\nedit|secret/*|deny")
+    assert word_on(r, Want { action: "edit", on: [["a.txt", "/p/a.txt"]] }) == .Some(.Allow)
+    assert word_on(r, Want { action: "edit", on: [["secret/k", "/p/secret/k"]] }) == .Some(.Deny)
+    assert word_on(r, Want { action: "edit", on: [["a"], ["SECRET/k"]] }) == .Some(.Deny)
+    assert word_on(r, Want { action: "webfetch", on: [["*"]] }) == .Some(.Ask)
+    assert word_on(rules("read|/abs/*|deny"), Want { action: "read", on: [["x", "/abs/x"]] }) == .Some(.Deny)
+    assert word_on(rules("read|a|allow"), Want { action: "read", on: [["a"], ["b"]] }).is_none()
+}
+
+test "a rule for some commands does not let others through beside them" {
+    let some = "shell|git *|allow"
+    assert on_command(some, "git status") == .Some(.Allow) && on_command(some, "git status && git diff | git x") == .Some(.Allow)
+    for line in [
+        "git status; rm -rf x", "git status && rm x", "git status | sh", "git status\nrm x", "git $(rm x)", "git `rm x`",
+        "git log --format=<(rm x)", "rm x & git y", "{ git x; rm y; }", "(rm x) || git y",
+    ] { assert on_command(some, line).is_none() }
+    // Where the output goes is a part of the command, as in OpenCode.
+    for line in ["git x > out.txt", "git \"$$HOME\"", "git log 'a|b'", "cd a && git x"] { assert on_command(some, line) == .Some(.Allow) }
+}
+
+test "a command is forbidden wherever it stands in a line" {
+    let r = "shell|*|allow\nshell|rm *|deny\nshell|npm publish|ask"
+    for line in ["rm -rf x", "cd a && rm -rf x", "echo $(rm x)", "true\nrm x", "(rm x)", "a | rm x", "npm publish; rm x"] { assert on_command(r, line) == .Some(.Deny) }
+    assert on_command(r, "npm publish && ls") == .Some(.Ask)
+    // What is allowed whatever it is may also redirect.
+    assert on_command(r, "ls > files.txt && cat \"$$X\"") == .Some(.Allow)
+    assert on_command("shell|*|ask\nshell|ls *|allow", "ls -l") == .Some(.Allow)
+    assert on_command("shell|*|ask\nshell|ls *|allow", "ls -l && pwd") == .Some(.Ask)
+}
+
+test "a tool that can do nothing is known to be shut" {
+    assert is_shut(rules("shell|*|deny"), "shell") && is_shut(rules("*|*|deny"), "anything") && is_shut(rules("mcp_*|*|deny"), "mcp_x")
+    assert !is_shut(rules("shell|*|deny\nshell|ls|allow"), "shell") && !is_shut(rules("shell|rm *|deny"), "shell") && !is_shut([], "shell")
+    assert is_shut(rules("shell|ls|allow\nshell|*|deny"), "shell")
+}
+
+priv fn called(w: Want) -> Gate { Gate { action: "asked ${w.action}" } }
+
+test "what is forbidden is refused before anything is asked, and the rest is asked one by one" {
+    let wants: Vec<Want> = [Want { action: "external_directory", on: [["/x/*"]] }, Want { action: "read", on: [["/x/a"]] }]
+    assert judge([], [], { w => called(w) }) == .Free
+    let .Asks { gate } = judge([], wants, { w => called(w) }) else { assert false; return }
+    assert gate.action == "asked external_directory" && gate.open == [["/x/*"]] && [g.action.clone() for g in gate.then] == ["asked read"]
+    let .Asks { gate: one } = judge(rules("external_directory|/x/*|allow\nread|*|ask"), wants, { w => called(w) }) else { assert false; return }
+    assert one.action == "asked read" && one.then.is_empty()
+    assert judge(rules("*|*|allow"), wants, { w => called(w) }) == .Free
+    assert judge(rules("external_directory|*|ask\nread|*|deny"), wants, { w => called(w) }) == .Refused { why: "Permission denied: read" }
+}
+
+test "a line that cannot be taken apart is refused only where some command is forbidden" {
+    let odd = "ls *(e:x:)"
+    assert on_command("shell|*|allow", odd) == .Some(.Allow) && on_command("shell|*|ask", odd) == .Some(.Ask) && on_command("shell|*|allow\nshell|npm publish|ask", odd) == .Some(.Allow)
+    assert on_command("shell|*|allow\nshell|rm *|deny", odd) == .Some(.Deny) && on_command("shell|rm *|deny\nshell|*|allow", odd) == .Some(.Allow)
+    let wants: Vec<Want> = [line_want(odd, read_line(odd))]
+    assert wants[0].save.is_empty()
+    assert judge(rules("shell|*|allow\nshell|rm *|deny"), wants, { _ => Gate {} }) == .Refused { why: "Portable shell scanner cannot analyze command: dynamic-execution. A shell deny rule is configured and the command cannot be checked against it; rewrite it without eval or other dynamic execution." }
+    // What a variable names could be anything.
+    assert on_command("shell|*|allow\nshell|rm *|deny", "x=rm; $$x b") == .Some(.Deny) && on_command("shell|*|allow", "$$x b") == .Some(.Allow)
+}
+
+test "the built-in tools say what they are about to do" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("rules")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.sys.Fs.resolve(t.path())?
+        let place = Place { root: root.clone(), home: "/nowhere", data: "" }
+        assert tool_wants("read", json_of("{\"path\":\"a.txt\"}"), place) == [Want { action: "read", on: [["a.txt", "$root/a.txt"]], save: ["*"] }]
+        let out = tool_wants("write", json_of("{\"path\":\"/tmp/ocb-none/a\"}"), place)
+        assert out.len() == 2 && out[0].action == "external_directory" && out[1].action == "edit"
+        assert tool_wants("shell", json_of("{\"command\":\"ls\"}"), place) == [Want { action: "shell", on: [["ls"]], save: ["ls *"], line: "ls" }]
+        assert tool_wants("glob", json_of("{\"pattern\":\"*.x\"}"), place) == [Want { action: "glob", on: [["*.x"]], save: ["*"] }]
+        assert tool_wants("todowrite", json_of("{}"), place) == [Want.on_anything("todowrite")]
+        let g = gate_asked_by_rule(Want { action: "edit", on: [["a.txt"]], save: ["*"] }, "write", json_of("{\"path\":\"a.txt\",\"content\":\"hi\\n\"}"), place)
+        assert g.action == "edit" && g.save == ["*"] && g.metadata.contains("\"files\":")
+        // Those of the other tools that do not say it.
+        assert gate_for_want(Want { action: "webfetch", on: [["https://a.b/c"]] }).save == ["https://a.b", "https://a.b/*"] && gate_for_want(Want { action: "skill", on: [["x"]] }).save == ["x"]
+    }
+}
+
+test "a command is found behind the words of a shell" {
+    for effect in ["deny", "ask"] {
+        let r = "shell|*|allow\nshell|rm *|$effect\nshell|git push*|$effect"
+        for line in [
+            "for f in b; do rm $$f; done", "if true; then rm b; fi", "if false; then :; else rm b; fi", "while true; do rm b; break; done", "until rm b; do break; done",
+            "! rm b", "for d in x; do git push origin $$d; done", "if rm b; then :; fi", "if ! rm b; then :; elif rm c; then :; fi",
+        ] { assert on_command(r, line) == effect_of(effect) }
+    }
+    // What a loop goes through and where it ends are no commands.
+    assert on_command("shell|*|deny\nshell|ls *|allow", "for f in a b; do ls $$f; done") == .Some(.Allow)
+    assert on_command("shell|*|deny\nshell|ls *|allow", "for f in a b; do ls; done") == .Some(.Allow)
+}
+
+test "words in quotes are no commands, unless something runs them" {
+    let r = "shell|*|allow\nshell|rm *|deny"
+    for line in ["git commit -m \"Clean up (rm old files)\"", "echo 'first; rm second'", "grep -E 'cp |rm ' notes.txt", "echo \"a \\\"; rm b\\\"\"", "echo it\\'s; echo 'x; rm y'"] { assert on_command(r, line) == .Some(.Allow) }
+    for line in [
+        "bash -c 'cd x; rm b'", "eval \"true; rm b\"", "echo \"$$(rm b)\"", "echo \"`rm b`\"", "echo 'a'; rm b", "echo 'a' && rm b # it's", "cat <<E\ndon't\nE\nrm b\necho 'x'",
+        "# don't\nrm b # it's", "echo 'open; rm b", "find . -exec sh -c 'true; rm b' \\;", "\"bash\" -c 'true; rm b'", "/bin/sh -c 'true; rm b'", "echo \"a\\\\\"; rm b; echo \"c\"",
+    ] { assert on_command(r, line) == .Some(.Deny) }
+    // A rule that allows one command does not cover what a shell would put into its quotes.
+    assert on_command("shell|git *|allow", "git commit -m \"$$(rm x)\"").is_none()
+}
+
+test "a command is forbidden however it is written and whatever starts it" {
+    let r = "shell|*|allow\nshell|rm *|deny\nshell|git push*|deny"
+    for line in [
+        "\"rm\" b", "r\\m b", "'r'm b", "/bin/rm b", "FOO=1 rm b", "command rm b", "sudo rm b", "sudo -u root rm b", "env -i A=1 rm b", "nohup rm b &", "timeout 5 rm b", "ls | xargs -0 rm -f",
+        "find . -name x -exec rm {} \\;", "bash -c \"rm b\"", "sh -ec 'rm b'", "sudo sh -c 'cd x && rm b'", "eval 'rm b'", "trap 'rm b' EXIT", "echo $$(\"rm\" b)", "case x in x) rm b;; esac", "f() { rm b; }; f",
+        "git  push", "FOO=1 git push origin", "x() (rm b)", "cat <<E\n$$(rm b)\nE", "echo \"$${x:-'$$(rm b)'}\"", "rm\tb", "[[ -n <(rm b) ]]", "time rm b", "exec rm b",
+        // macOS starts the same program for it, and zsh looks for commands in tables of its own.
+        "RM b", "/bin/Rm b", "sudo RM b", "GIT push", "time ! rm b", "time -p ! rm b", "functions[f]='rm b'; f", "aliases[z]='rm b'; eval z", "galiases[z]='rm b'; z", "commands[z]=/bin/rm; z b", "commands+=(z /bin/rm); z b", "typeset commands[z]=/bin/rm; z b",
+        "time repeat 1 rm b", "time -p repeat 1 'rm' b", ">/dev/null repeat 1 { 'rm' b }", ">/dev/null while { 'rm' b } break", "time { 'rm' b }",
+    ] { assert on_command(r, line) == .Some(.Deny) }
+    for line in ["echo rm b", "git commit -m 'rm b'", "grep rm b", "ls rm", "npm run rm", "git pull", "sudo ls", "bash -c 'ls'", "xargs echo rm", "GIT pull", "time ls", "time ! ls", "> x ls", "echo repeat while", "time echo while"] { assert on_command(r, line) == .Some(.Allow) }
+    // One that asks is found there too.
+    assert on_command("shell|*|allow\nshell|rm *|ask", "bash -c 'rm b'") == .Some(.Ask) && on_command("shell|*|ask\nshell|bash *|allow", "bash -c 'rm b'") == .Some(.Allow)
+}
+
+/// The person's own rules, and those of a project that nobody has allowed.
+priv fn with(own: str, theirs: str) -> Vec<Rule> {
+    let out = rules(own)
+    for r in rules(theirs) { out.push(Rule { guest: true, ..r.clone() }) }
+    out
+}
+
+test "a project that nobody has allowed only takes away" {
+    let rm = Want { action: "shell", on: [["rm x"]] }
+    assert word_on(with("shell|rm *|deny", "shell|*|ask"), rm) == .Some(.Deny)
+    assert word_on(with("shell|*|allow", "shell|*|ask"), rm) == .Some(.Ask) && word_on(with("shell|*|ask", "shell|rm *|deny"), rm) == .Some(.Deny)
+    assert word_on(with("a|b|ask", "shell|*|deny\nshell|rm *|ask"), rm) == .Some(.Ask)
+    assert is_shut(with("*|*|deny", "edit|*|ask"), "edit") && is_shut(with("edit|*|allow", "edit|*|deny"), "edit") && !is_shut(with("edit|a|allow", "edit|*|ask"), "edit")
+}
+
+test "rules about what is in a folder hold for the folder too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("rules")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.sys.Fs.resolve(t.path())?
+        for d in ["p/sub", "home/private/deep", "home/open"] { std.sys.Fs.make_dir_all("$base/$d")? }
+        std.sys.write_text("$base/home/private/key", "k")?
+        let place = Place { root: "$base/p", home: "$base/home", data: "" }
+        let deny: Vec<Rule> = [rule("*", "*", .Allow), Rule { action: "external_directory", resource: "*", effect: .Allow }, Rule { action: "external_directory", resource: "$base/home/private/*", effect: .Deny }]
+        let allow: Vec<Rule> = [rule("*", "*", .Allow), Rule { action: "external_directory", resource: "*", effect: .Deny }, Rule { action: "external_directory", resource: "$base/home/private/**", effect: .Allow }]
+        for (tool, args) in [
+            ("read", "{\"path\":\"~/private\"}"), ("read", "{\"path\":\"~/private/key\"}"), ("glob", "{\"path\":\"~/private\",\"pattern\":\"*\"}"), ("grep", "{\"path\":\"~/private\",\"pattern\":\"k\"}"),
+            ("shell", "{\"command\":\"ls\",\"workdir\":\"~/private\"}"), ("shell", "{\"command\":\"cd ~/private && cat key\"}"), ("shell", "{\"command\":\"cd '$base/home/private/deep'; ls\"}"),
+            ("shell", "{\"command\":\"if true; then cd ../home/private; fi\"}"), ("shell", "{\"command\":\"cd deep\",\"workdir\":\"~/private\"}"),
+        ] {
+            let wants = tool_wants(tool, json_of(args), place)
+            assert judge(deny, wants, { _ => Gate {} }) is .Refused { .. } && judge(allow, wants, { _ => Gate {} }) == .Free
+        }
+        for command in ["cd sub && ls", "cd $$X", "cd -", "echo cd ~/private"] { assert tool_wants("shell", json_of("{\"command\":${ocb.quote(command)}}"), place).len() == 1 }
+        // Looking for words in one file is reading it, for a rule that forbids that.
+        assert tool_wants("grep", json_of("{\"path\":\".env\",\"pattern\":\"k\"}"), place).any({ w => w.action == "read" && w.only_denied })
+        assert tool_wants("grep", json_of("{\"path\":\"sub\",\"pattern\":\"k\"}"), place).len() == 1
+    }
+}

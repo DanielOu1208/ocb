@@ -1,0 +1,104 @@
+namespace engine
+
+// `testdata/levels.json` has models as OpenCode's catalogue has them, and what OpenCode 2.6.6 was seen to send for each
+// of their thinking levels.
+
+priv fn wire_of(provider: str) -> Wire { match provider { "anthropic" => .Anthropic, "openai" | "meta" | "xai" => .Responses, _ => .OpenAi } }
+
+priv fn catalogued(provider: str, id: str, entry: std.json.Value) -> Vec<ModelInfo> {
+    let doc = std.json.Doc.parse(entry.encode()) ?? std.json.Doc.new()
+    with_modes(id, doc.root(), Provider { id: provider.clone(), name: "", base: "https://p.example/v1", wire: wire_of(provider), env: [] })
+}
+
+/// What a request holds beside the words, the tools and what is said of the conversation.
+priv fn plain_body(p: Provider, info: ModelInfo) -> std.json.Value {
+    let call = ModelCall { model: info.id.clone(), system: "", turns: [Turn { who: .User, blocks: [.Text { text: "hi" }] }], tools: [ToolSpec { name: "t", about: "", schema: "{}" }], max_output: std.num.min(info.output, 256_000), session: "ses_1" }
+    let text = match p.wire { .OpenAi => openai_body(p, call).out.into_str_lossy(), .Anthropic => anthropic_body(p, call).out.into_str_lossy(), .Responses => responses_text_of(p, call) }
+    let out = std.json.object()
+    let v = parsed(text)
+    for k in fields_of(v) { if !(k is "messages" | "input" | "system" | "tools" | "stream" | "prompt_cache_key") && v.get_view(k) is .Some(x) { out.push(k, x) } }
+    out.finish()
+}
+
+priv fn sorted(v: std.json.Value) -> str {
+    if !v.is_object() { return v.encode() }
+    let keys = fields_of(v)
+    keys.sort()
+    "{${std.text.join(["$k:${sorted(if v.get_view(k) is .Some(x) { x.to_owned() } else { std.json.Value.Null })}" for k in keys], ",")}}"
+}
+
+test "every thinking level asks for what OpenCode was seen to ask for, over all three APIs" {
+    provide { std.sys.Host } {
+        let all = parsed(std.sys.Fs.read_text("testdata/levels.json")?)
+        let bodies: u64 = 0
+        for i in 0..all.len() {
+            let row = all.at(i)?
+            let (provider, id) = (ocb.text_at(row, "provider"), ocb.text_at(row, "model"))
+            let list = catalogued(provider, ocb.text_at(row, "entry_id"), row.get("entry")?)
+            let info = ModelInfo { id: "", provider: "", name: "" }
+            for m in list { if m.id == id { info = m.clone() } }
+            assert info.name == ocb.text_at(row, "name")
+            assert ["$id ${v.id}" for v in info.variants] == ["$id $v" for v in ocb.texts_at(row, "levels")]
+            // Input, output, cached and written, in dollars for a million tokens.
+            let x = info.prices[0]
+            assert "$id ${std.text.join([ocb.money_json(n * 1_000_000) for n in [x.input, x.output, x.read, x.write]], "/")}" == "$id ${ocb.text_at(row, "price")}"
+            let .Some(asks) = row.get_view("asks") else { continue }
+            let p = Provider { id: provider.clone(), name: "", base: "https://p.example/v1", wire: wire_of(provider), env: [], key: "k" }
+            for level in fields_of(asks) {
+                let q = p.fitted(info, if level == "default" { "" } else { level })
+                assert "$id $level ${sorted(plain_body(q, info))}" == "$id $level ${sorted(asks.get(level)?)}"
+                bodies += 1
+            }
+        }
+        assert bodies > 100
+    }
+}
+
+priv fn ids(list: Vec<Variant>) -> str { std.text.join([v.id.clone() for v in list], " ") }
+priv fn older(json: str) -> Controls { controls_in((std.json.Doc.parse(json) ?? std.json.Doc.new()).root()) }
+
+test "the older form of the catalogue says the same" {
+    let c = older(r#"{"reasoning":true,"reasoning_options":[{"type":"toggle"},{"type":"effort","values":["low",null,"high","default"]},{"type":"budget_tokens","min":128,"max":9000}]}"#)
+    assert c == Controls { toggle: true, efforts: .Some(["low", "high"]), budget: true, least: 128, most: 9_000 }
+    assert older(r#"{"reasoning":false,"reasoning_options":[{"type":"toggle"}]}"#) == Controls {} && older(r#"{"reasoning":true}"#) == Controls {}
+    assert ids(levels_of("openrouter", .OpenAi, "a/b", 0, c)) == "none low high"
+    assert ids(levels_of("some-host", .OpenAi, "b", 0, Controls { toggle: true })) == ""
+    // Of a budget there are half and all, below what the API and the model allow.
+    let b = levels_of("anthropic", .Anthropic, "claude-haiku-4-5-20251001", 64_000, Controls { budget: true, least: 1_024 })
+    assert b == [Variant { id: "high", body: r#"{"thinking":{"type":"enabled","budget_tokens":16000}}"# }, Variant { id: "max", body: r#"{"thinking":{"type":"enabled","budget_tokens":31999}}"# }]
+    assert ids(levels_of("anthropic", .Anthropic, "claude-haiku-4-5", 1, Controls { budget: true })) == ""
+}
+
+test "makers with words of their own" {
+    let usual = Controls.usual()
+    assert ids(levels_of("team", .OpenAi, "x", 0, usual)) == "low medium high" && ids(levels_of("", .Responses, "x", 0, usual)) == "none minimal low medium high xhigh"
+    assert ids(levels_of("zai", .OpenAi, "glm-4.7", 0, usual)) == "none thinking" && ids(levels_of("zai", .OpenAi, "glm-5.2", 0, usual)) == "high max" && ids(levels_of("zai", .OpenAi, "glm-5.3", 0, usual)) == "low high max"
+    assert ids(levels_of("moonshotai", .OpenAi, "kimi-k2-thinking", 0, usual)) == "" && ids(levels_of("moonshotai", .OpenAi, "kimi-k2.6", 0, usual)) == "none thinking"
+    assert level_body("alibaba", .OpenAi, "qwen3", 0, "none") == .Some("{\"enable_thinking\":false}") && level_body("nvidia", .OpenAi, "z", 0, "low") == .Some("{\"reasoning_effort\":\"low\"}")
+    assert ids(levels_of("nvidia", .OpenAi, "deepseek-v4", 0, usual)) == "none high max" && ids(levels_of("nvidia", .OpenAi, "glm-5", 0, usual)) == "none thinking"
+    // Fable thinks always, and the four of 4.6 have no `xhigh`.
+    assert ids(levels_of("anthropic", .Anthropic, "claude-fable-5", 9_999, Controls { toggle: true, efforts: .Some(["none", "low"]) })) == "low"
+    assert ids(levels_of("x", .Anthropic, "anthropic/claude-sonnet-4.6", 9_999, usual)) == "low medium high max"
+    assert level_body("anthropic", .Anthropic, "claude-opus-4-5", 64_000, "low") == .Some(r#"{"thinking":{"type":"enabled","budget_tokens":16000},"output_config":{"effort":"low"}}"#)
+}
+
+test "which of Anthropic's models a name stands for" {
+    assert Claude.of("claude-opus-5-5") == Claude { family: "opus", major: 5, minor: 5 } && Claude.of("us.anthropic.claude-sonnet-4-20250514-v1") == Claude { family: "sonnet", major: 4 }
+    assert Claude.of("claude-3-7-sonnet-20250219") == Claude { family: "sonnet", major: 3, minor: 7 } && Claude.of("claude-3-opus") == Claude { family: "opus", major: 3 }
+    assert Claude.of("gpt-5") == Claude {} && Claude.of("claude-haiku-4.5").minor == 5 && Claude.of("claude-haiku-5-5").at_least(5, 1) && !Claude.of("claude-opus-5").at_least(5, 1)
+}
+
+test "levels of the settings go over those that a model has" {
+    let p = provider_by_id(with_given(r#"{"team": {"package": "@ai-sdk/openai-compatible", "settings": {"baseURL": "https://t.example/v1", "apiKey": "made-up"}, "models": {
+        "a": {}, "b": {"variants": {"deep": {"reasoningEffort": "high", "disabled": false}, "low": {"top_k": 4}}},
+        "c": {"variants": [{"id": "x", "settings": {"reasoningEffort": "xhigh"}, "body": {"seed": 1}}], "capabilities": {"reasoning": {"supported": true, "effort": ["low", "max"]}}}, "d": {"capabilities": {"reasoning": {"supported": false}}}
+    }}}"#, std.sys.EnvMap.empty()), "team")
+    let list = with_own_models(p, [ModelInfo { id: "d", provider: "team", name: "D", variants: [Variant { id: "low" }] }])
+    assert [ids(m.variants) for m in list] == ["low medium high", "deep low", "low max x", ""]
+    // What the settings name is taken as it is written.
+    assert !plain_body(p.fitted(list[1], "low"), list[1]).encode().contains("reasoning_effort") && plain_body(p.fitted(list[1], "low"), list[1]).encode().contains(r#""top_k":4"#)
+    assert plain_body(p.fitted(list[1], "deep"), list[1]).encode().contains(r#""reasoning_effort":"high""#)
+    assert plain_body(p.fitted(list[2], "x"), list[2]).encode().contains(r#""reasoning_effort":"xhigh","seed":1"#)
+    // One that the model does not have is not asked for.
+    assert !plain_body(p.fitted(list[0], "max"), list[0]).encode().contains("reasoning")
+}

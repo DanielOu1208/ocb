@@ -1,0 +1,316 @@
+namespace ocb
+
+// What stands in the prompt for something that goes with it: `@src/a.ts`, `@explore`, `[Image 1]`. Each
+// is one piece, as in OpenCode: it has a colour of its own, the caret goes past it in one step, and
+// Backspace takes out all of it, and with it what it stands for.
+
+/// What a chip stands for.
+@derive(Eq, Show)
+pub enum Thing {
+    /// A file or a folder, and which lines of it, as a `file:` address.
+    File { uri: str, name: str }
+    Agent { name: str }
+    Skill { id: str }
+    /// Something pasted, kept under its hash. `path` is where it came from, if that is known.
+    Pasted { hash: str, mime: str, name: str, path: str }
+    /// A long text that was pasted. It takes the place of the chip when the prompt is sent.
+    Text { text: str }
+}
+
+@derive(Eq, Show)
+pub struct Chip { pub at: u64, pub text: str, pub what: Thing }
+
+fn Chip.end(m: Chip) -> u64 { m.at + m.text.len() }
+
+/// The chips of a prompt that is not in the box now: one that is on its way, or that waits in another
+/// session, `of`. The text is somewhere else already, so only what tells it from others is kept here.
+struct Memo { size: u64, hash: u64, of: str, chips: Vec<Chip> }
+
+/// How many such prompts are known at most.
+priv const MEMOS: u64 = 200
+/// How many chips that were taken out can come back with undo.
+priv const GONE: u64 = 64
+
+pub struct Chips {
+    pub list: Vec<Chip> = []
+    gone: Vec<Chip> = []
+    memos: Vec<Memo> = []
+}
+
+/// Moves the chips along with an edit: `cut` bytes at `at` made way for `put` others. Returns those it
+/// went through, which are nothing but words from then on.
+fn shift_chips(mut list: Vec<Chip>, at: u64, cut: u64, put: u64) -> Vec<Chip> {
+    let broken: Vec<Chip> = []
+    for m in mut list {
+        if m.end() <= at { continue }
+        if m.at >= at + cut { m.at = m.at + put - cut } else { broken.push(m.clone()) }
+    }
+    list.retain { m => !broken.any({ b => b.at == m.at && b.text == m.text }) }
+    broken
+}
+
+/// Follows the last edit of the text. What undo brings back counts again.
+fn Chips.follow(mut m: Chips, input: tui.TextInputState, e: tui.InputEdit) {
+    if m.list.is_empty() && m.gone.is_empty() { return }
+    let (at, cut, put) = (e.delta.at, e.delta.deleted_len, e.delta.inserted_len)
+    m.gone.append_move(shift_chips(mut m.list, at, cut, put))
+    let text = input.text()
+    // Whatever happened, a chip is where its words are, or it is none.
+    let b: [u8] = text
+    m.list.retain { c => c.end() <= b.len() && b[c.at..c.end()] == std.bytes.of_str(c.text) }
+    if m.gone.len() > GONE { m.gone = m.gone.slice(m.gone.len() - GONE, m.gone.len()) }
+    if e.kind == .Replace || put == 0 || m.gone.is_empty() { return }
+    let left: Vec<Chip> = []
+    for g in move std.mem.take(mut m.gone) {
+        let i = std.bytes.find(text, at, at + put, g.text)
+        if i == at + put || m.list.any({ x => x.at == i }) { left.push(move g); continue }
+        m.list.push(Chip { at: i, ..g })
+    }
+    m.gone = left
+}
+
+/// Notes the chips of `text`, which leaves the box. `of` is the session it was typed in.
+fn Chips.keep(mut m: Chips, text: str, move chips: Vec<Chip>, of: str) {
+    if chips.is_empty() { return }
+    // Prompts are sent without the space around them.
+    let whole = text.trim()
+    let lead = text.len() - text.trim_start().len()
+    chips.retain { x => x.at >= lead && x.end() <= lead + whole.len() }
+    for x in mut chips { x.at -= lead }
+    chips.sort_by { a, b => a.at.cmp(b.at) }
+    if m.memos.len() >= MEMOS { let _ = std.Vec.remove(mut m.memos, 0) ?? return }
+    m.memos.push(Memo { size: whole.len(), hash: std.hash.xxh64(whole, 0), of: of.clone(), chips })
+}
+
+/// The memo of the text that begins at `at`, the longest and newest one, but first one typed in session `of`.
+priv fn Chips.memo_at(m: Chips, text: str, at: u64, of: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let b: [u8] = text
+    for i in 0..m.memos.len() {
+        let k = m.memos[i]
+        let end = at + k.size
+        if end > text.len() || !k.chips.all({ x => b[at + x.at..].starts_with(x.text) }) { continue }
+        if best is .Some(b) && (m.memos[b].size > k.size || (m.memos[b].size == k.size && m.memos[b].of == of && k.of != of)) { continue }
+        if !text.is_char_boundary(end) || std.hash.xxh64(text[at..end], 0) != k.hash { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+/// The chips of a text that was in the box before, by itself or with others: what could not be sent
+/// comes back before what was typed since, an empty line between them.
+fn Chips.recall(m: Chips, text: str, of: str = "") -> Vec<Chip> {
+    let out: Vec<Chip> = []
+    if m.memos.is_empty() || text.is_empty() { return out }
+    let at = text.len() - text.trim_start().len()
+    while at < text.len() {
+        let .Some(i) = m.memo_at(text, at, of) else { break }
+        for x in m.memos[i].chips { out.push(Chip { at: at + x.at, ..x.clone() }) }
+        at += m.memos[i].size
+        if !text[at..].starts_with("\n\n") { return out }
+        at += 2
+    }
+    // Something in between had no chips. The last part may have.
+    for k in m.memos {
+        let from = text.trim_end().len()
+        if from < at + k.size || !text.is_char_boundary(from - k.size) { continue }
+        from -= k.size
+        if std.hash.xxh64(text[from..from + k.size], 0) != k.hash { continue }
+        for x in k.chips { out.push(Chip { at: from + x.at, ..x.clone() }) }
+        break
+    }
+    out
+}
+
+// --- In a request ---
+
+/// How long a text is as JavaScript counts, which OpenCode's own screens go by.
+fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c >= 0x10000 { 2 } else { 1 } }
+    n
+}
+
+/// `,"files":[…],"agents":[…]` for a prompt with these chips. For an OpenCode server a pasted thing goes
+/// along as it is: `dir` is where it was kept, and `with_pasted` reads it when the request is sent.
+fn chip_fields(chips: Vec<Chip>, text: str, server: bool, dir: str) -> str {
+    let files: Vec<str> = []
+    let agents: Vec<str> = []
+    // The same file twice is one file.
+    let seen: Vec<str> = []
+    for m in chips {
+        let (from, to) = if server { (utf16_len(text[0..m.at]), utf16_len(text[0..m.end()])) } else { (m.at, m.end()) }
+        let mention = "\"mention\":{\"start\":$from,\"end\":$to,\"text\":${quote(m.text)}}"
+        match m.what {
+            .Agent { name } => agents.push("{\"name\":${quote(name)},$mention}"),
+            // `mention_fields` has them, with those that were only typed.
+            .Skill { .. } => {},
+            .File { uri, name } => {
+                if seen.contains(uri) { continue }
+                seen.push(uri.clone())
+                files.push("{\"uri\":${quote(uri)},\"name\":${quote(name)},$mention}")
+            },
+            .Pasted { hash, mime, name, path } => {
+                let id = "$hash $name"
+                if seen.contains(id) { continue }
+                seen.push(id)
+                let uri = if server { "$KEPT$mime:${encoded("$dir/files/$hash")}" } else { "media:$hash" }
+                let source = if path.is_empty() { "" } else { "\"source\":{\"type\":\"uri\",\"uri\":${quote("file://${encoded(path)}")}}," }
+                files.push("{\"uri\":\"$uri\",\"name\":${quote(name)},$source$mention}")
+            },
+            // `mention_fields` has them, with those that were only typed.
+            // It stands in the text by now.
+            .Text { .. } => {},
+        }
+    }
+    let out = if files.is_empty() { "" } else { ",\"files\":[${std.text.join(files, ",")}]" }
+    if !agents.is_empty() { out.push(",\"agents\":[${std.text.join(agents, ",")}]") }
+    out
+}
+
+/// Stands in a request for a pasted file that an OpenCode server is to be sent.
+const KEPT: str = "ocb-kept:"
+
+// --- In the box ---
+
+/// Notes what the last edit did to the chips.
+fn App.follow_edit(mut a: App) {
+    let e = a.input.take_last_edit() ?? return
+    a.follow_caret(e.kind)
+    a.mentions.chips.follow(a.input, e)
+    for l in mut a.mentions.looks {
+        // What is typed at the place of a paste comes behind it.
+        if l.at > e.delta.at && l.at >= e.delta.at + e.delta.deleted_len { l.at = l.at + e.delta.inserted_len - e.delta.deleted_len } else if l.at > e.delta.at { l.at = e.delta.at }
+    }
+}
+
+/// Another text takes the place of the one in the box, which may wait in another session.
+fn App.swap_chips(mut a: App, new: str) {
+    let old = std.mem.take(mut a.mentions.chips.list)
+    if !old.is_empty() { a.mentions.chips.keep(a.input.text(), move old, a.compose.typed_in) }
+    a.mentions.chips.gone.clear()
+    a.compose.typed_in = a.chat.sid.clone()
+    a.mentions.chips.list = a.mentions.chips.recall(new, a.compose.typed_in)
+    a.forget_looks()
+}
+
+/// What is still being read belongs to a prompt that is gone.
+fn App.forget_looks(mut a: App) {
+    a.mentions.looks.clear()
+    a.mentions.sends = false
+}
+
+/// Puts a chip in the place of `from..to`, and a space behind it when there is none.
+fn App.put_chip(mut a: App, from: u64, to: u64, label: str, move what: Thing) {
+    let text = a.input.text()
+    a.compose.caret_was = a.input.caret()
+    let gap = if to < text.len() && text.byte(to) == ' ' && !(what is .Text { .. }) { "" } else { " " }
+    if !a.input.replace_range(from, to, "$label$gap") { return }
+    a.follow_edit()
+    a.mentions.chips.list.push(Chip { at: from, text: label.clone(), what })
+    a.after_edit()
+}
+
+/// The chip that ends at `at` or goes on there, and the one that begins there or has begun.
+fn App.chip_before(a: App, at: u64) -> Option<Chip> { a.chip_where { m => m.at < at && at <= m.end() } }
+fn App.chip_after(a: App, at: u64) -> Option<Chip> { a.chip_where { m => m.at <= at && at < m.end() } }
+
+fn App.chip_where(a: App, fits: (Chip) -> bool) -> Option<Chip> {
+    for m in a.mentions.chips.list { if fits(m) { return .Some(m.clone()) } }
+    .None
+}
+
+/// A row on the screen: which part of which stretch of the text it shows.
+@derive(Copy)
+priv struct Shown { from: u64, to: u64, lo: u64, hi: u64 }
+
+/// The rows that `wrapped` made `t` of, which has the caret's row and as many above and below it.
+priv fn shown_rows(input: tui.TextInputState, text: str, room: u64, t: Typed) -> Vec<Shown> {
+    let here = stretch_at(text, input.caret(), room)
+    let (row, _) = row_and_col(here, text, input.caret(), room)
+    let out: Vec<Shown> = []
+    let up: Option<Stretch> = .Some(here.clone())
+    let i = row + 1
+    while out.len() <= t.row && up is .Some(s) {
+        while i > 0 && out.len() <= t.row { i -= 1; out.push(Shown { from: s.from, to: s.to, lo: s.rows[i].0, hi: s.rows[i].1 }) }
+        let next = stretch_before(text, s, room)
+        if next is .Some(n) { i = n.rows.len() }
+        up = next
+    }
+    out.reverse()
+    let down: Option<Stretch> = .Some(move here)
+    i = row + 1
+    while out.len() < t.rows && down is .Some(s) {
+        while i < s.rows.len() && out.len() < t.rows { out.push(Shown { from: s.from, to: s.to, lo: s.rows[i].0, hi: s.rows[i].1 }); i += 1 }
+        down = stretch_after(text, s, room)
+        i = 0
+    }
+    out
+}
+
+/// Where a part of the text is in the rows on the screen, as places in `t.text` and lengths.
+priv fn App.shown_part(a: App, room: u64, t: Typed, begin: u64, end: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let text = a.input.text()
+    let b: [u8] = text
+    let off: u64 = 0
+    for r in shown_rows(a.input, text, room, t) {
+        let (from, to) = (std.num.max(begin, r.from), std.num.min(end, r.to))
+        if from < to {
+            // Tabs are four columns wide.
+            let start = from - r.from + 3 * std.bytes.count_byte(b[r.from..from], '\t')
+            let stop = to - r.from + 3 * std.bytes.count_byte(b[r.from..to], '\t')
+            let (lo, hi) = (std.num.max(start, r.lo), std.num.min(stop, r.hi))
+            if lo < hi { out.push((off + lo - r.lo, hi - lo)) }
+        }
+        off += r.hi - r.lo + 1
+    }
+    out
+}
+
+/// Where the chips are in the rows on the screen, each with its place among them.
+fn App.shown_chips(a: App, room: u64, t: Typed) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    for i in 0..a.mentions.chips.list.len() {
+        let m = a.mentions.chips.list[i]
+        for (at, len) in a.shown_part(room, t, m.at, m.end()) { out.push((at, len, i)) }
+    }
+    out
+}
+
+/// Types into a prompt that a request stands in front of. Nothing opens for it there.
+fn App.type_behind(mut a: App, key: tui.KeyEvent) {
+    if key.code == terminal.KEY_BACKSPACE { let _ = a.edit_run("input.backspace") } else if key.code == terminal.KEY_ENTER { let _ = a.edit_run("input.newline") } else { a.type_key(key) }
+    if a.menu.is_inline() { a.menu = .None }
+}
+
+/// The place in the text that is on row `row` of those on the screen, at a column or as near before it as there is.
+fn place_shown(input: tui.TextInputState, room: u64, t: Typed, row: u64, col: u64) -> u64 {
+    let text = input.text()
+    let rows = shown_rows(input, text, room, t)
+    if row >= rows.len() { return text.len() }
+    place_in_row(text, rows[row].from, rows[row].lo, room, col)
+}
+
+/// Gives the chips in the prompt their colours, and what is selected its ground. The box itself has just been drawn.
+fn App.draw_marks(a: App, wide: u64, mut v: tui.View<Msg>) {
+    let room = text_room(wide)
+    let chips = a.shown_chips(room, a.typed)
+    let (from, to) = a.selected() ?? (0, 0)
+    if chips.is_empty() && from == to { return }
+    let marked = if from == to { Vec.new<(u64, u64)>() } else { a.shown_part(room, a.typed, from, to) }
+    // The pieces have to come one after the other, so both are cut where the other begins or ends.
+    let cuts: Vec<u64> = []
+    for (at, len, _) in chips { cuts.push(at); cuts.push(at + len) }
+    for (at, len) in marked { cuts.push(at); cuts.push(at + len) }
+    cuts.sort_by { x, y => x.cmp(y) }
+    for i in 1..cuts.len() {
+        let (lo, hi) = (cuts[i - 1], cuts[i])
+        if lo == hi { continue }
+        let on = marked.any({ m => m.0 <= lo && hi <= m.0 + m.1 })
+        let chip = chips.find_index({ c => c.0 <= lo && hi <= c.0 + c.1 })
+        if !on && chip.is_none() { continue }
+        let ink = if chip is .Some(k) { a.colors.ink(match a.mentions.chips.list[chips[k].2].what { .Agent { .. } | .Skill { .. } => .Accent, _ => .Warn }) } else { a.colors.ink(.Base) }
+        v.input_span(lo.to_u32(), (hi - lo).to_u32(), if on { .{ foreground: a.colors.on_picked, background: a.colors.picked, bold: chip.is_some() } } else { .{ foreground: ink, bold: true } })
+    }
+}

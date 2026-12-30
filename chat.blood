@@ -1,0 +1,1173 @@
+namespace ocb
+
+@derive(Copy, Eq, Show)
+pub enum Status { Writing, Running, Done, Failed }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Text, Thought, Tool }
+
+@derive(Eq, Show)
+pub struct Patch {
+    pub file: str
+    pub patch: str
+    pub added: u64
+    pub removed: u64
+    /// `added`, `modified` or `deleted`, when it is told.
+    pub status: str = ""
+}
+
+/// One piece of an assistant message.
+@derive(Eq, Show)
+pub struct Part {
+    pub kind: Kind
+    /// A tool's call ID, or the ordinal of a text or thought.
+    pub key: str
+    /// Of a call, what `write` puts into a file, until that is a patch.
+    pub text: str = ""
+    pub tool: str = ""
+    pub status: Status = .Done
+    /// The tool's main argument: a path, a command, a pattern.
+    pub subject: str = ""
+    pub detail: str = ""
+    /// What a command printed. Other tools' output is never drawn, and can be whole files.
+    pub output: str = ""
+    pub error: str = ""
+    pub patches: Vec<Patch> = []
+    /// Pictures and files the tool came back with.
+    pub files: Vec<FileNote> = []
+    /// The session a subagent works in, and whether it still does.
+    pub child: str = ""
+    pub at_work: bool = false
+    /// A command's ID, and whether it went on in the background after the call had its answer.
+    pub shell: str = ""
+    pub background: bool = false
+    /// What a command ended with, when it is known.
+    pub exit: Option<u64> = .None
+    /// The list of `todowrite`, or what `question` asked, each with its answer as `status`.
+    pub todos: Vec<Todo> = []
+    /// How long a thought took, or when it began while it is not finished, in milliseconds.
+    pub took: u64 = 0
+    pub began: u64 = 0
+    /// Whether it is a thought whose beginning only the server knows: the session was opened in the middle of it. Its
+    /// text comes once it has ended.
+    pub cut: bool = false
+}
+
+/// An entry of the list that `todowrite` keeps. `status` is `pending`, `in_progress`, `completed` or `cancelled`.
+@derive(Eq, Show)
+pub struct Todo { pub text: str, pub status: str }
+
+/// A file that belongs to a message, as far as the screen shows it. What is in it is never here.
+@derive(Eq, Show)
+pub struct FileNote {
+    pub name: str
+    pub mime: str
+    /// Where it is, unless that would be all of it. With the words that stand for it in the prompt, and their
+    /// places as OpenCode counts them, a message can go back into the prompt.
+    pub uri: str = ""
+    pub mention: str = ""
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+/// Longer addresses have the file itself in them.
+priv const LONGEST_URI: u64 = 4_096
+
+/// The files under `files`, or among the parts of what a tool came back with.
+fn files_of(v: std.json.Value, field: str) -> Vec<FileNote> {
+    let out: Vec<FileNote> = []
+    let .Some(list) = v.get_view(field) else { return out }
+    for i in 0..(if list.is_array() { list.len() } else { 0 }) {
+        let .Some(f) = list.at_view(i) else { continue }
+        if field == "content" && text_at(f, "type") != "file" { continue }
+        let note = FileNote { name: text_at(f, "name"), mime: text_at(f, "mime") }
+        if f.get_view("mention") is .Some(m) { note.mention = text_at(m, "text"); note.start = num_at(m, "start"); note.end = num_at(m, "end") }
+        if note.name.is_empty() { note.name = note.mention.clone() }
+        if f.get_view("uri") is .Some(u) && u.as_str_view() is .Some(uri) && uri.len() <= LONGEST_URI && !uri.starts_with("data:") { note.uri = uri.to_owned() }
+        out.push(note)
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    User
+    Assistant
+    /// Something that is only told: a report, a compaction.
+    Note
+    /// A command the person ran, as its only part.
+    Shell
+    /// A skill that was put in. `text` is its name.
+    Skill
+    /// A summary that stands for what came before it. `text` is the summary.
+    Summary
+}
+
+/// A reply that is waited for again after `error`, at the time `at`.
+@derive(Eq, Show)
+pub struct Retry { pub attempt: u64, pub at: u64, pub error: str }
+
+@derive(Eq, Show)
+pub struct Message {
+    pub id: str
+    pub role: Role
+    pub text: str = ""
+    pub files: Vec<FileNote> = []
+    pub agent: str = ""
+    pub model: str = ""
+    pub parts: Vec<Part> = []
+    pub created: u64 = 0
+    pub completed: u64 = 0
+    pub error: str = ""
+    pub queued: bool = false
+    /// Whether a waiting prompt waits until all the work is done, and not only for the next step.
+    pub later: bool = false
+    /// The thinking level of the model, and what the reply cost, in trillionths of a dollar.
+    pub variant: str = ""
+    pub cost: u64 = 0
+    /// When the first token came, and when the last one had.
+    pub first_token: u64 = 0
+    pub streamed: u64 = 0
+    /// Tokens it was given, how many of them from the cache, those it wrote, and how many of these were thoughts.
+    /// `weighed` is whether it says so at all.
+    pub weighed: bool = false
+    pub given: u64 = 0
+    pub cached: u64 = 0
+    pub written: u64 = 0
+    pub thought: u64 = 0
+    /// Whether the turn goes on after it, because it called something, or nobody knows how it ended.
+    pub goes_on: bool = false
+    /// Whether the server said that the work was over right after this message.
+    pub idle: bool = false
+    /// Whether a note stands there without a sign of its own.
+    pub plain: bool = false
+    pub retry: Option<Retry> = .None
+}
+
+/// Prompts that were taken back: the first of them, and what that did to files. They are gone for good with the
+/// next prompt.
+@derive(Eq, Show)
+pub struct Reverted { pub message: str, pub files: Vec<Patch> }
+
+/// What a session goes on working for by itself. `status` is `active`, `paused` or `complete`.
+@derive(Eq, Show)
+pub struct Goal { pub id: str, pub objective: str, pub status: str, pub reason: str = "", pub rounds: u64 = 0, pub most: u64 = 0 }
+
+@derive(Eq, Show)
+pub struct Ask {
+    pub id: str
+    /// The session that asked: the open one or a subagent's.
+    pub sid: str
+    pub action: str
+    pub resources: Vec<str>
+    /// The patterns "Allow always" would allow from then on.
+    pub save: Vec<str>
+    pub patches: Vec<Patch>
+    /// What a tool of an MCP server or a plugin is given, a line for each argument.
+    pub input: str = ""
+    /// The whole command, or what a subagent is to do.
+    pub about: str = ""
+    /// Whether the person has to answer it even when everything else is accepted.
+    pub required: bool = false
+    /// The call that waits for the answer.
+    pub call: str = ""
+}
+
+pub struct Chat {
+    pub sid: str = ""
+    pub title: str = ""
+    /// The session's directory when it is not the app's.
+    pub dir: str = ""
+    pub messages: Vec<Message> = []
+    /// Requests waiting for a person, from every session here. `owns` tells which to show.
+    pub asks: Vec<Ask> = []
+    pub forms: Vec<Form> = []
+    /// Sessions whose parent is known, as session and parent. The parent is empty when it has none.
+    pub parents: Vec<(str, str)> = []
+    pub running: bool = false
+    /// Tokens in the context window after the last step, and how many came from the cache.
+    pub context: u64 = 0
+    pub cached: u64 = 0
+    pub prompted: u64 = 0
+    pub agent: str = ""
+    pub model: str = ""
+    pub provider: str = ""
+    pub variant: str = ""
+    /// What the session cost so far, without its subagents, in trillionths of a dollar.
+    pub cost: u64 = 0
+    pub archived: bool = false
+    pub revert: Option<Reverted> = .None
+    pub goal: Option<Goal> = .None
+    /// The summary while it is written, and whether one is.
+    pub compacting: bool = false
+    pub summary: str = ""
+    /// Whether the server said which agent and which model the session uses, so old messages must not.
+    pub told_agent: bool = false
+    pub told_model: bool = false
+    /// Whether the agent or the model was chosen here and not sent yet. The next prompt takes them along: what works
+    /// already goes on with those it began with.
+    pub chose_agent: bool = false
+    pub chose_model: bool = false
+    /// Where the page before the first message starts. Empty when there is none.
+    pub older: str = ""
+    /// Whether the server says at all when work was over, and whether it did so right before the first message.
+    pub says_idle: bool = false
+    pub idle_first: bool = false
+    /// Set when only the server knows what the messages look like now.
+    pub stale: bool = false
+    /// Prompts delivered that were never announced, so only the server knows what they say.
+    pub lost: Vec<str> = []
+    /// Events that came while a load was out. They are applied again on top of it.
+    pub missed: Vec<std.json.Value> = []
+    /// Waiting items that are not prompts. They are never shown, so nor is their delivery.
+    pub hidden: Vec<str> = []
+    /// Goes up with every change, so the drawn rows can be reused until then.
+    pub rev: u64 = 0
+    /// Goes up instead of `rev` when all that changed is more text in the part `growing` names.
+    pub grown: u64 = 0
+    /// The first message changed since the rows were last laid out.
+    pub touched: u64 = 0
+    /// What time it is for the server while a reply is waited for again. A tick each second moves it on.
+    pub now_ms: u64 = 0
+}
+
+/// How many messages the server gives at most in one go.
+pub const PAGE_SIZE: u64 = 200
+
+fn Chat.find(c: Chat, id: str) -> Option<u64> {
+    // New events are nearly always about the last messages.
+    let i = c.messages.len()
+    while i > 0 {
+        i -= 1
+        if c.messages[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Where the prompts that still wait for their turn start. The running reply goes before them.
+pub fn Chat.queue_at(c: Chat) -> u64 {
+    let i = c.messages.len()
+    while i > 0 && c.messages[i - 1].queued { i -= 1 }
+    i
+}
+
+/// Where what is shown ends: before the prompts that wait, or before those that were taken back. Those keep their
+/// place in the list, because they come back with `/redo`.
+pub fn Chat.shown_to(c: Chat) -> u64 {
+    let n = c.queue_at()
+    let .Some(r) = c.revert else { return n }
+    let at = c.find(r.message) ?? (c.messages.find_index({ m => m.id >= r.message }) ?? n)
+    std.num.min(at, n)
+}
+
+/// The text or thought at the very end of a running turn, as message and part. Only waiting prompts
+/// come after its rows, so more text can be drawn without laying out anything else.
+pub fn Chat.growing(c: Chat) -> Option<(u64, u64)> {
+    let n = c.queue_at()
+    if !c.running || n == 0 || c.revert.is_some() { return .None }
+    let last = c.messages[n - 1]
+    if last.role != .Assistant || last.completed > 0 || !last.error.is_empty() || last.retry.is_some() || last.parts.is_empty() { return .None }
+    let p = last.parts.len() - 1
+    if last.parts[p].kind == .Tool || last.parts[p].text.trim_start_view().is_empty() { return .None }
+    .Some((n - 1, p))
+}
+
+/// Adds a message before the waiting prompts. Returns where it went.
+fn Chat.add(mut c: Chat, move m: Message) -> u64 {
+    let at = c.queue_at()
+    c.touch(at)
+    c.messages.insert(at, move m) ?? ()
+    at
+}
+
+fn Chat.touch(mut c: Chat, at: u64) { c.touched = std.num.min(c.touched, at) }
+
+/// The assistant message `id`, added when its first event has not arrived.
+fn Chat.assistant(mut c: Chat, id: str) -> u64 {
+    if c.find(id) is .Some(i) {
+        c.touch(i)
+        return i
+    }
+    c.add(Message { id: id.clone(), role: .Assistant, agent: c.agent.clone(), model: c.model.clone() })
+}
+
+/// Climbs from `sid` to the last ancestor known, stopping at the open session.
+pub fn Chat.top_of(c: Chat, sid: str) -> str {
+    let at = sid.clone()
+    // Only a broken server sends a loop. Do not hang on it.
+    for _ in 0..32 {
+        if at == c.sid { break }
+        let up = c.parent_of(at) ?? ""
+        if up.is_empty() { break }
+        at = up
+    }
+    at
+}
+
+pub fn Chat.parent_of(c: Chat, sid: str) -> Option<str> {
+    for p in c.parents { if p.0 == sid { return .Some(p.1.clone()) } }
+    .None
+}
+
+/// What OpenCode's server has for a session when an MCP server asks something: it does not say for whom.
+pub const NO_SESSION: str = "global"
+
+/// Whether `sid` is the open session or a subagent below it.
+pub fn Chat.owns(c: Chat, sid: str) -> bool { !c.sid.is_empty() && (c.top_of(sid) == c.sid || sid == NO_SESSION) }
+
+pub fn Chat.set_parent(mut c: Chat, sid: str, parent: str) {
+    c.parents.retain({ p => p.0 != sid })
+    c.parents.push((sid.clone(), parent.clone()))
+}
+
+fn Chat.part(mut c: Chat, at: u64, kind: Kind, key: str) -> u64 {
+    let n = c.messages[at].parts.len()
+    for i in 0..n {
+        if c.messages[at].parts[i].kind == kind && c.messages[at].parts[i].key == key { return i }
+    }
+    let status: Status = if kind == .Tool { .Writing } else { .Running }
+    // Most replies are one text, and a list starts with room for four parts of 450 bytes.
+    if n == 0 { c.messages[at].parts = Vec.with_capacity<Part>(1) }
+    c.messages[at].parts.push(Part { kind, key: key.clone(), status })
+    n
+}
+
+/// Notes that a reply is over. Nothing is added to its parts any more, so the room for that goes.
+priv fn Chat.end_reply(mut c: Chat, at: u64, at_ms: u64) {
+    c.messages[at].completed = at_ms
+    let parts = std.mem.take(mut c.messages[at].parts)
+    if parts.cap() > parts.len() {
+        let all = Vec.with_capacity<Part>(parts.len())
+        for p in move parts { all.push(move p) }
+        parts = all
+    }
+    c.messages[at].parts = parts
+}
+
+priv fn patches_of(meta: std.json.Value) -> Vec<Patch> {
+    let .Some(files) = meta.get_view("files") else { return [] }
+    let out = Vec.with_capacity<Patch>(files.len())
+    for i in 0..files.len() {
+        if files.at_view(i) is .Some(f) {
+            out.push(Patch {
+                file: text_at(f, "file"),
+                patch: text_at(f, "patch"),
+                added: num_at(f, "additions"),
+                removed: num_at(f, "deletions"),
+                status: text_at(f, "status"),
+            })
+        }
+    }
+    out
+}
+
+/// The texts a tool came back with, each on lines of its own.
+priv fn content_text(v: std.json.Value) -> str {
+    let out: Vec<str> = []
+    if v.get_view("content") is .Some(items) {
+        for i in 0..items.len() {
+            if items.at_view(i) is .Some(item) && item.get_view("text") is .Some(t) { out.push(t.as_str() ?? "") }
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Reads the argument a person would recognise the call by.
+priv fn Part.read_input(mut p: Part, input: std.json.Value) {
+    for key in ["command", "path", "filePath", "pattern", "url", "query", "description", "name", "id"] {
+        let s = text_at(input, key)
+        if !s.is_empty() {
+            p.subject = s
+            break
+        }
+    }
+    if p.tool == "subagent" || p.tool == "task" {
+        p.subject = text_at(input, "description")
+        // A follow-up goes to the agent that is there.
+        p.detail = if text_at(input, "sessionID").is_empty() { text_at(input, "agent") } else { "" }
+    }
+    if p.tool == "todowrite" { p.todos = todos_of(input) }
+    if p.tool == "question" { p.todos = questions_of(input) }
+    if p.tool == "read" { p.detail = lines_read(input) }
+    if p.tool == "write" { p.text = text_at(input, "content") }
+    if !is_known(p.tool) { p.detail = arguments_in_short(input) }
+    if p.tool == "grep" || p.tool == "glob" {
+        let within = text_at(input, "path")
+        if !text_at(input, "pattern").is_empty() { p.subject = text_at(input, "pattern") }
+        p.detail = within
+    }
+}
+
+priv fn Part.read_result(mut p: Part, v: std.json.Value) {
+    if p.tool == "shell" || p.tool == "bash" { p.output = content_text(v) }
+    p.files = files_of(v, "content")
+    if v.get_view("metadata") is .Some(meta) {
+        p.patches = patches_of(meta)
+        p.child = text_at(meta, "sessionID")
+        // Only a command that goes on can still be asked for.
+        p.shell = ""
+        p.read_shell(meta)
+        p.background = text_at(meta, "status") == "running"
+        if meta.get_view("todos").is_some() { p.todos = todos_of(meta) }
+        if meta.get_view("answers") is .Some(list) && p.tool == "question" {
+            for i in 0..p.todos.len() { p.todos[i].status = if list.at_view(i) is .Some(x) && x.is_array() && x.len() > 0 { std.text.join(strings_in(x), ", ") } else { "(no answer)" } }
+        }
+        // How much a search found.
+        for key in ["count", "matches"] { if (p.tool == "glob" || p.tool == "grep") && meta.get_view(key) is .Some(n) { p.exit = n.as_u64() } }
+    }
+}
+
+/// Notes what a call that has ended wrote into a file. OpenCode's server only says that in what it was given.
+priv fn Part.settle_write(mut p: Part) {
+    let text = std.mem.take(mut p.text)
+    if p.tool != "write" || p.status != .Done || !p.patches.is_empty() { return }
+    let whole = text.ends_with("\n")
+    let lines = text.split("\n")
+    // What stands behind the last line break is no line.
+    if whole && lines.len() > 1 { let _ = lines.pop() ?? "" }
+    let patch = "@@ -0,0 +1,${lines.len()} @@\n+${std.text.join(lines, "\n+")}\n${if whole { "" } else { "\\ No newline at end of file\n" }}"
+    p.patches = [Patch { file: p.subject.clone(), patch, added: lines.len(), removed: 0, status: "added" }]
+}
+
+/// Notes which command a call started, and what it ended with.
+priv fn Part.read_shell(mut p: Part, meta: std.json.Value) {
+    let id = text_at(meta, "shellID")
+    if !id.is_empty() { p.shell = id }
+    if meta.get_view("exit") is .Some(n) { p.exit = n.as_u64() }
+}
+
+/// The texts in a list.
+priv fn strings_in(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(x.as_str() ?? "") } }
+    out
+}
+
+/// The tools whose calls have rows of their own kind. All others show their arguments.
+priv const KNOWN: [str; 17] = ["shell", "bash", "glob", "read", "grep", "webfetch", "websearch", "write", "edit", "subagent", "task", "patch", "apply_patch", "todowrite", "question", "skill", "report"]
+fn is_known(tool: str) -> bool { for k in KNOWN { if k == tool { return true } }; false }
+
+priv fn questions_of(v: std.json.Value) -> Vec<Todo> {
+    let .Some(list) = v.get_view("questions") else { return [] }
+    let out: Vec<Todo> = []
+    for i in 0..(if list.is_array() { list.len() } else { 0 }) { if list.at_view(i) is .Some(q) { out.push(Todo { text: text_at(q, "question"), status: "" }) } }
+    out
+}
+
+/// Which lines of a file a call reads, such as `:10-29`, or nothing for all of them.
+priv fn lines_read(v: std.json.Value) -> str {
+    let (from, most) = (num_at(v, "offset"), num_at(v, "limit"))
+    if from == 0 && most == 0 { return "" }
+    let first = std.num.max(from, 1)
+    ":$first-${if most > 0 { "${first + most - 1}" } else { "" }}"
+}
+
+/// The arguments of a call that are short by nature, such as `[city=Rome, days=3]`.
+priv fn arguments_in_short(v: std.json.Value) -> str {
+    let .Object { keys, values } = v else { return "" }
+    let said = ["${keys[i]}=${values[i].as_str() ?? values[i].encode()}" for i in 0..keys.len() if !values[i].is_object() && !values[i].is_array() && !values[i].is_null()]
+    if said.is_empty() { "" } else { fit(tidy("[${std.text.join(said, ", ")}]"), 400) }
+}
+
+priv fn todos_of(v: std.json.Value) -> Vec<Todo> {
+    let .Some(list) = v.get_view("todos") else { return [] }
+    let out: Vec<Todo> = []
+    for i in 0..(if list.is_array() { list.len() } else { 0 }) { if list.at_view(i) is .Some(t) { out.push(Todo { text: text_at(t, "content"), status: text_at(t, "status") }) } }
+    out
+}
+
+/// A command that the person ran: `shell` in an event, or the message that is kept of it.
+priv fn command_part(id: str, v: std.json.Value) -> Part {
+    let output = if v.get_view("output") is .Some(o) { text_at(o, "output") } else { "" }
+    let p = Part { kind: .Tool, key: id.clone(), tool: "shell", shell: id.clone(), subject: text_at(v, "command"), output, status: if text_at(v, "status") == "running" { .Running } else { .Done } }
+    p.read_shell(v)
+    p.error = match text_at(v, "status") {
+        "killed" => "Command cancelled",
+        "timeout" => "Command timed out",
+        _ => if p.exit is .Some(n) && n != 0 { "Command exited with code $n" } else { "" },
+    }
+    p
+}
+
+/// What a revert took back, from `{messageID, files}`.
+priv fn reverted_of(v: std.json.Value) -> Option<Reverted> {
+    let message = text_at(v, "messageID")
+    if message.is_empty() { .None } else { .Some(Reverted { message, files: patches_of(v) }) }
+}
+
+priv fn goal_of(v: std.json.Value) -> Option<Goal> {
+    if text_at(v, "objective").is_empty() { return .None }
+    .Some(Goal { id: text_at(v, "id"), objective: text_at(v, "objective"), status: text_at(v, "status"), reason: text_at(v, "reason"), rounds: num_at(v, "rounds"), most: num_at(v, "maxRounds") })
+}
+
+/// Takes in what the server says of the open session, beside its messages.
+pub fn Chat.read_info(mut c: Chat, d: std.json.Value) {
+    c.cost = money_at(d, "cost")
+    c.archived = if d.get_view("time") is .Some(t) { num_at(t, "archived") > 0 } else { false }
+    c.revert = if d.get_view("revert") is .Some(r) { reverted_of(r) } else { .None }
+    c.goal = if d.get_view("goal") is .Some(g) { goal_of(g) } else { .None }
+    if d.get_view("model") is .Some(m) && !c.chose_model { c.variant = variant_at(m) }
+    c.weigh_up()
+}
+
+priv fn error_of(v: std.json.Value) -> str {
+    if v.get_view("error") is .Some(e) {
+        let m = text_at(e, "message")
+        if m.is_empty() { text_at(e, "type") } else { m }
+    } else { "" }
+}
+
+/// The thinking level that goes with a model, or nothing for its usual one.
+pub fn variant_at(model: std.json.Value) -> str { let v = text_at(model, "variant"); if v == "default" { "" } else { v } }
+
+fn Chat.read_model(mut c: Chat, v: std.json.Value) {
+    if c.chose_model { return }
+    if v.get_view("model") is .Some(m) {
+        c.model = text_at(m, "id")
+        c.provider = text_at(m, "providerID")
+        c.variant = variant_at(m)
+    }
+}
+
+/// Whether a turn goes on after a reply that ended like that.
+priv fn is_open_end(finish: str) -> bool { finish is "tool-calls" | "unknown" }
+
+/// Whether a reply ended its turn: with an answer, or with an error.
+fn Message.ends_turn(m: Message) -> bool { m.role == .Assistant && (!m.error.is_empty() || (m.completed > 0 && !m.goes_on)) }
+
+/// Notes that the work was over after the last message.
+priv fn Chat.rest(mut c: Chat) {
+    let n = c.queue_at()
+    if n > 0 { c.messages[n - 1].idle = true }
+    // All turns were counted without that until now.
+    if !c.says_idle { c.says_idle = true; c.touched = 0 }
+}
+
+/// Notes what a reply was given and what it wrote.
+priv fn Message.weigh(mut m: Message, v: std.json.Value) {
+    let .Some(t) = v.get_view("tokens") else { return }
+    m.thought = num_at(t, "reasoning")
+    m.written = num_at(t, "output") + m.thought
+    let (read, write): (u64, u64) = if t.get_view("cache") is .Some(k) { (num_at(k, "read"), num_at(k, "write")) } else { (0, 0) }
+    m.given = num_at(t, "input") + read + write
+    m.cached = read
+    m.weighed = true
+}
+
+/// Notes how full the context window is: what the last reply that counts was given and wrote. None does after a summary
+/// until the next reply, and none that was taken back.
+fn Chat.weigh_up(mut c: Chat) {
+    c.context = 0
+    c.cached = 0
+    c.prompted = 0
+    let i = c.shown_to()
+    while i > 0 {
+        i -= 1
+        let m = c.messages[i]
+        if m.role == .Summary && m.completed > 0 && m.error.is_empty() { return }
+        if m.role != .Assistant || !m.weighed { continue }
+        c.context = m.given + m.written
+        c.cached = m.cached
+        c.prompted = m.given
+        return
+    }
+}
+
+pub fn ask_of(d: std.json.Value) -> Ask {
+    let patches = if d.get_view("metadata") is .Some(m) { patches_of(m) } else { [] }
+    let input = if d.get_view("metadata") is .Some(m) && m.get_view("input") is .Some(i) { arguments_of(i) } else { "" }
+    Ask {
+        id: text_at(d, "id"), sid: text_at(d, "sessionID"), action: text_at(d, "action"),
+        resources: texts_at(d, "resources"), save: texts_at(d, "save"), patches, input,
+        about: if d.get_view("metadata") is .Some(m) { "${text_at(m, "command")}${if m.get_view("input") is .Some(i) { text_at(i, "description") } else { "" }}" } else { "" },
+        required: if d.get_view("metadata") is .Some(m) { flag_at(m, "required") } else { false },
+        call: if d.get_view("source") is .Some(s) { text_at(s, "id") } else { "" },
+    }
+}
+
+/// The arguments of a call, as a person reads them. Each line of one after its first starts with a mark, as
+/// in a command, so that it cannot pass for another argument.
+priv fn arguments_of(v: std.json.Value) -> str {
+    let .Object { keys, values } = v else { return "" }
+    std.text.join(["${keys.get(i).replace("\n", " ⏎ ")}: ${(values.get(i).as_str() ?? values.get(i).encode()).replace("\n", "\n> ")}" for i in 0..keys.len()], "\n")
+}
+
+/// Applies an event about requests, which may come from any session. Returns whether the open chat
+/// shows it, or `.None` when the event is about something else.
+fn Chat.apply_request(mut c: Chat, kind: str, d: std.json.Value) -> Option<bool> {
+    let from = text_at(d, "sessionID")
+    match kind {
+        "session.created" => {
+            c.set_parent(from, text_at(d, "parentID"))
+            .Some(false)
+        },
+        "permission.asked" => {
+            let ask = ask_of(d)
+            if c.asks.any({ a => a.id == ask.id }) { return .Some(false) }
+            c.asks.push(move ask)
+            .Some(c.owns(from))
+        },
+        "permission.replied" => {
+            let gone = text_at(d, "requestID")
+            c.asks.retain({ a => a.id != gone })
+            .Some(c.owns(from))
+        },
+        "form.created" => {
+            let .Some(f) = d.get_view("form") else { return .Some(false) }
+            let form = form_of(f)
+            if c.forms.any({ x => x.id == form.id }) { return .Some(false) }
+            let shown = c.owns(form.sid)
+            c.forms.push(move form)
+            .Some(shown)
+        },
+        "form.replied" | "form.cancelled" => {
+            let gone = text_at(d, "id")
+            c.forms.retain({ f => f.id != gone })
+            .Some(c.owns(from))
+        },
+        "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted" | "session.idle" => {
+            // A stopped subagent takes its requests along without a word about them.
+            if from == c.sid || c.asks.is_empty() { return .None }
+            c.asks.retain({ a => a.sid != from })
+            .Some(c.owns(from))
+        },
+        _ => .None,
+    }
+}
+
+/// Whether the messages here are known to be wrong or incomplete.
+pub fn Chat.outdated(c: Chat) -> bool { c.stale || c.lost.any({ id => c.find(id).is_none() }) }
+
+/// Whether an event says the stored messages were rewritten, so they must be read again.
+priv fn rewrites(kind: str) -> bool {
+    match kind {
+        "session.compaction.started" | "session.compaction.ended" | "session.compaction.failed" | "session.revert.committed" => true,
+        _ => false,
+    }
+}
+
+/// Keeps an event that came while a load was out. Text pieces are left out: applying those twice
+/// would double them, and the end of each text brings all of it.
+pub fn Chat.keep(mut c: Chat, ev: std.json.Value) {
+    let kind = text_at(ev, "type")
+    if kind.ends_with(".delta") || kind == "session.shell.ended" || rewrites(kind) { return }
+    let .Some(d) = ev.get_view("data") else { return }
+    if text_at(d, "sessionID") == c.sid || kind.starts_with("permission.") || kind.starts_with("form.") { c.missed.push(ev.clone()) }
+}
+
+/// Applies the kept events of one kind again, after a reply that may be older than they are.
+pub fn Chat.replay(mut c: Chat, about: str) {
+    let kept = std.mem.take(mut c.missed)
+    for ev in kept { if text_at(ev, "type").starts_with(about) { let _ = c.apply(ev) } }
+    c.missed = kept
+}
+
+/// Applies one server event. Events for other sessions change nothing. Returns whether it changed.
+pub fn Chat.apply(mut c: Chat, ev: std.json.Value) -> bool {
+    let .Some(d) = ev.get_view("data") else { return false }
+    let kind = text_at(ev, "type")
+    if c.apply_request(kind, d) is .Some(shown) { return shown }
+    if c.sid.is_empty() || text_at(d, "sessionID") != c.sid { return false }
+    let at_ms = num_at(ev, "created")
+    let id = text_at(d, "assistantMessageID")
+    match kind {
+        "session.text.delta" => { c.grow(id, .Text, d); return true },
+        "session.reasoning.delta" => { c.grow(id, .Thought, d); return true },
+        _ => {},
+    }
+    c.rev += 1
+    if rewrites(kind) {
+        c.stale = true
+        // A revert drops the prompts after its point without naming them.
+        if kind == "session.revert.committed" { c.messages.retain({ m => !m.queued }); c.revert = .None }
+        c.compacting = kind == "session.compaction.started"
+        c.summary = ""
+        // The summary itself comes with the messages.
+        if kind == "session.compaction.ended" { c.context = 0; c.cached = 0; c.prompted = 0 }
+        return true
+    }
+    match kind {
+        "session.inbox.enqueued" => {
+            let key = text_at(d, "inboxID")
+            if c.find(key).is_some() { return false }
+            let .Some(item) = d.get_view("item") else { return false }
+            let .Some(body) = item.get_view("payload") else { return false }
+            if text_at(item, "type") == "synthetic" && !text_at(body, "description").is_empty() {
+                let _ = c.add(report_of(key, body, at_ms))
+                return true
+            }
+            if text_at(item, "type") != "user" {
+                c.hide(key)
+                return false
+            }
+            let m = Message { id: key, role: .User, text: text_at(body, "text"), files: files_of(body, "files"), created: at_ms, queued: c.running, later: text_at(item, "delivery") == "queue" }
+            if m.queued { c.messages.push(move m) } else { let _ = c.add(move m) }
+        },
+        "session.inbox.delivered" => c.deliver(text_at(d, "inboxID"), at_ms),
+        "session.inbox.cancelled" => {
+            if c.find(text_at(d, "inboxID")) is .Some(i) {
+                c.touch(i)
+                let _ = std.Vec.remove(mut c.messages, i) ?? return false
+            }
+        },
+        "session.inbox.delivery.changed" => { if c.find(text_at(d, "inboxID")) is .Some(i) { c.touch(i); c.messages[i].later = text_at(d, "delivery") == "queue" } },
+        "session.revert.staged" => { if d.get_view("revert") is .Some(r) { c.revert = reverted_of(r) }; c.touched = 0; c.weigh_up() },
+        "session.revert.cleared" => { c.revert = .None; c.touched = 0; c.weigh_up() },
+        "session.archived" | "session.unarchived" => { c.archived = kind == "session.archived" },
+        "session.moved" => {
+            // The rows name files from there on.
+            if d.get_view("location") is .Some(l) { c.dir = text_at(l, "directory"); c.touched = 0 }
+            if !c.messages.is_empty() { let _ = c.add(switched(message_id(ev), switch_words(kind, d), at_ms)) }
+        },
+        "session.goal.changed" => { c.goal = if d.get_view("goal") is .Some(g) { goal_of(g) } else { .None } },
+        "session.usage.updated" => { c.cost = money_at(d, "cost") },
+        "session.compaction.delta" => { c.compacting = true; c.summary.push(text_at(d, "text")) },
+        "session.skill.activated" => { let _ = c.add(Message { id: message_id(ev), role: .Skill, text: text_at(d, "name"), created: at_ms }) },
+        "session.shell.started" => {
+            let .Some(s) = d.get_view("shell") else { c.stale = true; return true }
+            if c.shell_at(text_at(s, "id")).is_none() { let _ = c.add(Message { id: message_id(ev), role: .Shell, parts: [command_part(text_at(s, "id"), s)], created: at_ms }) }
+        },
+        "session.shell.ended" => {
+            let id = if d.get_view("shell") is .Some(s) { text_at(s, "id") } else { "" }
+            // Only the server knows of one whose start was missed.
+            let .Some(i) = c.shell_at(id) else { c.stale = true; return true }
+            c.touch(i)
+            c.messages[i].completed = at_ms
+            let p = command_part(id, d.get_view("shell") ?? return true)
+            if d.get_view("output") is .Some(o) { p.output = text_at(o, "output") }
+            c.messages[i].parts = [p]
+        },
+        "session.execution.started" => { c.running = true },
+        "session.execution.succeeded" | "session.idle" => { c.running = false; c.rest() },
+        "session.execution.interrupted" => {
+            c.running = false
+            c.settle("Interrupted")
+            if text_at(d, "reason") != "shutdown" { c.rest() }
+        },
+        "session.execution.failed" => {
+            c.running = false
+            let why = error_of(d)
+            c.settle(why)
+            c.fail_last(why, at_ms)
+            c.rest()
+        },
+        "session.renamed" => { c.title = text_at(d, "title") },
+        "session.agent.selected" | "session.model.selected" => {
+            if kind == "session.model.selected" { c.read_model(d) } else if !c.chose_agent { c.agent = text_at(d, "agent") }
+            let said = switch_words(kind, d)
+            if !said.is_empty() && !c.messages.is_empty() { let _ = c.add(switched(message_id(ev), said, at_ms)) }
+        },
+        "session.step.started" => {
+            c.running = true
+            if !c.chose_agent { c.agent = text_at(d, "agent") }
+            c.read_model(d)
+            let i = c.assistant(id)
+            c.messages[i].agent = text_at(d, "agent")
+            if d.get_view("model") is .Some(m) { c.messages[i].model = text_at(m, "id"); c.messages[i].variant = variant_at(m) }
+            c.messages[i].created = num_at(d, "started")
+            c.messages[i].error = ""
+            c.messages[i].retry = .None
+        },
+        "session.step.first-token" => { let i = c.assistant(id); c.messages[i].first_token = at_ms; c.messages[i].retry = .None },
+        "session.step.streamed" => { let i = c.assistant(id); c.messages[i].streamed = at_ms },
+        "session.step.ended" => {
+            let i = c.assistant(id)
+            c.end_reply(i, at_ms)
+            c.messages[i].goes_on = is_open_end(text_at(d, "finish"))
+            c.miss_cut(i)
+            c.messages[i].cost = money_at(d, "cost")
+            c.messages[i].retry = .None
+            c.messages[i].weigh(d)
+            c.weigh_up()
+        },
+        "session.step.failed" => {
+            let i = c.assistant(id)
+            c.end_reply(i, at_ms)
+            c.messages[i].error = error_of(d)
+            c.miss_cut(i)
+            c.messages[i].cost = money_at(d, "cost")
+            c.messages[i].retry = .None
+            c.messages[i].weigh(d)
+            // Like a stored reply: a step that failed can have filled the context too.
+            c.weigh_up()
+        },
+        "session.retry.scheduled" => {
+            let i = c.assistant(id)
+            c.now_ms = at_ms
+            c.messages[i].retry = .Some(Retry { attempt: num_at(d, "attempt"), at: num_at(d, "at"), error: error_of(d) })
+        },
+        "session.text.started" => { let _ = c.part(c.assistant(id), .Text, "${num_at(d, "ordinal")}") },
+        "session.text.ended" => c.close(id, .Text, d),
+        "session.reasoning.started" => { let m = c.assistant(id); let p = c.part(m, .Thought, "${num_at(d, "ordinal")}"); c.messages[m].parts[p].began = at_ms },
+        "session.reasoning.ended" => {
+            c.close(id, .Thought, d)
+            let m = c.assistant(id)
+            let p = c.part(m, .Thought, "${num_at(d, "ordinal")}")
+            let began = c.messages[m].parts[p].began
+            if began > 0 && at_ms > began { c.messages[m].parts[p].took = at_ms - began }
+            c.messages[m].parts[p].began = 0
+        },
+        "session.tool.input.started" => {
+            let m = c.assistant(id)
+            let p = c.part(m, .Tool, text_at(d, "id"))
+            c.messages[m].parts[p].tool = text_at(d, "name")
+        },
+        "session.tool.called" => {
+            let m = c.assistant(id)
+            let p = c.part(m, .Tool, text_at(d, "id"))
+            c.messages[m].parts[p].status = .Running
+            c.messages[m].parts[p].error = ""
+            if d.get_view("input") is .Some(input) { c.messages[m].parts[p].read_input(input) }
+        },
+        "session.tool.progress" => {
+            let m = c.assistant(id)
+            let p = c.part(m, .Tool, text_at(d, "id"))
+            // One that has ended says more than what was still on its way.
+            if c.messages[m].parts[p].status is .Done | .Failed { return false }
+            let .Some(meta) = d.get_view("metadata") else { return false }
+            c.messages[m].parts[p].read_shell(meta)
+            let output = text_at(meta, "output")
+            if !output.is_empty() { c.messages[m].parts[p].output = output }
+        },
+        "session.tool.success" => {
+            let m = c.assistant(id)
+            let p = c.part(m, .Tool, text_at(d, "id"))
+            c.messages[m].parts[p].status = .Done
+            c.messages[m].parts[p].read_result(d)
+            c.messages[m].parts[p].settle_write()
+        },
+        "session.tool.failed" => {
+            let m = c.assistant(id)
+            let p = c.part(m, .Tool, text_at(d, "id"))
+            c.messages[m].parts[p].status = .Failed
+            c.messages[m].parts[p].read_result(d)
+            c.messages[m].parts[p].settle_write()
+            c.messages[m].parts[p].error = error_of(d)
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// The ID of the message that an event makes, as OpenCode does it.
+priv fn message_id(ev: std.json.Value) -> str {
+    let id = text_at(ev, "id")
+    if id.starts_with("evt_") { "msg_${id[4..]}" } else { id }
+}
+
+/// The message of a command that the person ran.
+priv fn Chat.shell_at(c: Chat, id: str) -> Option<u64> { c.messages.find_index({ m => m.role == .Shell && m.parts.any({ p => p.shell == id }) }) }
+
+/// What the model was told that no person typed. Only what it is about is shown.
+priv fn report_of(id: str, v: std.json.Value, created: u64) -> Message {
+    if child_report(v) is .Some(r) { return Message { id: id.clone(), role: .Note, parts: [r.part()], created } }
+    Message { id: id.clone(), role: .Note, text: text_at(v, "description"), created }
+}
+
+/// That the session goes on with another agent, model or folder, in OpenCode's words. ocb's own engine says them itself.
+priv fn switched(id: str, text: str, created: u64) -> Message {
+    let part = text.split("\0")
+    Message { id: id.clone(), role: .Note, plain: true, text: text.clone(), created, model: if part.len() == 3 { part[1].clone() } else { "" } }
+}
+
+/// The words for one of these events or messages, or nothing when it says that nothing changed.
+fn switch_words(kind: str, v: std.json.Value) -> str {
+    match kind {
+        "session.agent.selected" | "agent-switched" => {
+            let (now, was) = (text_at(v, "agent"), text_at(v, "previous"))
+            if now == was { "" } else if was.is_empty() { "Switched agent to ${title_case(now)}" } else { "Switched agent from ${title_case(was)} to ${title_case(now)}" }
+        },
+        "session.model.selected" | "model-switched" => {
+            let (now, was) = (v.get_view("model"), v.get_view("previous"))
+            let .Some(m) = now else { return "" }
+            let level = variant_at(m)
+            if was is .Some(w) && text_at(w, "id") == text_at(m, "id") && text_at(w, "providerID") == text_at(m, "providerID") { return if variant_at(w) == level { "" } else { "Switched variant to ${if level.is_empty() { "default" } else { level }}" } }
+            "Switched model to \0${text_at(m, "id")}\0${if level.is_empty() { "" } else { " ($level)" }}"
+        },
+        _ => { let to = if v.get_view("location") is .Some(l) { text_at(l, "directory") } else { "" }; if to.is_empty() { "" } else { "↳ Moved to $to" } },
+    }
+}
+
+/// Moves a prompt out of the queue to the end of the conversation.
+fn Chat.deliver(mut c: Chat, id: str, at_ms: u64) {
+    let .Some(i) = c.find(id) else {
+        if !c.hidden.contains(id) { c.lost.push(id.clone()) }
+        return
+    }
+    c.touch(i)
+    c.messages[i].created = at_ms
+    if !c.messages[i].queued { return }
+    let m = std.Vec.remove(mut c.messages, i) ?? return
+    m.queued = false
+    let _ = c.add(move m)
+}
+
+fn Chat.hide(mut c: Chat, id: str) { if !c.hidden.contains(id) { c.hidden.push(id.clone()) } }
+
+fn Chat.grow(mut c: Chat, id: str, kind: Kind, d: std.json.Value) {
+    let m = c.assistant(id)
+    let p = c.part(m, kind, "${num_at(d, "ordinal")}")
+    if c.messages[m].parts[p].cut { return }
+    if c.growing() == .Some((m, p)) { c.grown += 1 } else { c.rev += 1 }
+    c.messages[m].parts[p].status = .Running
+    c.messages[m].parts[p].text.push(text_at(d, "delta"))
+}
+
+fn Chat.close(mut c: Chat, id: str, kind: Kind, d: std.json.Value) {
+    let m = c.assistant(id)
+    let p = c.part(m, kind, "${num_at(d, "ordinal")}")
+    let whole = text_at(d, "text")
+    if !whole.is_empty() { c.messages[m].parts[p].text = whole }
+    c.messages[m].parts[p].cut = false
+    c.messages[m].parts[p].status = .Done
+}
+
+/// A reply has ended, and what is still missing of its thoughts is stored now.
+priv fn Chat.miss_cut(mut c: Chat, at: u64) { if c.messages[at].parts.any({ p => p.cut }) { c.stale = true } }
+
+/// Stops anything still shown as running when a turn ends early.
+fn Chat.settle(mut c: Chat, why: str) {
+    for i in 0..c.messages.len() {
+        for p in mut c.messages[i].parts {
+            if p.status == .Running || p.status == .Writing {
+                p.status = if p.kind == .Tool { .Failed } else { .Done }
+                if p.kind == .Tool { p.error = why.clone() }
+                c.touched = std.num.min(c.touched, i)
+            }
+        }
+    }
+    let sid = c.sid.clone()
+    c.asks.retain({ a => a.sid != sid })
+}
+
+/// Shows why a turn that ended at `at_ms` failed. Later messages belong to a later turn.
+fn Chat.fail_last(mut c: Chat, why: str, at_ms: u64) {
+    let n = c.queue_at()
+    if n > 0 && c.messages[n - 1].created > at_ms { return }
+    if n > 0 && c.messages[n - 1].role == .Assistant {
+        c.touch(n - 1)
+        if c.messages[n - 1].error.is_empty() { c.messages[n - 1].error = why.clone() }
+    } else {
+        let _ = c.add(Message { id: "error-$at_ms", role: .Assistant, agent: c.agent.clone(), model: c.model.clone(), created: at_ms, error: why.clone() })
+    }
+}
+
+/// Reads the stored messages again under everything that happened since they were asked for.
+pub fn Chat.reload(mut c: Chat, mut past: Past) {
+    let live = c.streaming()
+    c.load(mut past)
+    c.replay("session.")
+    if live is .Some(m) { c.regrow(m) }
+}
+
+/// Replaces the messages with a stored page. Earlier pages already read and prompts still waiting
+/// stay.
+pub fn Chat.load(mut c: Chat, mut past: Past) {
+    past.finish()
+    let waiting: Vec<Message> = []
+    for m in c.messages { if m.queued { waiting.push(m.clone()) } }
+    let page = std.mem.take(mut past.messages)
+    // A short page is the whole chat. A full one may follow pages that were already read.
+    let before = if past.count < PAGE_SIZE || page.is_empty() { 0 } else { c.find(page[0].id) ?? 0 }
+    if before == 0 { c.older = past.earlier(); c.idle_first = past.idle; c.says_idle = false } else if past.idle { c.messages[before - 1].idle = true }
+    c.messages.truncate(before)
+    c.says_idle = c.says_idle || past.says_idle
+    c.messages.append_move(move page)
+    if !past.agent.is_empty() && !c.told_agent && !c.chose_agent { c.agent = past.agent.clone() }
+    if !past.model.is_empty() && !c.told_model && !c.chose_model {
+        c.model = past.model.clone()
+        c.provider = past.provider.clone()
+    }
+    c.sign()
+    for m in move waiting { if c.find(m.id).is_none() { c.messages.push(move m) } }
+    c.weigh_up()
+    c.rev += 1
+    c.touched = 0
+}
+
+/// Names an agent and a model in the notes about turns that failed before they had one.
+fn Chat.sign(mut c: Chat) {
+    for m in mut c.messages {
+        if m.role != .Assistant || !m.agent.is_empty() { continue }
+        m.agent = c.agent.clone()
+        m.model = c.model.clone()
+    }
+}
+
+/// Puts the page before the first message in front.
+pub fn Chat.load_older(mut c: Chat, mut past: Past) {
+    past.finish()
+    c.older = past.earlier()
+    let page = std.mem.take(mut past.messages)
+    page.retain({ m => c.find(m.id).is_none() })
+    if c.idle_first && !page.is_empty() { let last = page.len() - 1; page[last].idle = true }
+    c.idle_first = past.idle
+    c.says_idle = c.says_idle || past.says_idle
+    let rest = std.mem.replace(mut c.messages, move page)
+    c.messages.append_move(move rest)
+    c.sign()
+    c.weigh_up()
+    c.rev += 1
+    c.touched = 0
+}
+
+/// Takes the prompts the server has not handed to the agent yet.
+pub fn Chat.load_inbox(mut c: Chat, mut found: Found) {
+    let list = std.mem.take(mut found.inbox)
+    c.messages.retain({ m => !m.queued || list.any({ x => x.id == m.id }) })
+    for m in move list { if c.find(m.id).is_none() { c.messages.push(move m) } }
+    for id in found.hidden { c.hide(id) }
+    c.rev += 1
+}
+
+/// The assistant message still being written, if any.
+fn Chat.streaming(c: Chat) -> Option<Message> {
+    let n = c.queue_at()
+    if c.running && n > 0 && c.messages[n - 1].role == .Assistant { .Some(c.messages[n - 1].clone()) } else { .None }
+}
+
+/// Puts text back that streamed in before a stored copy of its message arrived.
+fn Chat.regrow(mut c: Chat, live: Message) {
+    let .Some(m) = c.find(live.id) else {
+        let _ = c.add(live.clone())
+        return
+    }
+    for p in live.parts {
+        if p.kind == .Tool || p.status != .Running { continue }
+        let i = c.part(m, p.kind, p.key)
+        if p.text.starts_with(c.messages[m].parts[i].text) { c.messages[m].parts[i] = p.clone() }
+    }
+}
+
+/// A page of stored messages while it is read. They come newest first, so the first to name an agent
+/// or a model wins.
+pub struct Past {
+    pub messages: Vec<Message> = []
+    pub agent: str = ""
+    pub model: str = ""
+    pub provider: str = ""
+    /// Everything on the page, shown or not.
+    pub count: u64 = 0
+    /// Where the page before this one starts.
+    pub next: str = ""
+    /// Whether the work was over right after the message that comes by next, and whether the page says so anywhere.
+    pub idle: bool = false
+    pub says_idle: bool = false
+    /// Why a turn failed and when, until the message it belongs to comes by.
+    priv failed: Option<(str, u64)> = .None
+}
+
+/// Where the page before this one starts, or nothing. The server always names one, but there can only
+/// be one when this page is full.
+priv fn Past.earlier(p: Past) -> str { if p.count < PAGE_SIZE { "" } else { p.next.clone() } }
+
+priv fn Past.push(mut p: Past, move m: Message) {
+    m.idle = std.mem.replace(mut p.idle, false)
+    p.messages.push(move m)
+}
+
+/// Notes why a turn failed that left no message of its own to carry the reason.
+priv fn Past.note_failure(mut p: Past) {
+    let .Some((why, at)) = std.mem.take(mut p.failed) else { return }
+    p.push(Message { id: "error-$at", role: .Assistant, created: at, error: why })
+}
+
+/// Turns the page around once everything on it was read.
+priv fn Past.finish(mut p: Past) {
+    p.note_failure()
+    p.messages.reverse()
+}
+
+/// Adds a stored message, the one before those already here.
+pub fn Past.add(mut p: Past, m: std.json.Value) {
+    p.count += 1
+    let time = m.get_view("time")
+    let created = if time is .Some(t) { num_at(t, "created") } else { 0 }
+    let completed = if time is .Some(t) { num_at(t, "completed") } else { 0 }
+    let id = text_at(m, "id")
+    let kind = text_at(m, "type")
+    match kind {
+        // Any of these ends the turn before the failed one.
+        "user" | "shell" | "compaction" | "idle" => p.note_failure(),
+        _ => {},
+    }
+    match kind {
+        "user" => p.push(Message { id, role: .User, text: text_at(m, "text"), files: files_of(m, "files"), created }),
+        "agent-switched" | "model-switched" | "location-switched" => { let said = switch_words(kind, m); if !said.is_empty() { p.push(switched(id, said, created)) } },
+        "synthetic" => { if !text_at(m, "description").is_empty() { p.push(report_of(id, m, created)) } },
+        "assistant" => {
+            if p.agent.is_empty() { p.agent = text_at(m, "agent") }
+            let model = if m.get_view("model") is .Some(x) { text_at(x, "id") } else { "" }
+            if p.model.is_empty() && !model.is_empty() {
+                p.model = model.clone()
+                p.provider = if m.get_view("model") is .Some(x) { text_at(x, "providerID") } else { "" }
+            }
+            let msg = Message { id, role: .Assistant, agent: text_at(m, "agent"), model, created, completed, error: error_of(m), cost: money_at(m, "cost") }
+            if m.get_view("model") is .Some(x) { msg.variant = variant_at(x) }
+            msg.weigh(m)
+            if time is .Some(t) { msg.first_token = num_at(t, "firstToken"); msg.streamed = num_at(t, "streamed") }
+            if m.get_view("retry") is .Some(r) && completed == 0 { msg.retry = .Some(Retry { attempt: num_at(r, "attempt"), at: num_at(r, "at"), error: error_of(r) }) }
+            msg.goes_on = msg.error.is_empty() && (text_at(m, "finish").is_empty() || is_open_end(text_at(m, "finish")))
+            if std.mem.take(mut p.failed) is .Some((why, _)) { if msg.error.is_empty() { msg.error = why.clone() } }
+            if m.get_view("content") is .Some(parts) { msg.parts = stored_parts(parts) }
+            p.push(move msg)
+        },
+        "shell" => p.push(Message { id, role: .Shell, parts: [command_part(text_at(m, "shellID"), m)], created, completed }),
+        "skill" => p.push(Message { id, role: .Skill, text: text_at(m, "name"), created }),
+        "compaction" => {
+            let running = text_at(m, "status") == "running"
+            let msg = Message { id, role: .Summary, text: text_at(m, "summary"), created, completed: if running { 0 } else { std.num.max(std.num.max(completed, created), 1) } }
+            if text_at(m, "status") == "failed" { msg.error = if m.get_view("error") is .Some(e) && text_at(e, "type") == "aborted" { "aborted" } else { error_of(m) }; if msg.error.is_empty() { msg.error = "Compaction failed" } }
+            msg.weigh(m)
+            p.push(move msg)
+        },
+        // Others only say what something beside the conversation cost.
+        "idle" => if text_at(m, "outcome") is "succeeded" | "failed" | "interrupted" { p.idle = true; p.says_idle = true; if text_at(m, "outcome") == "failed" { p.failed = .Some((error_of(m), created)) } },
+        _ => {},
+    }
+}
+
+priv fn stored_parts(parts: std.json.Value) -> Vec<Part> {
+    // Most messages have one or two parts, and a list that grows by itself starts with room for more.
+    let out = Vec.with_capacity<Part>(parts.len())
+    let texts: u64 = 0
+    let thoughts: u64 = 0
+    for j in 0..parts.len() {
+        let .Some(p) = parts.at_view(j) else { continue }
+        match text_at(p, "type") {
+            "text" => {
+                out.push(Part { kind: .Text, key: "$texts", text: text_at(p, "text") })
+                texts += 1
+            },
+            "reasoning" => {
+                let thought = Part { kind: .Thought, key: "$thoughts", text: text_at(p, "text") }
+                if p.get_view("time") is .Some(t) {
+                    let (from, to) = (num_at(t, "created"), num_at(t, "completed"))
+                    if to > from { thought.took = to - from }
+                    if to == 0 && from > 0 && thought.text.is_empty() { thought.cut = true; thought.status = .Running; thought.began = from }
+                }
+                out.push(move thought)
+                thoughts += 1
+            },
+            "tool" => out.push(stored_tool(p)),
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn stored_tool(p: std.json.Value) -> Part {
+    let part = Part { kind: .Tool, key: text_at(p, "id"), tool: text_at(p, "name") }
+    let .Some(st) = p.get_view("state") else { return part }
+    part.status = match text_at(st, "status") {
+        "completed" => .Done,
+        "error" => .Failed,
+        "running" => .Running,
+        _ => .Writing,
+    }
+    if st.get_view("input") is .Some(input) { part.read_input(input) }
+    part.read_result(st)
+    if part.status is .Done | .Failed { part.settle_write() }
+    part.error = error_of(st)
+    part
+}

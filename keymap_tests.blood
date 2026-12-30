@@ -1,0 +1,43 @@
+namespace ocb
+
+/// What a key sends, as the program gets it.
+priv fn stroke_from(sent: str) -> (u32, u8) {
+    let s = terminal.input_stream()
+    if terminal.decode(mut s, std.bytes.of_str(sent), 1) is .Key { code, mods, .. } { (code, mods) } else { (0, 0) }
+}
+
+/// The first command, of those `wanted`, that keys sent one after another run.
+priv fn runs(m: Keymap, keys: std.json.Value, wanted: (u64) -> bool) -> str {
+    let held = Held {}
+    for i in 0..keys.len() {
+        let (code, mods) = stroke_from((keys.at_view(i) ?? return "").as_str() ?? return "a pause")
+        let s = stroke_of(code, mods)
+        if !held.any() && m.leader == .Some(s) { held.leader = true; continue }
+        let .Some((at, waits)) = m.find(held, s, wanted) else { held = Held {}; continue }
+        if !waits { return COMMANDS[at].id.clone() }
+        held.first = s
+    }
+    ""
+}
+
+test "the keys of all commands are those of OpenCode" {
+    provide { std.sys.Host } {
+        let v = std.json.Value.parse(std.sys.Fs.read_text("testdata/keys.json")?)?
+        let wrong: Vec<str> = []
+        for i in 0..v.len() {
+            let s = v.at_view(i) ?? continue
+            let (m, faults) = Keymap.new(s.get_view("keybinds") ?? continue)
+            assert faults.is_empty()
+            let cases = s.get_view("cases") ?? continue
+            for k in 0..cases.len() {
+                let c = cases.at_view(k) ?? continue
+                let keys = c.get_view("keys") ?? continue
+                let want = texts_at(c, "commands")
+                let id = text_at(c, "command")
+                let got = runs(m, keys, { at => if id.is_empty() { want.contains(COMMANDS[at].id) } else { COMMANDS[at].id == id } })
+                if got != (if want.is_empty() { "" } else { want[0] }) && got != "a pause" { wrong.push("${text_at(s, "name")}: ${keys.encode()} runs $got, not ${std.text.join(want, " ")}") }
+            }
+        }
+        assert wrong.is_empty()
+    }
+}

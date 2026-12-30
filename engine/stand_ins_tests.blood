@@ -1,0 +1,8 @@
+namespace engine
+
+test "a test reaches a stand-in or nothing" {
+    for (provider, search, where) in [
+        ("", "", Outside.Real), ("", "http://127.0.0.1:1", .Real), ("http://127.0.0.1:9", "", .Off),
+        ("http://127.0.0.1:9", "http://127.0.0.1:1", .StandIn { at: "http://127.0.0.1:1" }), ("http://127.0.0.1:9", "https://search.example", .Off),
+    ] { assert outside(std.sys.EnvMap.from([(STAND_IN_URL, provider.clone()), (STAND_IN_SEARCH, search.clone())])?, STAND_IN_SEARCH) == where }
+}

@@ -1,0 +1,242 @@
+namespace ocb
+
+// From the prompt to a session: sending, and giving back what could not be sent.
+
+fn model_ref(c: Chat) -> str { "{\"id\":${quote(c.model)},\"providerID\":${quote(c.provider)}${if c.variant.is_empty() { "" } else { ",\"variant\":${quote(c.variant)}" }}}" }
+
+/// A prompt on its way to the server, as it was in the box, known by the text that is sent.
+pub struct Outgoing {
+    size: u64
+    hash: u64
+    draft: Draft
+    /// Whether it waits until all the work is done.
+    later: bool
+    /// What the model is told before it about the file that is open in the editor.
+    before: str = ""
+    /// Whether the request that has it went out.
+    sent: bool = false
+}
+
+/// How a prompt that is about to be sent is meant.
+priv struct Meant { shell: bool = false, later: bool = false, before: str = "" }
+
+/// Finds a prompt among those on their way. Its request goes out now when `sends` is set.
+priv fn App.meant(mut a: App, text: str) -> Meant {
+    let hash = std.hash.xxh64(text, 0)
+    for o in mut a.compose.out {
+        if !o.sent && o.size == text.len() && o.hash == hash { o.sent = true; return Meant { shell: o.draft.shell, later: o.later, before: std.mem.take(mut o.before) } }
+    }
+    Meant {}
+}
+
+/// The body that sends a prompt, with the files that go with it.
+priv fn App.prompt_body(a: App, text: str, later: bool, before: str) -> str { "{\"text\":${quote(text)}${if before.is_empty() { "" } else { ",\"before\":${quote(before)}" }}${a.mention_fields(text)}${if later { ",\"delivery\":\"queue\"" } else { "" }}}" }
+
+/// The name behind the slash that a text begins with.
+priv fn slash_name(text: str) -> str { if text.starts_with("/") { text[1..text.skip_bytes(0, { b => b != ' ' && b != '\n' && b != '\t' })].clone() } else { "" } }
+
+/// Sends what is typed, starting a session when there is none. With `later` it waits until all the work there is
+/// done. Returns whether the app should quit.
+fn App.submit(mut a: App, later: bool = false) -> bool {
+    let typed = a.draft_now()
+    let word = typed.text.trim().clone()
+    if word.is_empty() {
+        if !later && !a.compose.shell { if !a.chat.sid.is_empty() { a.send_choice() }; a.steer_next() }
+        return false
+    }
+    let quits = word is "exit" | "quit" | ":q"
+    let d = typed.whole()
+    let own: Option<u64> = if a.compose.shell { .None } else { slash_command(slash_name(d.text)) }
+    if later && (a.compose.shell || quits || (own is .Some(i) && COMMANDS[i].text)) { a.tell(.Warning, "This prompt cannot be queued"); return false }
+    if quits { return true }
+    if own is .Some(i) {
+        // Going to another session keeps what is typed here, and puts in what was typed there.
+        a.clear_prompt()
+        if a.run_slash(d.text) is .Some(next) { return next == .Quit }
+        a.set_draft(typed.clone())
+        // Rather than having a model wonder about it.
+        let name = slash_name(d.text)
+        if !a.commands.any({ c => c.key == name }) && (COMMANDS[i].text || name.len() + 1 == d.text.len()) {
+            a.tell(.Warning, "/$name cannot be used now")
+            return false
+        }
+    }
+    let beside = a.beside_words()
+    let shell = a.compose.shell
+    if later && !beside.is_empty() { a.tell(.Warning, "Editor context cannot be queued"); return false }
+    if !(shell && !a.chat.sid.is_empty()) && a.waits_for_models() { return false }
+    if !a.online {
+        a.tell(.Warning, "Not connected to the OpenCode server yet")
+        return false
+    }
+    if !(a.compose.shell && !a.chat.sid.is_empty()) && a.needs_model() { return false }
+    a.remember(typed)
+    if a.owed.is_empty() && a.starts.is_empty() { a.compose.out.clear() }
+    // It goes along with what is said to the model itself.
+    let name = slash_name(d.text)
+    if a.compose.shell || (!name.is_empty() && a.commands.any({ c => c.key == name })) { beside = "" } else if !beside.is_empty() { a.beside_sent() }
+    a.compose.out.push(Outgoing { size: d.text.len(), hash: std.hash.xxh64(d.text, 0), draft: typed, later, before: beside })
+    // The chips stay known under the text that is sent. What was typed is not needed under its own.
+    a.mentions.chips.list.clear()
+    a.mentions.chips.keep(d.text, d.chips.clone(), "")
+    a.fill_input("")
+    if a.options.submit_scroll != "keep" { a.to_end() }
+    a.forget_told()
+    if a.chat.sid.is_empty() { a.start(d.text) } else {
+        if !shell { a.send_choice() }
+        a.send(a.chat.sid.clone(), d.text)
+    }
+    false
+}
+
+/// Sends the first prompt that waits until all the work is done.
+priv fn App.steer_next(mut a: App) {
+    if a.waiting_prompts().get_view(0) is .Some(m) { let id = m.id.clone(); a.change_waiting(id, "steer") }
+}
+
+/// Creates a session for a prompt. One typed before it is ready goes to the same session.
+fn App.start(mut a: App, text: str) {
+    for s in mut a.starts {
+        if s.shown {
+            s.prompts.push(text.clone())
+            return
+        }
+    }
+    a.starts.push(Start { prompts: [text.clone()] })
+    let model = if a.chat.model.is_empty() { "" } else { ",\"model\":${model_ref(a.chat)}" }
+    let agent = if a.chat.agent.is_empty() { "" } else { ",\"agent\":${quote(a.chat.agent)}" }
+    let named = std.mem.take(mut a.access.new_id)
+    let id = if named.is_empty() { "" } else { ",\"id\":${quote(named)}" }
+    a.ask(.Created, .Post, "/api/session", "{\"location\":{\"directory\":${quote(a.cwd)}}$model$agent$id}")
+}
+
+fn App.send(mut a: App, move sid: str, text: str) {
+    let Meant { shell, later, before } = a.meant(text)
+    if shell {
+        // Nothing waits for a model when that is the first thing in a session.
+        if sid == a.chat.sid && a.chat.messages.is_empty() { a.chat.running = false }
+        a.ask(.Sent, .Post, "/api/session/$sid/shell", "{\"command\":${quote(text)}}", text.clone())
+        return
+    }
+    // What was taken back is gone for good with the next prompt.
+    if sid == a.chat.sid && a.chat.revert.is_some() { a.ask(.Done, .Post, "/api/session/$sid/revert/commit", "{}") }
+    let name = slash_name(text)
+    if !name.is_empty() && a.commands.any({ c => c.key == name }) {
+        // The text can start on the next line.
+        a.ask(.Sent, .Post, "/api/session/$sid/command", "{\"name\":${quote(name)},\"text\":${quote(text[name.len() + 1..].trim())}${a.mention_fields(text)}${if later { ",\"delivery\":\"queue\"" } else { "" }}}", text.clone())
+        return
+    }
+    // OpenCode's server hears of it on its own. The engine in here saves both at once.
+    if a.own.is_none() && !before.is_empty() { a.ask(.Done, .Post, "/api/session/$sid/synthetic", "{\"text\":${quote(before)},\"resume\":false}"); before = "" }
+    a.ask(.Sent, .Post, "/api/session/$sid/prompt", a.prompt_body(text, later, before), text.clone())
+}
+
+/// Prompts the server has not taken yet, and any it refused that are back in the input.
+pub fn App.unsent(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in a.owed { if o.0 == .Sent { out.push(o.1.clone()) } }
+    for s in a.starts { for p in s.prompts { out.push(p.clone()) } }
+    if !a.input.is_empty() { out.push(a.draft_now().whole().text.clone()) }
+    out
+}
+
+/// Gives a prompt that never arrived back to its writer, before anything typed since. It can be several, with an
+/// empty line between them.
+fn App.give_back(mut a: App, text: str) {
+    if text.is_empty() { return }
+    let (back, at) = (Draft {}, 0u64)
+    while at < text.len() {
+        let b: [u8] = text
+        let found = a.compose.out.find_index({ o => at + o.size <= text.len() && text.is_char_boundary(at + o.size) && (at + o.size == text.len() || b[at + o.size..].starts_with("\n\n")) && std.hash.xxh64(text[at..at + o.size], 0) == o.hash })
+        let .Some(i) = found else { break }
+        let one = a.compose.out[i].draft.clone()
+        at = std.num.min(at + a.compose.out[i].size + 2, text.len())
+        let _ = std.Vec.remove(mut a.compose.out, i) ?? return
+        back = if back.text.is_empty() { one } else { joined(back, one) }
+    }
+    if at < text.len() { let rest = text[at..].clone(); back = joined(back, Draft { chips: a.mentions.chips.recall(rest), text: rest }) }
+    let now = a.draft_now()
+    a.set_draft(joined(back, now))
+}
+
+/// Bytes that are worth letting go of. Smaller buffers are kept for what comes next.
+const BULK: u64 = 1_000_000
+
+/// How far undo goes back in the prompt.
+priv const MOST_UNDONE: ui.doc.HistoryLimit = ui.doc.HistoryLimit { edits: 1_000, bytes: 1_048_576 }
+
+/// Fills the prompt anew. Clearing it would hold on to the memory of what was there.
+fn App.fill_input(mut a: App, move text: str) {
+    a.swap_chips(text)
+    a.box_text(move text)
+    a.compose.shell = false
+}
+
+/// Has another text in the box, without a look at chips.
+fn App.box_text(mut a: App, move text: str) {
+    a.held = text.len()
+    a.typed_of = TypedOf {}
+    a.aim = .None
+    a.compose.marked = .None
+    a.compose.carets.clear()
+    a.input = tui.TextInputState.multiline().with_history_limit(MOST_UNDONE).with_text(text)
+}
+
+// --- Back into the prompt ---
+
+/// Puts a message back into the prompt, behind what is typed there, with what goes with it.
+pub fn App.put_back(mut a: App, m: Message) {
+    let d = a.draft_from(m)
+    let now = Draft { shell: false, ..a.draft_now() }
+    let at = if now.text.trim().is_empty() { 0 } else { now.text.len() + 2 }
+    a.set_draft(joined(now, d))
+    a.compose.put.push((at, d.text.clone()))
+}
+
+/// Gives a message of a session back to its writer. When they have gone to another session, it waits in its own.
+fn App.give_message(mut a: App, sid: str, m: Message) {
+    if a.chat.sid == sid { a.put_back(m); return }
+    let i = a.book.note(sid)
+    let old = a.book.list[i].draft.clone()
+    let d = joined(Draft { chips: a.mentions.chips.recall(old, sid), text: old }, a.draft_from(m))
+    a.mentions.chips.keep(d.text, d.chips.clone(), sid)
+    a.book.list[i].draft = d.text.clone()
+}
+
+/// Takes out again what `put_back` put in since the last prompt was sent, for redo. What was typed behind it stays,
+/// and so does what was changed.
+pub fn App.take_put_back(mut a: App) {
+    let put = std.mem.take(mut a.compose.put)
+    put.reverse()
+    for (at, words) in put {
+        let text = a.input.text()
+        let end = at + words.len()
+        if end > text.len() || !text.is_char_boundary(at) || !text.is_char_boundary(end) || text[at..end] != words { continue }
+        let from = if at >= 2 { at - 2 } else { at }
+        let to = if at < 2 && text[end..].starts_with("\n\n") { end + 2 } else { end }
+        if a.input.replace_range(from, to, "") { a.after_edit() }
+    }
+}
+
+/// A message as the prompt it was.
+fn App.draft_from(a: App, m: Message) -> Draft {
+    let chips: Vec<Chip> = []
+    let from: u64 = 0
+    for f in m.files {
+        if f.mention.is_empty() { continue }
+        // What the server counts in is not known here, so the words are looked for.
+        let at = m.text.find_from(f.mention, from) ?? continue
+        let what: Thing = if f.uri.starts_with("media:") && !f.mention.starts_with("@") { .Pasted { hash: f.uri[6..].clone(), mime: f.mime.clone(), name: f.name.clone(), path: "" } } else if f.uri.starts_with("file:") { .File { uri: f.uri.clone(), name: f.name.clone() } } else { continue }
+        chips.push(Chip { at, text: f.mention.clone(), what })
+        from = at + f.mention.len()
+    }
+    for g in a.helpers {
+        let words = "@${g.id}"
+        let at = m.text.find(words) ?? continue
+        let end = at + words.len()
+        let whole = (at == 0 || m.text.byte(at - 1) <= ' ') && (end == m.text.len() || m.text.byte(end) <= ' ')
+        if whole && !chips.any({ c => c.at < end && at < c.end() }) { chips.push(Chip { at, text: words, what: .Agent { name: g.id.clone() } }) }
+    }
+    chips.sort_by { x, y => x.at.cmp(y.at) }
+    Draft { text: m.text.clone(), chips }
+}

@@ -1,0 +1,224 @@
+namespace ocb
+
+/// A prompt with one chip of every kind.
+priv fn full_draft() -> Draft {
+    let text = "漢 @a.ts\tand [Image 1] @explore @ship [Pasted ~3 lines] end"
+    let chips: Vec<Chip> = []
+    let whats: Vec<(str, Thing)> = [("@a.ts", .File { uri: "file:///p/a.ts", name: "a.ts" }), ("[Image 1]", .Pasted { hash: std.text.repeat("ab", 32), mime: "image/png", name: "clipboard", path: "" }), ("@explore", .Agent { name: "explore" }), ("@ship", .Skill { id: "ship" }), ("[Pasted ~3 lines]", .Text { text: "l1\n\tl2 \"q\"\nl3" })]
+    for w in whats { chips.push(Chip { at: text.find(w.0) ?? 0, text: w.0.clone(), what: w.1.clone() }) }
+    Draft { text, chips }
+}
+
+test "a prompt is written as OpenCode writes it, and read again with all that belongs to it" {
+    let d = full_draft()
+    let v = json_text(draft_json(d))
+    // Places are columns, as in OpenCode's file: two for a wide letter and for a tab.
+    assert v.get("files")?.at(0)?.get("mention")?.encode() == "{\"start\":3,\"end\":8,\"text\":\"@a.ts\"}"
+    assert v.get("pasted")?.at(0)?.get("source")?.get("text")?.encode() == "\"[Pasted ~3 lines]\"" && text_at(v, "mode") == "normal"
+    assert draft_of(v) == .Some(d)
+    assert draft_of(json_text(draft_json(Draft { text: "ls", shell: true }))) == .Some(Draft { text: "ls", shell: true })
+    // What OpenCode itself has written.
+    let theirs = r#"{"text":"see @src/a.ts and [Pasted ~40 lines] ","files":[{"uri":"file:///p/src/a.ts","name":"src/a.ts","mention":{"start":4,"end":13,"text":"@src/a.ts"}},{"uri":"data:image/png;base64,AAAA","mention":{"start":0,"end":3,"text":"see"}}],"agents":[],"skills":[],"pasted":[{"text":"x\ny","source":{"start":18,"end":36,"text":"[Pasted ~40 lines]"}}],"mode":"normal"}"#
+    let r = draft_of(json_text(theirs)) ?? Draft {}
+    assert [m.at for m in r.chips] == [4, 18] && r.whole().text == "see @src/a.ts and x\ny"
+    // Anything else is no prompt.
+    for bad in ["{}", "[]", "7", "{\"text\":7,\"pasted\":[]}", "{\"text\":\"x\"}"] { assert draft_of(json_text(bad)).is_none() }
+    // Places that are wrong are looked for, and a chip whose words are not there is none.
+    let odd = r#"{"text":"a @b","files":[],"agents":[{"name":"b","mention":{"start":99,"end":3,"text":"@b"}},{"name":"c","mention":{"start":0,"end":2,"text":"@c"}}],"pasted":[]}"#
+    assert (draft_of(json_text(odd)) ?? Draft {}).chips == [Chip { at: 2, text: "@b", what: .Agent { name: "b" } }]
+}
+
+test "a prompt is sent with the pasted texts in it, and the rest where it then stands" {
+    let d = Draft { text: "  x [Pasted ~3 lines] @a ", chips: [Chip { at: 22, text: "@a", what: .Agent { name: "a" } }, Chip { at: 4, text: "[Pasted ~3 lines]", what: .Text { text: "1\n2\n3" } }] }
+    let w = d.whole()
+    assert w.text == "x 1\n2\n3 @a" && w.chips == [Chip { at: 8, text: "@a", what: .Agent { name: "a" } }]
+    let a = opened()
+    a.set_draft(d.clone())
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let body = json_text(a.outbox[a.outbox.len() - 1].body)
+    assert text_at(body, "text") == "x 1\n2\n3 @a" && body.get("agents")?.at(0)?.get("mention")?.encode() == "{\"start\":8,\"end\":10,\"text\":\"@a\"}"
+    // Refused, it comes back as it was in the box, before what was typed since.
+    write(mut a, "more")
+    let _ = a.on(.Reply { tag: .Sent, status: 400, body: "{\"message\":\"no\"}", about: "x 1\n2\n3 @a" })
+    assert a.input.text() == "${d.text}\n\nmore" && a.mentions.chips.list.len() == 2 && a.draft_now().whole().text.ends_with("3 @a \n\nmore")
+}
+
+test "drafts in other sessions keep what was pasted, also when they look the same" {
+    let a = opened()
+    paste(mut a, "one\ntwo\nthree")
+    a.visit("ses_2")
+    assert a.input.is_empty()
+    paste(mut a, "1\n2\n3")
+    a.visit("ses_1")
+    assert a.draft_now().whole().text == "one\ntwo\nthree"
+    a.visit("ses_2")
+    assert a.draft_now().whole().text == "1\n2\n3"
+    // At the end nothing of them is lost.
+    assert std.text.join([d.1.clone() for d in a.drafts()], "|") == "one\ntwo\nthree"
+}
+
+/// The app with a data folder, after what has to be done with files was done.
+priv fn at_home(dir: str) -> App needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let a = opened()
+    a.options.title = false
+    a.options.cursor = "default"
+    a.mentions.data = dir.clone()
+    a.compose_tend()
+    a
+}
+
+test "earlier prompts are there after a restart, the newest fifty, each once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ocb-past")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("ocb")?
+        let a = at_home(data)
+        for i in 0u64..53 { a.remember(Draft { text: "prompt $i" }); a.compose_tend() }
+        a.remember(Draft { text: "prompt 52" })
+        a.remember(full_draft())
+        a.compose_tend()
+        // Two windows write the same file.
+        let b = at_home(data)
+        let _ = press(mut b, terminal.KEY_UP)
+        assert b.input.is_empty()
+        b.compose_tend()
+        // The picture is not there any more, but its words are.
+        assert b.input.text() == full_draft().text && b.input.caret() == 0 && b.mentions.chips.list.len() >= 4 && b.compose.past.len() == 50
+        let _ = press(mut b, terminal.KEY_UP)
+        assert b.input.text() == "prompt 52"
+        for _ in 0..60 { let _ = press(mut b, terminal.KEY_UP) }
+        assert b.input.text() == "prompt 4"
+        b.fill_input("from b")
+        let _ = press(mut b, terminal.KEY_ENTER)
+        b.compose_tend()
+        a.remember(Draft { text: "from a" })
+        a.compose_tend()
+        let c = at_home(data)
+        c.read_past()
+        assert [d.text.clone() for d in c.compose.past.slice(47, 50)] == [full_draft().text, "from b", "from a"]
+        // Nobody else may read them, and a broken line does no harm.
+        let file = "$data/prompt-history.jsonl"
+        assert std.sys.Fs.stat(file)?.mode.to_u32() & 0o777 == 0o600
+        std.sys.write_text(file, "{\"text\":\"half\n\n7\n${std.sys.Fs.read_text(file)?}")?
+        let d = at_home(data)
+        d.read_past()
+        assert d.compose.past.len() == 50
+    }
+}
+
+test "a prompt is put away, listed, deleted with two presses, and taken out once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ocb-stash")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("ocb")?
+        let a = at_home(data)
+        assert !a.ready("prompt.stash") && !a.ready("prompt.stash.pop") && !a.ready("prompt.stash.list")
+        for text in ["\n  first\nof two", "!second", "third"] {
+            write(mut a, text)
+            if text.starts_with("\n") { a.fill_input(text.clone()) }
+            let _ = a.run_command("prompt.stash")
+            a.compose_tend()
+            assert a.input.is_empty() && !a.compose.shell
+        }
+        a.show(.Stash)
+        a.compose_tend()
+        assert ["${i.label}|${i.note}|${i.end}" for i in a.items] == ["third|just now|", "second|just now|", "first|just now|~3 lines"]
+        // The second press on the same one deletes it, and moving on forgets the first.
+        let _ = press(mut a, 'd', terminal.MOD_CTRL)
+        assert a.items[0].label == "Press ctrl+d again to confirm"
+        let _ = press(mut a, terminal.KEY_DOWN)
+        for _ in 0..2 { let _ = press(mut a, 'd', terminal.MOD_CTRL) }
+        a.compose_tend()
+        assert [i.label.clone() for i in a.items] == ["third", "first"] && a.menu == .Stash
+        let other = at_home(data)
+        other.read_stash()
+        let _ = press(mut a, terminal.KEY_ENTER)
+        a.compose_tend()
+        assert a.input.text() == "\n  first\nof two"
+        // Another window still lists it, but gets nothing for it.
+        other.show(.Stash)
+        let _ = press(mut other, terminal.KEY_DOWN)
+        let _ = press(mut other, terminal.KEY_ENTER)
+        other.compose_tend()
+        assert other.input.is_empty()
+        let _ = other.run_command("prompt.stash.pop")
+        other.compose_tend()
+        assert other.input.text() == "third"
+    }
+}
+
+test "a file of prompts that cannot be read is not replaced" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ocb-stash")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("ocb")?
+        let a = at_home(data)
+        write(mut a, "first")
+        let _ = a.run_command("prompt.stash")
+        a.compose_tend()
+        let was = std.sys.Fs.read(stash_file(data))?
+        let shut = std.sys.command("/bin/chmod")
+        shut.args = ["000", stash_file(data)]
+        let _ = std.sys.Process.run(shut)?
+        write(mut a, "second")
+        let _ = a.run_command("prompt.stash")
+        a.compose_tend()
+        assert a.input.text() == "second" && a.told_last().contains("cannot be put away")
+        shut.args[0] = "600"
+        let _ = std.sys.Process.run(shut)?
+        assert std.sys.Fs.read(stash_file(data))? == was
+    }
+}
+
+test "a picture in a prompt that was put away is still there after a restart" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ocb-media")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("ocb")?
+        let a = at_home(data)
+        let hash = engine.keep_blob(engine.pasted_dir(data), b"picture")?
+        a.set_draft(Draft { text: "see [Image 1]", chips: [Chip { at: 4, text: "[Image 1]", what: .Pasted { hash: hash.clone(), mime: "image/png", name: "p.png", path: "" } }] })
+        let _ = a.run_command("prompt.stash")
+        a.compose_tend()
+        // What this program pasted goes when it ends.
+        std.sys.Fs.remove_tree(engine.pasted_dir(data))?
+        let b = at_home(data)
+        b.read_stash()
+        let _ = b.run_command("prompt.stash.pop")
+        b.compose_tend()
+        assert b.mentions.chips.list.len() == 1 && engine.read_blob(engine.pasted_dir(data), hash) == .Some(b"picture".to_vec())
+    }
+}
+
+test "what an editor made of the prompt takes its place" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ocb-edit")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = at_home(t.join("ocb")?)
+        a.compose.editor = .Some("")
+        let _ = a.run_slash("/editor")
+        assert a.told_last() == "Set $$VISUAL or $$EDITOR to open an external editor" && a.away is .None
+        a.compose.editor = .Some("vi  -n")
+        for (typed, back) in [("one line\n", "one line"), ("two\nlines\n", "two\nlines\n"), ("", "[Pasted ~3 lines] @a"), ("again @a l1\r\n", "again @a l1")] {
+            a.set_draft(Draft { text: "[Pasted ~3 lines] @a", chips: [Chip { at: 0, text: "[Pasted ~3 lines]", what: .Text { text: "l1\nl2\nl3" } }, Chip { at: 18, text: "@a", what: .Agent { name: "a" } }] })
+            assert a.run_command("prompt.editor") == .Quit
+            a.compose_tend()
+            let .Program { words, .. } = a.away else { assert false; return }
+            assert words.slice(0, 2) == ["/usr/bin/vi", "-n"] && words.len() == 3
+            let file = words[2].clone()
+            assert std.sys.Fs.read_text(file)? == "l1\nl2\nl3 @a" && std.sys.Fs.stat(file)?.mode.to_u32() & 0o777 == 0o600
+            std.sys.write_text(file, typed)?
+            a.away = .None
+            a.came_back(.Compose, "")
+            a.compose_tend()
+            assert a.input.text() == back && !(std.sys.Fs.exists(file)?)
+            assert a.mentions.chips.list.any({ m => m.text == "@a" }) == back.contains("@a")
+        }
+        let _ = a.run_command("prompt.editor")
+        a.compose_tend()
+        a.away = .None
+        a.came_back(.Compose, "vi ended with 3")
+        a.compose_tend()
+        assert a.told_last() == "Editor exited with code 3"
+    }
+}

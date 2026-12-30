@@ -1,0 +1,121 @@
+namespace ocb
+
+// Listening to the person's editor, beside the screen: one task while there is a connection, and none otherwise.
+
+bundle Listening = { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Process, terminal.TermWakeSys }
+
+/// The most that one thing said by an editor can be long. Everything that is selected is in there.
+priv const MOST_SAID: u64 = 4_194_304
+
+/// Does what was asked for last, until something else is: listens to an editor, looks into Zed's database once, or nothing.
+fn keep_beside(reqs: std.sync.Channel<Req>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { Listening, std.tasks.Tasks } {
+    let r = reqs.recv() ?? return
+    while true {
+        let next: Option<Req> = .None
+        // Stopping a task stops all of its scope, so each has one of its own.
+        scope {
+            let t = fork { follow_beside(r, inbox, waker) }
+            next = (try reqs.recv()).ok()
+            std.tasks.Task.cancel(move t)
+        }
+        r = next ?? return
+    }
+}
+
+priv fn follow_beside(r: Req, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { Listening } {
+    let link = std.num.parse_u64(r.about) ?? return
+    let v = std.json.Value.parse(r.body) ?? return
+    let said = if v.get_view("zed").is_some() { "{\"zed\":${zed_open(text_at(v, "zed"), text_at(v, "dir"), text_at(v, "program"))}}" } else {
+        listen_beside(num_at(v, "port"), text_at(v, "token"), link, inbox, waker)
+        ""
+    }
+    let _ = deliver(inbox, waker, .Beside { link, said })
+}
+
+/// Hands on what an editor says that a prompt has a use for. The library's own connection would bring all that a secure
+/// one needs, which this one is not. Why it ends does not matter: an editor is looked for again.
+priv fn listen_beside(port: u64, token: str, link: u64, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { Listening } {
+    let opens: Vec<(str, str)> = if token.is_empty() { [] } else { [("x-claude-code-ide-authorization", token.clone())] }
+    let (dice, nonce): (Vec<u8>, [u8; 16]) = (std.sys.Random.bytes(16) ?? [], [0; 16])
+    for i in 0..std.num.min(dice.len(), 16) { nonce[i] = dice[i] }
+    let c = http.WsClient.connect("127.0.0.1:$port", "/", nonce, opens, .None, http.WsClientConfig { max_frame_bytes: MOST_SAID, max_message_bytes: MOST_SAID }) ?? return
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .Some(std.os.Timespec { sec: 5, nsec: 0 })) ?? return
+    defer std.sys.Net.close_quiet(move fd)
+    let (came, events) = (std.bytes.Bytes.new(), Vec.new<http.WsEvent>())
+    while true {
+        while c.has_pending_reply() { let _ = c.encode_next_reply(new_mask()) }
+        if c.has_tx() { std.sys.Net.send(fd, c.tx_view()) ?? return; c.consume_tx(c.tx_view().len()) }
+        if c.phase() is .Closed { return }
+        came.clear()
+        // There is no end to waiting here: it costs nothing, and stopping the task ends it.
+        if (std.sys.Net.recv_upto(fd, mut came, 16_384) ?? 0) == 0 { return }
+        events.clear()
+        c.receive(came.view_of(), mut events) ?? return
+        for e in events {
+            match e {
+                .Opened { .. } => c.send_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"opencode\",\"version\":\"0.0.0\"}}}", new_mask()) ?? return,
+                .Message(.Text(text)) => {
+                    if text.contains("\"selection_changed\"") || text.contains("\"at_mentioned\"") {
+                        if !deliver(inbox, waker, .Beside { link, said: text.clone() }) { return }
+                        continue
+                    }
+                    let v = std.json.Value.parse(text) ?? continue
+                    if num_at(v, "id") == 1 && v.get_view("result").is_some() { c.send_text("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", new_mask()) ?? return }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+priv fn new_mask() -> [u8; 4] needs { std.sys.Random } { let d: Vec<u8> = std.sys.Random.bytes(4) ?? []; if d.len() < 4 { [1, 2, 3, 4] } else { [d[0], d[1], d[2], d[3]] } }
+
+// --- Zed ---
+
+/// The file that is open in Zed, in the window whose folder is nearest to `dir`, as JSON in the form of the others with
+/// its `type`: `selection`, `empty`, or `unavailable` when nothing can be said.
+pub fn zed_open(base: str, dir: str, program: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let (none, unknown) = ("{\"type\":\"empty\"}", "{\"type\":\"unavailable\"}")
+    let of = "from items i join panes p on p.pane_id = i.pane_id and p.workspace_id = i.workspace_id join workspaces w on w.workspace_id = i.workspace_id left join editors e on e.item_id = i.item_id and e.workspace_id = i.workspace_id where i.active = 1 and p.active = 1 order by w.timestamp desc"
+    let .Ok(rows) = engine.ask_database(program, base, "select json_object('kind', i.kind, 'editor', e.item_id, 'workspace', i.workspace_id, 'folders', w.paths, 'path', e.buffer_path) $of") else { return unknown }
+    let (best, near): (std.json.Value, u64) = (.Null, 0)
+    for l in rows {
+        let v = std.json.Value.parse(l) ?? continue
+        for f in zed_folders(text_at(v, "folders")) { let top = std.path.normalize(f); if engine.path_within(top, dir) && top.len() > near { best = v.clone(); near = top.len() } }
+    }
+    if near == 0 { return none }
+    if text_at(best, "kind") != "Editor" { return unknown }
+    let (file, of_it) = (text_at(best, "path"), "editor_id = ${num_at(best, "editor")} and workspace_id = ${num_at(best, "workspace")}")
+    if file.is_empty() || (best.get("editor") ?? std.json.Value.Null).is_null() { return none }
+    let .Ok(more) = engine.ask_database(program, base, "select json_object('start', start, 'end', end) from editor_selections where $of_it; select json_object('text', contents) from editors where item_id = ${num_at(best, "editor")} and workspace_id = ${num_at(best, "workspace")}") else { return unknown }
+    let (spans, text): (Vec<(u64, u64)>, Option<str>) = ([], .None)
+    for l in more {
+        let v = std.json.Value.parse(l) ?? continue
+        if v.get_view("text") is .Some(t) { text = t.as_str(); continue }
+        let (a, b) = (num_at(v, "start"), num_at(v, "end"))
+        spans.push((std.num.min(a, b), std.num.max(a, b)))
+    }
+    if spans.is_empty() { return unknown }
+    spans.sort_by { x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { x.0.cmp(y.0) } }
+    // What is not saved yet is in the database. Everything else is as the file has it.
+    let whole = text ?? std.sys.Fs.read_text(file) ?? return unknown
+    let marks = [{
+        let (a, b) = (letter_from(whole, s.0), letter_from(whole, s.1))
+        let ((la, ca), (lb, cb)) = (spot_in(whole, a), spot_in(whole, b))
+        "{\"text\":${quote(whole[a..b])},\"selection\":{\"start\":{\"line\":$la,\"character\":$ca},\"end\":{\"line\":$lb,\"character\":$cb}}}"
+    } for s in spans]
+    "{\"type\":\"selection\",\"filePath\":${quote(file)},\"ranges\":[${std.text.join(marks, ",")}]}"
+}
+
+/// Zed writes them as a list in JSON, or one on each line.
+priv fn zed_folders(said: str) -> Vec<str> {
+    let v = std.json.Value.parse(said) ?? std.json.Value.Null
+    if v.is_array() { return [(v.at(i) ?? std.json.Value.Null).as_str() ?? "" for i in 0..v.len()] }
+    [l.trim_end().clone() for l in said.split("\n") if !l.is_empty()]
+}
+
+/// The place of the first whole letter from a byte on.
+priv fn letter_from(text: str, at: u64) -> u64 { let i = std.num.min(at, text.len()); while !text.is_char_boundary(i) { i += 1 }; i }
+
+/// The line and the letter in it at a place, both counted from 1.
+priv fn spot_in(text: str, at: u64) -> (u64, u64) { let before = text[..at]; (before.count("\n") + 1, before[(before.rfind("\n") ?? { return (1, before.char_count() + 1) }) + 1..].char_count() + 1) }

@@ -1,0 +1,240 @@
+namespace ocb
+
+// The box with the output of a command that runs in the background. While it is open the end of the output is read
+// once a second, and nothing of it is kept once it closes.
+
+/// What is known of a command and what it printed.
+pub struct Output {
+    pub id: str
+    pub command: str
+    pub status: str = "running"
+    pub exit: Option<u64> = .None
+    /// The end of the output, and where reading goes on. Whether there was more before it, and whether anything was
+    /// read yet.
+    pub text: str = ""
+    pub cursor: Option<u64> = .None
+    pub cut: bool = false
+    pub known: bool = false
+    pub why: str = ""
+    /// Rows from the end, and how many there were and fit when it was drawn last.
+    pub up: u64 = 0
+    pub rows: u64 = 0
+    pub room: u64 = 0
+    /// What was copied last: `command` or `output`.
+    pub copied: str = ""
+    pub gone: bool = false
+}
+
+/// How much of an output is kept, and how often it is looked at.
+priv const TAIL_BYTES: u64 = 65_536
+priv const LOOK_MS: u64 = 1_000
+/// A place after the end of any output: the answer says how long it is.
+priv const AFTER_ALL: u64 = 9_007_199_254_740_991
+
+/// Opens the box for a command. The list of commands and a click on one in the conversation lead here.
+pub fn App.show_output(mut a: App, shell: str, command: str) {
+    a.read.output = .Some(Output { id: shell.clone(), command: command.clone() })
+    a.show(.Output)
+    a.ask_output("tail", AFTER_ALL)
+    a.ask_part(.Read, .Get, "/api/shell/${encoded(shell)}?${a.chat_place()}", "", "shell", shell)
+}
+
+/// The folder of the session, for paths that take one.
+fn App.chat_place(a: App) -> str { located(a.work_dir()) }
+
+priv fn App.ask_output(mut a: App, what: str, cursor: u64) {
+    let .Some(o) = a.read.output else { return }
+    a.ask_part(.Read, .Get, "/api/shell/${encoded(o.id)}/output?cursor=$cursor&limit=$TAIL_BYTES&${a.chat_place()}", "", what, o.id.clone())
+}
+
+/// It is time to look again.
+fn App.poll_output(mut a: App) {
+    let .Some(o) = a.read.output else { return }
+    if a.menu != .Output { a.read.output = .None; return }
+    if o.gone { return }
+    let (id, running) = (o.id.clone(), o.status == "running")
+    if running { a.ask_part(.Read, .Get, "/api/shell/${encoded(id)}?${a.chat_place()}", "", "shell", id) }
+    if o.cursor is .Some(at) { a.ask_output("output", at) } else { a.ask_output("tail", AFTER_ALL) }
+}
+
+fn App.output_replied(mut a: App, what: str, ok: bool, body: str, about: str) {
+    let .Some(o) = a.read.output else { return }
+    if o.id != about { return }
+    let next = o.clone()
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    if !ok {
+        if what != "shell" {
+            next.gone = text_at(v, "_tag") == "ShellNotFoundError" || body.contains("not found")
+            next.why = if next.gone { "Shell output is no longer available." } else { "Unable to read shell output. Retrying…" }
+            next.known = true
+            a.read.output = .Some(next)
+            a.wake_in(.Output, LOOK_MS)
+        }
+        return
+    }
+    let .Some(d) = v.get_view("data") else { return }
+    if what == "shell" {
+        next.status = text_at(d, "status")
+        if d.get_view("exit") is .Some(n) { next.exit = n.as_u64() }
+        a.read.output = .Some(next)
+        return
+    }
+    let size = num_at(d, "size")
+    next.why = ""
+    if what == "tail" {
+        // Now that its length is known, the end of it can be read.
+        let from = size - std.num.min(size, TAIL_BYTES)
+        next.cut = from > 0
+        next.cursor = .Some(from)
+        a.read.output = .Some(next)
+        a.ask_output("output", from)
+        return
+    }
+    let at = num_at(d, "cursor")
+    let more = at > (next.cursor ?? 0) && at < size
+    next.cursor = .Some(at)
+    next.known = true
+    next.text.push(clean(text_at(d, "output").replace("\r\n", "\n").replace("\r", "\n")))
+    if next.text.len() > TAIL_BYTES { next.cut = true; next.text = next.text[next.text.floor_char_boundary(next.text.len() - TAIL_BYTES)..next.text.len()].clone() }
+    a.read.output = .Some(next)
+    if more { a.ask_output("output", at) } else { a.wake_in(.Output, LOOK_MS) }
+}
+
+fn App.scroll_output(mut a: App, by: u64, back: bool) {
+    let .Some(o) = a.read.output else { return }
+    let next = o.clone()
+    let most = o.rows - std.num.min(o.rows, o.room)
+    next.up = if back { std.num.min(o.up + by, most) } else { o.up - std.num.min(by, o.up) }
+    a.read.output = .Some(next)
+}
+
+priv fn App.copy_of_output(mut a: App, what: str) {
+    let .Some(o) = a.read.output else { return }
+    let next = o.clone()
+    let text = if what == "command" { o.command.clone() } else { o.text.clone() }
+    if text.is_empty() { return }
+    next.copied = what.clone()
+    a.read.output = .Some(next)
+    a.copy_text(text, "")
+}
+
+fn App.output_key(mut a: App, code: u32, mods: u8) -> Option<tui.Action> {
+    let page = if a.read.output is .Some(o) { std.num.max(o.room, 1) } else { 1 }
+    if code == terminal.KEY_ESCAPE { return .None }
+    if code == 'c' && mods == 0 { a.copy_of_output("command") }
+    else if code == 'o' && mods == 0 { a.copy_of_output("output") }
+    else if code == terminal.KEY_UP { a.scroll_output(1, true) }
+    else if code == terminal.KEY_DOWN { a.scroll_output(1, false) }
+    else if code == terminal.KEY_PAGE_UP { a.scroll_output(page, true) }
+    else if code == terminal.KEY_PAGE_DOWN { a.scroll_output(page, false) }
+    else if code == terminal.KEY_HOME { a.scroll_output(std.u64.MAX / 2, true) }
+    else if code == terminal.KEY_END { a.scroll_output(std.u64.MAX / 2, false) }
+    // Nothing is typed here.
+    else if !is_text_key(code, mods) && code != terminal.KEY_ENTER { return .None }
+    .Some(.Redraw)
+}
+
+priv fn state_words(o: Output) -> str {
+    match o.status { "running" => "Running", "timeout" => "Timed out", "killed" => "Killed", _ => if o.exit is .Some(n) { "Exited · code $n" } else { "Exited" } }
+}
+
+fn App.draw_output(mut a: App, cols: u64, rows: u64, mut v: tui.View<Msg>) {
+    let .Some(o) = a.read.output else { return }
+    let p = a.colors
+    let wide = std.num.min(116, if cols > 4 { cols - 4 } else { cols })
+    let inner = if wide > 4 { wide - 4 } else { 1 }
+    let command = Page.new()
+    wrap(styled(clean(o.command), .Muted), Frame { width: inner }, mut command)
+    if command.len() > 3 { command.truncate(3) }
+    let body = Page.new()
+    let empty = o.text.trim_view().is_empty()
+    wrap(styled(if !empty { o.text.trim_end_view().to_owned() } else if o.known { "No captured output. Output redirected to files is not shown here." } else { "Loading output…" }, .Base), Frame { width: inner }, mut body)
+    let extra = command.len() + 8 + (if o.cut { 2 } else { 0 }) + (if o.why.is_empty() { 0 } else { 2 })
+    let room = std.num.max(std.num.min(std.num.max(rows * 6 / 10, 9) - 6, if rows > extra { rows - extra } else { 1 }), 1)
+    let up = std.num.min(o.up, body.len() - std.num.min(body.len(), room))
+    let from = body.len() - std.num.min(body.len(), room) - up
+    let next = o.clone()
+    next.rows = body.len()
+    next.room = room
+    next.up = up
+    let why = o.why.clone()
+    let (cut, state, copied) = (o.cut, state_words(o), o.copied.clone())
+    a.read.output = .Some(next)
+    v.overlay("output", tui.Overlay { width: cells(wide), background: p.panel, padding: .xy(2, 1), backdrop_alpha: p.veil() }) { mut v =>
+        v.row(tui.Box { width: .Fill, gap: 2 }) { mut v =>
+            v.text("Shell output", .{ foreground: p.ink(.Base), bold: true, width: .Fill })
+            v.text(state, .{ foreground: p.ink(.Muted) })
+            v.text("esc", .{ foreground: p.ink(.Muted) })
+        }
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        for i in 0..command.len() { v.text(command.line(i).text, .{ foreground: p.ink(.Muted), width: .Fill }) }
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        if cut { v.text("Earlier output omitted · showing recent output", .{ foreground: p.ink(.Muted) }); v.spacer(.Hug, .Fixed { cells: 1 }) }
+        for i in 0..room { v.text(if from + i < body.len() { body.line(from + i).text } else { "" }, .{ foreground: p.ink(.Base), width: .Fill, height: .Fixed { cells: 1 } }) }
+        if !why.is_empty() { v.spacer(.Hug, .Fixed { cells: 1 }); v.text(why, .{ foreground: p.ink(.Error), width: .Fill }) }
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        v.row(tui.Box { width: .Fill, gap: 3 }) { mut v =>
+            v.spacer(.Fill, .Hug)
+            for (words, sign) in [("follow", "end"), ("copy command", "c"), ("copy output", "o")] {
+                let done = !copied.is_empty() && words == "copy $copied"
+                v.rich(.{}) { mut v =>
+                    v.span(if done { "✓ copied" } else { words }, .{ foreground: p.ink(if done { .Added } else { .Base }) })
+                    if !done { v.span(" $sign", .{ foreground: p.ink(.Muted) }) }
+                }
+            }
+        }
+    }
+}
+
+// --- In the conversation ---
+
+/// The command in the conversation that runs and whose output is on no event: one that the person ran, or one of the
+/// model while its box is open. As message and part.
+priv fn App.runs_open(a: App) -> Option<(u64, u64)> {
+    let i = a.chat.shown_to()
+    // Those of the last turns are enough: earlier ones have ended.
+    let least = i - std.num.min(i, 20)
+    while i > least {
+        i -= 1
+        let m = a.chat.messages[i]
+        if m.role != .Shell && (m.completed > 0 || (a.options.verbosity == "low" && a.open.is_empty())) { continue }
+        for k in 0..m.parts.len() {
+            let p = m.parts[k]
+            if p.kind == .Tool && p.status == .Running && !p.shell.is_empty() && (p.output.is_empty() || p.shell == a.read.follows) { return .Some((i, k)) }
+        }
+    }
+    .None
+}
+
+/// Begins to ask for the output of a command that runs in the conversation, once a second.
+fn App.watch_running(mut a: App) {
+    let id = if a.runs_open() is .Some((m, k)) { a.chat.messages[m].parts[k].shell.clone() } else { "" }
+    if id == a.read.follows { return }
+    a.read.follows = id
+    a.read.followed = 0
+    a.ask_follow()
+}
+
+fn App.ask_follow(mut a: App) {
+    if a.read.follows.is_empty() { return }
+    let id = a.read.follows.clone()
+    a.ask_part(.Read, .Get, "/api/shell/${encoded(id)}/output?cursor=${a.read.followed}&limit=$TAIL_BYTES&${a.chat_place()}", "", "follow", id)
+}
+
+fn App.follow_replied(mut a: App, ok: bool, body: str, about: str) {
+    if about != a.read.follows || about.is_empty() { return }
+    if ok && (std.json.Value.parse(body) ?? std.json.Value.Null).get_view("data") is .Some(d) {
+        let (more, at) = (text_at(d, "output"), num_at(d, "cursor"))
+        if a.runs_open() is .Some((m, k)) && !more.is_empty() {
+            let text = "${a.chat.messages[m].parts[k].output}$more"
+            if text.len() > TAIL_BYTES { text = text[text.floor_char_boundary(text.len() - TAIL_BYTES)..text.len()].clone() }
+            a.chat.messages[m].parts[k].output = text
+            a.chat.touch(m)
+            a.chat.rev += 1
+        }
+        if at > a.read.followed { a.read.followed = at }
+        // There is more than fits in one answer.
+        if at < num_at(d, "size") && !more.is_empty() { a.ask_follow(); return }
+    }
+    a.wake_in(.Output, LOOK_MS)
+}

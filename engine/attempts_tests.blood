@@ -1,0 +1,78 @@
+namespace engine
+
+/// Waits until an attempt has an address or has ended.
+fn Hub.settled(h: Hub, id: str) -> Attempt {
+    let pause = std.sync.Semaphore.new(0)
+    for _ in 0..300 {
+        let a = h.attempt(id) ?? Attempt { id: "", of: "", who: "" }
+        if !a.url.is_empty() || a.end != .Pending { return a }
+        let _ = pause.acquire_timeout(1, std.time.millis(10))
+    }
+    Attempt { id: "", of: "", who: "" }
+}
+
+/// Goes through the browser with made-up addresses.
+fn Hub.goes(h: Hub, a: Attempt, slot: u64) -> Result<(), SignInFault> needs { Io, Parts } {
+    try h.through_browser(a, SignIn { who: "X" }, h.slots[slot].stop, { redirect, state => .Ok(with_query("https://x.example/auth", [("redirect_uri", redirect.clone()), ("state", state.clone())])) }, { r => if r.code == "good" { .Ok(()) } else { .Err(SignInFault { text: "wrong code" }) } })
+}
+
+test "a sign-in tells the screen its address, and ends with one that is pasted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("attempts")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_hub(stage_setup(t.path(), false)) { h =>
+            let a = h.new_attempt("mcp:x", "X")
+            let slot = h.partner_slot("login ${a.id}") ?? 0
+            assert slot == MAX_RUNS - 1
+            scope {
+                let work = fork { h.goes(a, slot) }
+                let open = h.settled(a.id)
+                assert open.url.starts_with("https://x.example/auth?redirect_uri=http%3A//127.0.0.1%3A")
+                let state = open.url[(open.url.find("state=") ?? 0) + 6..].clone()
+                let todo: Vec<Job> = []
+                let at = "/api/integration/mcp%3Ax/connect/oauth/${a.id}"
+                assert h.answer(Call { number: 1, method: "GET", path: at.clone(), body: "" }, mut todo).1.contains("\"status\":\"pending\"")
+                assert h.answer(Call { number: 1, method: "GET", path: "/api/integration/other/connect/oauth/${a.id}", body: "" }, mut todo).0 == 404
+                assert h.answer(Call { number: 1, method: "POST", path: "$at/complete", body: "{\"code\":\" \"}" }, mut todo).0 == 400
+                assert h.answer(Call { number: 1, method: "POST", path: "$at/complete", body: "{\"code\":\"http://127.0.0.1:1/callback?code=good&state=$state\"}" }, mut todo).0 == 204
+                assert std.tasks.Task.join_ok(move work).is_ok()
+            }
+            assert told_so_far(h).contains("integration.attempt.updated")
+        }
+    }
+}
+
+test "a sign-in can be called off, and a new one takes the place of an old one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("attempts")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_hub(stage_setup(t.path(), false)) { h =>
+            let a = h.new_attempt("mcp:x", "X")
+            let slot = h.partner_slot("login ${a.id}") ?? 0
+            scope {
+                let work = fork { h.goes(a, slot) }
+                let _ = h.settled(a.id)
+                let b = h.new_attempt("mcp:x", "X")
+                let first = std.tasks.Task.join_ok(move work)
+                assert first is .Err(e) && e.text.contains("cancelled")
+                assert b.id != a.id && !h.slots[h.partner_slot("login ${b.id}") ?? 0].stopped()
+            }
+        }
+    }
+}
+
+test "what cannot be signed in to says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("attempts")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_hub(stage_setup(t.path(), false)) { h =>
+            let todo: Vec<Job> = []
+            assert h.answer(Call { number: 1, method: "POST", path: "/api/integration/nobody/connect/oauth", body: "{}" }, mut todo).0 == 404 && todo.is_empty()
+            // The task of an attempt that fails leaves the reason behind and its place free.
+            let a = h.new_attempt("nobody", "Nobody")
+            h.run_login(a.id)
+            let after = h.attempt(a.id) ?? a
+            assert after.end == .Failed && !after.message.is_empty() && !h.has_partner("login ${a.id}")
+        }
+    }
+}

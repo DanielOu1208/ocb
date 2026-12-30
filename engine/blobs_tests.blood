@@ -1,0 +1,143 @@
+namespace engine
+
+test "a file is kept once, for this user only, under a name nobody can choose" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("blobs")?
+        defer std.test.TempDir.close_quiet(move t)
+        let data = t.path().clone()
+        let hash = keep_blob(data, b"abc")?
+        assert hash == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && keep_blob(data, b"abc")? == hash
+        let path = blob_path(data, hash) ?? ""
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600 && std.sys.Fs.stat("$data/files")?.mode & 0o777 == 0o700
+        assert read_blob(data, hash) == .Some(b"abc")
+        for bad in ["", "..", "../auth.json", "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD", "${hash}x"] { assert blob_path(data, bad).is_none() }
+        assert attach_base64(data, "not base64!", "image/png", "x").is_none()
+        let .Some(a) = attach_base64(data, "YWJj", "text/plain", "x") else { assert false; return }
+        assert a.hash == hash && a.size == 3
+        // A picture goes by what is in it: a provider refuses one that is none, and all that is said later.
+        assert attach_base64(data, "YWJj", "image/png", "x.png").is_none()
+        let .Some(p) = attach_base64(data, SMALL_PNG, "image/jpeg", "x.jpg") else { assert false; return }
+        assert p.mime == "image/png" && p.size == 70
+        // One that is too large is made smaller, as those that a person attaches.
+        if std.sys.Fs.exists(SIPS)? {
+            std.sys.Fs.write("$data/a.png", std.enc.base64_decode_vec(SMALL_PNG, .Standard)?)?
+            let cmd = std.sys.command(SIPS)
+            cmd.args = ["-z", "2400", "2400", "$data/a.png", "--out", "$data/b.png"]
+            cmd.stdout = .Null
+            let _ = std.sys.Process.run_status(cmd)?
+            let big = std.sys.Fs.read("$data/b.png")?
+            assert picture_size(big) == .Some((2400, 2400))
+            let .Some(q) = attach_base64(data, std.enc.base64_str(big, .Standard), "image/png", "b.png") else { assert false; return }
+            assert picture_size(read_blob(data, q.hash) ?? []) == .Some((2000, 2000))
+        }
+    }
+}
+
+/// One red dot.
+priv const SMALL_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+priv fn picture(hash: str) -> Attached { Attached { hash: hash.clone(), mime: "image/png", name: "a.png", size: 3 } }
+
+test "a session keeps its files, shows them without what is in them, and takes them along when it goes" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("blobs")?
+        defer std.test.TempDir.close_quiet(move t)
+        let data = t.path().clone()
+        let (one, two) = (keep_blob(data, b"one")?, keep_blob(data, b"two")?)
+        let text = Attached { hash: two.clone(), mime: "text/plain", name: "b.txt", size: 3, from: "file:///p/b.txt", mention: "@b.txt", start: 4, end: 10 }
+        for sid in ["ses_a", "ses_b"] {
+            save_info(data, SessionInfo { id: sid.clone(), directory: "/p", parent: if sid == "ses_b" { "ses_a" } else { "" } })?
+            save_queued(data, sid, Queued { prompt: Saved { id: "msg_1", kind: .User, text: "see @b.txt", files: [text.clone()], created: 1 }, pid: 1 })?
+        }
+        assert queued_prompts(data, "ses_a")[0].prompt.files == [text.clone()]
+        save_queued(data, "ses_a", Queued { prompt: Saved { id: "msg_9", kind: .Report, text: "found", about: "a search", created: 1 }, pid: 1 })?
+        assert queued_prompts(data, "ses_a")[1].prompt.kind == .Report && queued_prompts(data, "ses_a")[1].prompt.about == "a search"
+        let tool: Piece = .Tool { id: "c", name: "read", args: "{}", state: .Done, text: "ok", metadata: "{}", error: "", files: [picture(one)] }
+        save_message(data, "ses_a", Saved { id: "msg_1", kind: .User, text: "see @b.txt", files: [text.clone()], created: 1 })?
+        save_message(data, "ses_a", Saved { id: "msg_2", kind: .Assistant, pieces: [tool.clone()], completed: 2 })?
+        save_message(data, "ses_a", Saved { id: "msg_3", kind: .Report, text: "found", about: "a search" })?
+        let .Some(s) = load_session(data, "ses_a") else { assert false; return }
+        assert s.messages.len() == 3 && s.messages[0].files == [text.clone()] && s.messages[1].pieces == [tool.clone()] && s.messages[2].about == "a search"
+        assert load_session(data, "ses_b").is_some() && (load_session(data, "ses_b") ?? Session { info: SessionInfo { id: "", directory: "" }, messages: [] }).info.parent == "ses_a"
+        // The screen gets its pages, and a session its info, without the rest being read.
+        for newest_first in [true, false] { for limit in 0u64..3 { assert session_page(data, "ses_a", newest_first, limit, "") == messages_json(s.messages, newest_first, limit, "") } }
+        assert session_totals(data, "ses_b") is .Some((info, _)) && info.parent == "ses_a"
+        let shown = json_of(messages_json(s.messages, false, 0, "")).get("data")?
+        let f = shown.at(0)?.get("files")?.at(0)?
+        assert ocb.text_at(f, "uri") == "media:$two" && ocb.text_at(f, "mime") == "text/plain" && f.get("source")?.encode() == "{\"type\":\"uri\",\"uri\":\"file:///p/b.txt\"}"
+        assert f.get("mention")?.encode() == "{\"start\":4,\"end\":10,\"text\":\"@b.txt\"}"
+        assert shown.at(1)?.get("content")?.at(0)?.get("state")?.get("content")?.at(1)?.encode() == "{\"type\":\"file\",\"uri\":\"media:$one\",\"mime\":\"image/png\",\"name\":\"a.png\"}"
+        assert ocb.text_at(shown.at(2)?, "type") == "synthetic" && ocb.text_at(shown.at(2)?, "description") == "a search"
+        // The other session still has one of the two.
+        delete_session(data, "ses_a")?
+        assert blob_path(data, one).is_none() && blob_path(data, two).is_some()
+        delete_session(data, "ses_b")?
+        assert blob_path(data, two).is_none()
+    }
+}
+
+test "files a model cannot take, and files that are gone, become words" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("blobs")?
+        defer std.test.TempDir.close_quiet(move t)
+        let data = t.path().clone()
+        let hash = keep_blob(data, b"x")?
+        let gone = Attached { ..picture(hash_of(b"never kept")) }
+        let turns: Vec<Turn> = [Turn { who: .User, blocks: [.File { file: picture(hash) }, .File { file: gone }, .Result { id: "c", text: "ok", failed: false, files: [picture(hash)] }] }]
+        let blind = turns.clone()
+        ready_files(mut blind, ModelInfo { id: "m", provider: "p", name: "" }, data)
+        assert blind[0].blocks[0] is .Text { text } && text.contains("does not support image input")
+        assert blind[0].blocks[1] is .Text { text } && text.contains("is not there any more")
+        assert blind[0].blocks[2] is .Result { text, files, .. } && text.starts_with("ok\nERROR") && files.is_empty()
+        ready_files(mut turns, ModelInfo { id: "m", provider: "p", name: "", sees: true }, data)
+        assert turns[0].blocks[0] is .File { .. } && turns[0].blocks[2] is .Result { files, .. } && files.len() == 1
+    }
+}
+
+test "files reach both APIs whole, and only while the request is sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("blobs")?
+        defer std.test.TempDir.close_quiet(move t)
+        let data = t.path().clone()
+        // Longer than one piece, and with a character across its end.
+        let big: Vec<u8> = []
+        for i in 0..HOLE_PIECE * 2 + 5 { big.push((i * 7 % 251).to_u8()) }
+        let long = "@first \"quoted\" \\ line\n${std.text.repeat("é", HOLE_PIECE)}\tend"
+        let png = Attached { hash: keep_blob(data, big)?, mime: "image/png", name: "a.png", mention: "@a.png", size: big.len() }
+        let pdf = Attached { hash: keep_blob(data, b"%PDF")?, mime: "application/pdf", name: "d.pdf" }
+        let text = Attached { hash: keep_blob(data, long)?, mime: "text/plain", name: "t.txt", from: "file:///p/t.txt" }
+        let folder = Attached { hash: keep_blob(data, "a\nb")?, mime: "application/x-directory", from: "file:///p/sub%20dir" }
+        with_fake([]) { url =>
+            for wire in [Wire.OpenAi, Wire.Anthropic] {
+                let call = call_for("text")
+                call.data = data.clone()
+                call.turns = [
+                    Turn { who: .User, blocks: [.Text("look"), .File { file: png.clone() }, .File { file: text.clone() }, .File { file: folder.clone() }] },
+                    Turn { who: .Model, blocks: [.Call { id: "c1", name: "read", args: "{}" }] },
+                    Turn { who: .User, blocks: [.Result { id: "c1", text: "here", failed: false, files: [png.clone(), pdf.clone()] }] },
+                ]
+                let _ = deltas_of(fake(url, wire), call)?
+                let all = requests(url)?
+                let sent = all.at(all.len() - 1)?.get("body")?
+                let list = sent.get("messages")?
+                let first = list.at(if wire is .OpenAi && ocb.text_at(list.at(0)?, "role") == "system" { 1 } else { 0 })?.get("content")?
+                let last = list.at(list.len() - 1)?.get("content")?
+                let encoded = std.enc.base64_str(big, .Standard)
+                if wire is .OpenAi {
+                    assert first.len() == 5 && ocb.text_at(first.at(1)?, "text") == "Attached file: a.png"
+                    assert ocb.text_at(first.at(2)?.get("image_url")?, "url") == "data:image/png;base64,$encoded"
+                    assert last.len() == 3 && ocb.text_at(last.at(2)?.get("file")?, "file_data") == "data:application/pdf;base64,JVBERg==" && ocb.text_at(last.at(2)?.get("file")?, "filename") == "d.pdf"
+                    assert ocb.text_at(list.at(list.len() - 2)?, "role") == "tool" && ocb.text_at(list.at(list.len() - 2)?, "content") == "here"
+                } else {
+                    assert first.len() == 5 && ocb.text_at(first.at(2)?.get("source")?, "data") == encoded && ocb.text_at(first.at(2)?.get("source")?, "media_type") == "image/png"
+                    let parts = last.at(0)?.get("content")?
+                    assert parts.len() == 3 && ocb.text_at(parts.at(0)?, "text") == "here" && ocb.text_at(parts.at(2)?, "type") == "document"
+                    // The mark for the cache comes after everything else.
+                    assert last.at(0)?.get_view("cache_control").is_some()
+                }
+                assert ocb.text_at(first.at(3)?, "text") == "\n\nAttached file: t.txt\n\n$long"
+                assert ocb.text_at(first.at(4)?, "text") == "\n\nAttached directory: /p/sub dir\n\na\nb"
+            }
+        }?
+    }
+}

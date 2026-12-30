@@ -1,0 +1,380 @@
+namespace ocb
+
+/// What a request was for, so its reply can be routed.
+@derive(Copy, Eq, Show)
+pub enum Tag { Created, Sent, History, Older, Inbox, Asks, Forms, Session, Parent, Sessions, Models, Default, Providers, Agents, Commands, Switched, Answered, Links, Keyed, Done, Project, Mcp, Plugins, Login, Files, Children, Tab, Area }
+
+pub struct Req {
+    pub tag: Tag
+    pub method: http.Method
+    pub path: str
+    pub body: str = ""
+    /// What the reply is about: the session loaded, the prompt sent or the request answered.
+    pub about: str = ""
+}
+
+/// Everything that can happen to the app.
+pub enum Msg {
+    Online
+    Offline { why: str }
+    Event { json: str }
+    /// Something happened that was too big to take in.
+    Missed
+    Reply { tag: Tag, status: u16, body: str, about: str = "" }
+    /// A list, boxed because every slot of the queue is as big as the biggest message.
+    Listed { tag: Tag, about: str = "", found: Box<Found> }
+    Tick
+    /// Something is due that `wake_in` asked for.
+    Rang
+    /// What the person's editor says over the connection `link`, or nothing when that has ended.
+    Beside { link: u64, said: str }
+    /// The window was closed, or the system wants the program to end.
+    Leave
+    /// Ctrl-C, once the screen has closed. Before that it is a key.
+    Hurry
+    /// A click on an entry of the open menu.
+    Pick { key: str }
+    Toggle { key: str }
+    /// A click on an answer to the permission request `id`.
+    Answer { id: str, at: u64 }
+    /// A click on a row of a question.
+    Choose { at: u64 }
+    /// A click on something that opens a menu.
+    Show { menu: Menu }
+    /// A click on a session's tab, or on the plus sign when there is no session.
+    Tab { sid: str }
+}
+
+/// Where the server is, and the header that opens it.
+pub struct Server {
+    pub url: str
+    pub auth: str
+}
+
+bundle Wire = { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, http.Tls, std.tasks.Tasks }
+
+/// Where OpenCode keeps its service registration and the models used lately.
+pub fn state_file(name: str) -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.local/state"
+    "$root/opencode/$name"
+}
+
+/// The full path of a directory, or `None` when `path` is not one.
+pub fn project_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    let full = std.path.resolve(path) ?? return .None
+    let st = std.sys.Fs.stat(full) ?? return .None
+    if st.kind == .Dir { .Some(full) } else { .None }
+}
+
+pub fn basic_auth(user: str, password: str) -> str {
+    let raw = std.bytes.of_str("$user:$password")
+    let out: Vec<u8> = Vec.filled<u8>(std.enc.base64_encoded_len(raw.len(), .Standard), 0)
+    let n = std.enc.base64_encode_into(raw, .Standard, mut out)
+    "Basic ${std.text.from_utf8_lossy(out.view_of()[0..n])}"
+}
+
+/// Reads OpenCode's service registration. `None` when there is none.
+pub fn parse_registration(text: str) -> Option<Server> {
+    let v = std.json.Value.parse(text) ?? return .None
+    let url = text_at(v, "url")
+    if !is_local(url) { return .None }
+    .Some(Server { url, auth: basic_auth("opencode", text_at(v, "password")) })
+}
+
+/// The password must only ever go to this machine, so nothing but a port may follow the host:
+/// in `http://127.0.0.1:x@evil.example` the real host comes last.
+priv fn is_local(url: str) -> bool {
+    for host in ["http://127.0.0.1:", "http://localhost:"] {
+        if !url.starts_with(host) { continue }
+        let port = std.num.parse_u64(url[host.len()..url.len()]) ?? return false
+        return port > 0 && port < 65536
+    }
+    false
+}
+
+/// The address that `--server` names, without a `/` at its end, or what is wrong with it. Nothing but a port may follow
+/// the host: in `http://good.example@evil.example` the real host comes last.
+pub fn server_address(text: str) -> Result<str, str> {
+    let bare = if text.starts_with("http://") { text[7..].clone() } else { text.clone() }
+    if bare.ends_with("/") { bare = bare[..bare.len() - 1].clone() }
+    // A host without `http://` is reached by https, as in OpenCode, unless it is this computer.
+    let first = bare[..bare.find(":") ?? bare.len()].clone()
+    let local = first == "localhost" || (first.starts_with("127.") && first.skip_bytes(0, { b => b == '.' || (b >= '0' && b <= '9') }) == first.len()) || bare.starts_with("[::1]")
+    if text.starts_with("https://") || (!text.contains("://") && !local) { return .Err("ocb reaches servers only by http://. For one that wants https, open a way to it with `ssh -L 4096:localhost:4096 HOST` and name http://localhost:4096") }
+    let wrong: Result<str, str> = .Err("Expected an http server URL such as http://localhost:4096")
+    // The colons of an IPv6 address stand in brackets.
+    let end = if bare.starts_with("[") { (bare.find("]") ?? return wrong) + 1 } else { bare.find(":") ?? bare.len() }
+    let host = bare[..end].clone()
+    let name = if host.starts_with("[") { host[1..host.len() - 1].clone() } else { host.clone() }
+    let six = host.starts_with("[")
+    if name.is_empty() || name.skip_bytes(0, { b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (if six { b == ':' } else { b == '.' || b == '-' || b == '_' }) }) < name.len() { return wrong }
+    if end < bare.len() {
+        let port = std.num.parse_u64(bare[std.num.min(end + 1, bare.len())..]) ?? return wrong
+        if bare.byte(end) != ':' || port == 0 || port > 65535 { return wrong }
+    }
+    .Ok("http://$bare")
+}
+
+/// Stands for the file that `find_server` reads when the person named the server: its address and what opens it, which
+/// goes nowhere else. Redirects are never followed.
+pub fn named_server(url: str, password: str) -> str { "$url\n${if password.is_empty() { "" } else { basic_auth("opencode", password) }}" }
+
+/// Why the server that was named cannot be used, or nothing.
+pub fn server_trouble_at(named: str) -> str needs { Wire } {
+    let s = find_server(named) ?? return ""
+    let status = ping(s) catch { e => return "Could not reach server at ${s.url}: ${reason(e)}" }
+    if status == 200 { "" }
+    else if status == 401 { if s.auth.is_empty() { "Server at ${s.url} requires a password; set OPENCODE_PASSWORD" } else { "Server at ${s.url} rejected the password" } }
+    else { "Server at ${s.url} did not provide a compatible V2 health response: it answered $status" }
+}
+
+pub fn find_server(file: str) -> Option<Server> needs { std.sys.Fs } {
+    if file.starts_with("http://") { let at = file.find("\n") ?? file.len(); return .Some(Server { url: file[..at].clone(), auth: file[std.num.min(at + 1, file.len())..].clone() }) }
+    let text = std.sys.Fs.read_text(file) ?? return .None
+    parse_registration(text)
+}
+
+/// Replies are read in small pieces, because every read makes a buffer of this size.
+const READ_BYTES: u64 = 4096
+
+const LOCAL: http.StreamConfig = http.StreamConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: READ_BYTES }
+
+/// A request with the password header. A password that cannot be a header is left out, and the
+/// server then answers 401.
+priv fn open_request(method: http.Method, url: str, auth: str) -> http.ClientRequest {
+    if auth.is_empty() { return http.ClientRequest.new(method, url) }
+    http.ClientRequest.new(method, url).with_header("authorization", auth) ?? http.ClientRequest.new(method, url)
+}
+
+priv fn open_call(s: Server, method: http.Method, path: str, body: str, total_ms: u64) -> http.HttpStream needs { Wire } fails { http.ClientError } {
+    let req = open_request(method, "${s.url}$path", s.auth)
+        .with_timeout(http.ClientTimeout { connect_ms: 2_000, headers_ms: total_ms, total_ms, idle_ms: total_ms })
+    if !body.is_empty() { req = req.with_json_body(body) }
+    http.HttpStream.open(req, LOCAL)?
+}
+
+/// Sends one request and turns its reply into a message. Lists can be long, so they are read entry
+/// by entry as they arrive, with no limit: a chat with a few pictures in it is many megabytes.
+pub fn answer(s: Server, r: Req) -> Msg needs { Wire } fails { http.ClientError } {
+    let stream = open_call(s, r.method, r.path, r.body, 60_000)?
+    defer http.HttpStream.close(move stream)
+    let status = stream.status()
+    let about = r.about.clone()
+    // The server repeats all of a prompt it took. That can be more than is read at once, and is no use.
+    if stream.is_ok() && r.tag == .Sent { return .Reply { tag: r.tag, status, body: "", about } }
+    if !stream.is_ok() || !r.tag.is_list() { return .Reply { tag: r.tag, status, body: stream.read_all_text()?, about } }
+    let found = Found.roomy(r.tag)
+    let cut = Cutter.new()
+    while stream.next_chunk()? is .Some(piece) { cut.feed(piece) { d => found.add(r.tag, d) } }
+    if !cut.whole { return .Reply { tag: r.tag, status: 0, body: "The server's answer was cut short", about } }
+    found.past.next = cut.next.clone()
+    .Listed { tag: r.tag, about, found: Box.new(move found) }
+}
+
+/// A reply that is here as a whole, as a message.
+pub fn reply_to(tag: Tag, about: str, status: u16, body: str) -> Msg {
+    if status < 200 || status > 299 || !tag.is_list() { return .Reply { tag, status, body: body.clone(), about: about.clone() } }
+    let found = Found.roomy(tag, body.len())
+    let cut = Cutter.new()
+    cut.feed(body) { d => found.add(tag, d) }
+    found.past.next = cut.next.clone()
+    .Listed { tag, about: about.clone(), found: Box.new(move found) }
+}
+
+/// What went wrong, without the address in front. That is long and says nothing.
+fn reason(e: http.ClientError) -> str {
+    let all = e.describe()
+    let at = all.find(": ") ?? return all
+    all[at + 2..all.len()].clone()
+}
+
+/// The events the app draws from. Others never leave the server. OpenCode's server refuses the whole
+/// stream when it does not know one of them, or keeps it to itself: see `PUBLIC` in bench/fake_server.py.
+const EVENTS: [str; 68] = [
+    "session.inbox.enqueued", "session.inbox.delivered", "session.inbox.cancelled",
+    "session.execution.started", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted",
+    "session.idle", "session.renamed", "session.agent.selected", "session.model.selected",
+    "session.step.started", "session.step.ended", "session.step.failed", "session.retry.scheduled",
+    "session.text.started", "session.text.delta", "session.text.ended",
+    "session.reasoning.started", "session.reasoning.delta", "session.reasoning.ended",
+    "session.tool.input.started", "session.tool.called", "session.tool.success", "session.tool.failed",
+    "session.shell.started", "session.shell.ended",
+    "session.compaction.started", "session.compaction.ended", "session.compaction.failed",
+    "session.revert.committed", "session.created", "session.deleted",
+    "permission.asked", "permission.replied", "form.created", "form.replied", "form.cancelled",
+    "model.updated", "provider.updated", "agent.updated", "command.updated",
+    "mcp.status.changed", "plugin.updated",
+    "session.step.first-token", "session.step.streamed", "session.tool.progress", "session.usage.updated", "session.skill.activated",
+    "session.revert.staged", "session.revert.cleared", "session.compaction.delta", "session.inbox.delivery.changed",
+    "session.moved", "session.archived", "session.unarchived", "session.forked",
+    "shell.created", "shell.exited", "shell.deleted", "skill.updated", "reference.updated", "config.updated",
+    "credential.updated", "credential.switched", "vcs.branch.updated", "worktree.updated", "project.updated",
+]
+
+/// Whether the engine in this program says something that OpenCode's server does not, or that only
+/// matters here.
+fn is_own_event(kind: str) -> bool { kind.starts_with("integration.") || kind.starts_with("project.settings.") || kind == "fs.indexed" || kind == "session.goal.changed" || kind == "formatter.missing" || kind == "session.foreign.failed" }
+
+pub fn events_path() -> str {
+    let out = "/api/event"
+    let first = true
+    for e in EVENTS {
+        out.push(if first { "?types=" } else { "&types=" })
+        out.push(e)
+        first = false
+    }
+    out
+}
+
+/// Queues one of several messages, which are followed by a wake. A full queue needs that wake now: the
+/// screen may be asleep, and then never makes room. False once the app is closing.
+pub fn enqueue(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, move m: Msg) -> bool needs { terminal.TermWakeSys } {
+    match move inbox.try_send(move m) {
+        .Ok(_) => true,
+        .Err(e) => match move e {
+            .Full { item } => {
+                let _ = waker.wake()
+                inbox.send(move item).is_ok()
+            },
+            .Closed { item: _ } => false,
+        },
+    }
+}
+
+/// Queues a message for the screen's thread and wakes it. False once the app is closing.
+pub fn deliver(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, move m: Msg) -> bool needs { terminal.TermWakeSys } {
+    let ok = inbox.send(move m).is_ok()
+    if ok { let _ = waker.wake() }
+    ok
+}
+
+/// How long the stream rests after waking the screen. With a timer's usual delay that is one frame
+/// at 60 Hz. Text that comes faster is drawn together, and the first of it is drawn at once.
+pub const FRAME_MS: i64 = 15
+
+/// The message for the next event in a piece of the stream, or `.None` at its end.
+fn next_event(mut parser: http.SseParser, bytes: [u8], mut at: u64) -> Option<Msg> {
+    // The parser refuses a line over 1 MiB, such as a tool's picture, and goes on after it.
+    let ev = parser.step(bytes, mut at) ?? return .Some(.Missed)
+    let .Some(e) = ev else { return .None }
+    if e.data.contains("\"type\":\"server.connected\"") { .Some(.Online) } else { .Some(.Event { json: e.data.clone() }) }
+}
+
+/// Reads the event stream until it ends. Returns why it did.
+priv fn listen(s: Server, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) -> str needs { Wire, terminal.TermWakeSys } fails { http.ClientError } {
+    let req = open_request(.Get, "${s.url}${events_path()}", s.auth)
+        .with_timeout(http.ClientTimeout { connect_ms: 2_000, headers_ms: 10_000, total_ms: 0, idle_ms: 0 })
+    let stream = http.HttpStream.open(req, LOCAL)?
+    defer http.HttpStream.close(move stream)
+    if !stream.is_ok() { return "The server answered ${stream.status()}" }
+    let parser = http.SseParser.new()
+    while stream.next_chunk()? is .Some(bytes) {
+        let at: u64 = 0
+        let any = false
+        while true {
+            let .Some(m) = next_event(mut parser, bytes, mut at) else { break }
+            if !enqueue(inbox, waker, move m) { return "" }
+            any = true
+        }
+        if any { let _ = waker.wake() }
+        // After a fuller read there is more to fetch now, such as the rest of a tool's output.
+        if bytes.len() < READ_BYTES / 2 { std.tasks.sleep(std.time.millis(FRAME_MS)) ?? return "" }
+    }
+    "Lost the server, reconnecting"
+}
+
+priv fn opencode_binary() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("OPENCODE_BIN") is .Some(p) { return p }
+    let home = "${std.sys.Env.var("HOME") ?? ""}/.opencode/bin/opencode"
+    if std.sys.Fs.exists(home) ?? false { home } else { "opencode" }
+}
+
+/// The status the server answers with, whatever it is.
+priv fn ping(s: Server) -> u16 needs { Wire } fails { http.ClientError } {
+    let reply = open_call(s, .Get, "/api/info", "", 3_000)?
+    defer http.HttpStream.close(move reply)
+    reply.status()
+}
+
+/// Starts OpenCode's own background service when none answers. It keeps running after this app
+/// closes, as it does for OpenCode's own client.
+pub fn ensure_server(file: str) needs { Wire, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if find_server(file) is .Some(s) {
+        let up: Option<u16> = try ping(s)
+        if up.is_some() { return }
+    }
+    std.sys.Stdio.eprintln("Starting the OpenCode server…")
+    let cmd = std.sys.command(opencode_binary())
+    cmd.args = ["service", "start"]
+    cmd.timeout_ns = 30_000_000_000
+    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if done.is_none() { std.sys.Stdio.eprintln("Could not start it. Is OpenCode installed?") }
+}
+
+/// Keeps the event stream open, finding the server again whenever it restarts.
+pub fn follow(file: str, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { Wire, std.tasks.Tasks, terminal.TermWakeSys } {
+    while !inbox.is_closed() {
+        let why = "No OpenCode server. Start one with: opencode service start"
+        if find_server(file) is .Some(s) {
+            try {
+                why = listen(s, inbox, waker)?
+            } catch {
+                e => { why = "Lost the server, reconnecting (${reason(e)})" },
+            }
+        }
+        if !deliver(inbox, waker, .Offline { why }) { return }
+        std.tasks.sleep(std.time.millis(700)) ?? return
+    }
+}
+
+/// Hands queued requests to the network tasks. With `apart`, reads have a queue of their own, so one
+/// that hangs cannot hold up an interrupt or an answer. The engine in this program never hangs.
+pub fn post(mut outbox: Vec<Req>, apart: bool, reads: std.sync.Channel<Req>, writes: std.sync.Channel<Req>) {
+    for r in move std.mem.take(mut outbox) {
+        let _ = if apart && r.method == .Get { reads.send(move r) } else { writes.send(move r) }
+    }
+}
+
+/// Sends queued requests in order until the queue closes. A page of earlier messages goes on its own:
+/// nothing depends on it, and until a late one came no other session could be opened. So does a look at
+/// a paste, which this program answers itself.
+pub fn send_all(file: str, reqs: std.sync.Channel<Req>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { Wire, Listening } {
+    let apart = std.sync.Channel.unbounded<Req>()
+    defer std.sync.Channel.release(move apart)
+    let beside = std.sync.Channel.unbounded<Req>()
+    defer std.sync.Channel.release(move beside)
+    scope {
+        let pages = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // Only once there is an editor somebody listens to it.
+        let listens = false
+        while true {
+            let r = reqs.recv() ?? break
+            if r.path == BESIDE {
+                let _ = beside.send(move r)
+                if !std.mem.replace(mut listens, true) { pages.push_linear(fork { keep_beside(beside, inbox, waker) }) }
+            } else if r.tag == .Older || r.path == LOOK {
+                // It travels in a channel, because a fork can only borrow what is outside it.
+                let _ = apart.send(move r)
+                pages.push_linear(fork { send_next(file, apart, inbox, waker) })
+            } else if !send_one(file, r, inbox, waker) { break }
+        }
+        pages.drain_with({ move t => std.tasks.Task.cancel(move t) })
+    }
+}
+
+priv fn send_next(file: str, reqs: std.sync.Channel<Req>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { Wire, std.sys.Process, terminal.TermWakeSys } {
+    let r = reqs.recv() ?? return
+    let _ = send_one(file, r, inbox, waker)
+}
+
+/// Sends one request and passes its reply on. False once the app is closing.
+priv fn send_one(file: str, r: Req, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) -> bool needs { Wire, std.sys.Process, terminal.TermWakeSys } {
+    if r.path == LOOK { return deliver(inbox, waker, look_at_paste(r)) }
+    let m: Msg = .Reply { tag: r.tag, status: 0, body: "The server is not running", about: r.about.clone() }
+    if find_server(file) is .Some(s) {
+        let body: Option<str> = (try with_pasted(r.body)).ok()
+        let .Some(whole) = body else { return deliver(inbox, waker, .Reply { tag: r.tag, status: 0, body: "What was pasted is not there any more. Paste it again.", about: r.about.clone() }) }
+        try { m = answer(s, Req { body: whole, path: r.path.clone(), about: r.about.clone(), tag: r.tag, method: r.method })? } catch { e => { m = .Reply { tag: r.tag, status: 0, body: "The server did not answer: ${reason(e)}", about: r.about.clone() } } }
+    }
+    deliver(inbox, waker, move m)
+}

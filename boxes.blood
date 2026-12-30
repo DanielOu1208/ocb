@@ -1,0 +1,565 @@
+namespace ocb
+
+// What takes the prompt's place: permission requests and the agent's questions.
+
+/// One row of a box, already laid out.
+pub struct BoxRow {
+    pub line: Line = Line {}
+    pub part: BoxPart = .Plain
+    /// How soon the row goes when the box is too high for the screen: see `AIR` and below. 0 stays.
+    pub spare: u64 = 0
+}
+
+// What can be spared, the least needed first.
+priv const AIR: u64 = 7
+priv const NOTE: u64 = 6
+/// The question itself, all but its first row.
+priv const QUESTION: u64 = 5
+/// The choices that are not highlighted.
+priv const OTHERS: u64 = 4
+/// All but one row of the text box, which scrolls.
+priv const TYPED: u64 = 3
+priv const TITLE: u64 = 2
+priv const HINTS: u64 = 1
+
+@derive(Copy, Eq)
+pub enum BoxPart {
+    Plain
+    /// A choice, and whether it is highlighted.
+    Pick { at: u64, on: bool }
+    /// The text box, this many rows high.
+    Input { rows: u64 }
+    /// The buttons and key hints at the bottom.
+    Keys
+}
+
+/// Rows a box may use for what can be long, so that it fits on the screen.
+priv fn body_room(rows: u64) -> u64 { if rows > 19 { rows - 16 } else { 3 } }
+
+/// Whether a window is so low that a box gets all of it.
+fn is_low(rows: u64) -> bool { rows < 9 }
+
+/// The highest a box can be: the title, one row of the conversation, a blank row on either side of
+/// that and the box's bottom edge stay, unless the window is too low for them.
+priv fn box_room(rows: u64) -> u64 { if is_low(rows) { rows } else { rows - 5 } }
+
+/// The narrowest a box can be: with less, a button would not fit.
+priv const BOX_WIDE: u64 = 13
+
+/// A row that only gives the box some air.
+priv fn air() -> BoxRow { BoxRow { spare: AIR } }
+
+/// Rows a box takes on the screen.
+fn height_of(rows: Vec<BoxRow>) -> u64 {
+    let n = rows.len()
+    for r in rows { if r.part is .Input { rows: high } { n += high - 1 } }
+    n
+}
+
+/// Takes out what can be spared, the least needed first and from the bottom up, until the box is
+/// `most` rows high. What Enter would do must never be pushed off the screen.
+priv fn squeeze(mut out: Vec<BoxRow>, most: u64) {
+    let high = height_of(out)
+    let over = if high > most { high - most } else { 0 }
+    for level in [AIR, NOTE, QUESTION, OTHERS, TYPED, TITLE, HINTS] {
+        if level == TYPED {
+            for r in mut out { if r.part is .Input { rows: n } {
+                let less = std.num.min(over, n - 1)
+                r.part = .Input { rows: n - less }
+                over -= less
+            } }
+        }
+        let i = out.len()
+        while i > 0 && over > 0 {
+            i -= 1
+            if out[i].spare == level {
+                let _ = std.Vec.remove(mut out, i) ?? return
+                if level == QUESTION && i > 0 { out[i - 1].line.cut() }
+                over -= 1
+            }
+        }
+    }
+}
+
+/// Shows that a text goes on after this row.
+priv fn Line.cut(mut l: Line) {
+    let start = l.text.len()
+    l.text.push(" …")
+    l.runs.push(Run { start, end: l.text.len(), ink: .Warn })
+}
+
+priv fn put_all(lines: Page, spare: u64, mut out: Vec<BoxRow>) {
+    for i in 0..lines.len() { out.push(BoxRow { line: lines.line(i), spare }) }
+}
+
+/// Adds at most `most` rows, and says how many are left out. That takes a row, so a single one never is.
+priv fn put_some(mut lines: Page, most: u64, spare: u64, mut out: Vec<BoxRow>) {
+    let total = lines.len()
+    if total == most + 1 { put_all(lines, spare, mut out); return }
+    lines.truncate(most)
+    put_all(lines, spare, mut out)
+    if total > most { out.push(BoxRow { line: one_line("… ${total - most} more rows", .Warn), spare }) }
+}
+
+/// Rows for something `total` rows long when `extra` others share the box. One goes to the note that
+/// says how much is hidden. None when it does not fit, which something without any rows can do too.
+priv fn part_room(total: u64, extra: u64, space: u64) -> Option<u64> {
+    if total + extra <= space { .Some(total) } else if space > extra + 1 { .Some(space - extra - 1) } else { .None }
+}
+
+/// Adds the rows of `all` from `a.ask_down` on, at most `most`, and says when there are others.
+/// Returns the row after the last one shown.
+priv fn put_part(mut a: App, all: Page, width: u64, most: u64, mut out: Vec<BoxRow>) -> u64 {
+    let total = all.len()
+    let from = std.num.min(a.ask_down, total - most)
+    a.ask_down = from
+    let to = from + most
+    for i in from..to { out.push(BoxRow { line: all.line(i) }) }
+    if total > most {
+        let said = "Rows ${from + 1} to $to of $total. ↑↓ shows the rest"
+        out.push(BoxRow { line: one_line(if width_of(said) > width + 3 { "${from + 1}-$to/$total ↑↓" } else { said }, .Warn) })
+    }
+    to
+}
+
+/// What stands in for a box that does not fit. No key answers it: see `App.cramped`.
+priv fn too_small(wide: u64, rows: u64) -> Vec<BoxRow> {
+    let out: Vec<BoxRow> = []
+    let said = Page.new()
+    wrap(styled("This window is too small to answer in. Make it bigger.", .Warn), Frame { width: if wide > 5 { wide - 5 } else { 1 } }, mut said)
+    said.truncate(box_room(rows))
+    put_all(said, 0, mut out)
+    out
+}
+
+/// A row that is not wrapped.
+priv fn row_of(move s: Styled) -> Line { Line { text: s.text.clone(), runs: s.runs.clone() } }
+
+priv fn one_line(text: str, i: Ink) -> Line { row_of(styled(text, i)) }
+
+/// A command as a shell shows it: each line after the first starts with a mark, so that a new command
+/// cannot pass for the rest of a wrapped one. Blank lines are counted, because many of them would push
+/// what follows out of sight.
+priv fn command_lines(command: str, width: u64, mut out: Page) {
+    let mark = "$$ "
+    let blank: u64 = 0
+    for line in command.split("\n") {
+        if line.trim().is_empty() { blank += 1; continue }
+        if blank > 0 { wrap(styled("> ($blank blank)", .Muted), Frame { width, hang: 2 }, mut out) }
+        blank = 0
+        wrap(styled("$mark${plainly(line)}", .Base), Frame { width, hang: 2 }, mut out)
+        mark = "> "
+    }
+}
+
+/// A command or a path with nothing in it that hides something.
+priv fn plainly(text: str) -> str { clean(engine.spelled_out(text).replace("\n", " ⏎ ")) }
+
+/// A request in OpenCode's words: a sign, a title, and lines that say more. Commands have no title.
+priv struct Told { sign: str = "", title: str = "", lines: Vec<str> = [] }
+
+priv fn App.told_ask(a: App, k: Ask) -> Told {
+    let first = if k.resources.is_empty() { "" } else { k.resources[0].clone() }
+    match k.action {
+        "edit" => Told { sign: "→", title: "Edit ${short_path(if first.is_empty() && !k.patches.is_empty() { k.patches[0].file.clone() } else { first }, a.home)}", lines: ["Path: ${short_path(r, a.home)}" for r in k.resources if k.resources.len() > 1 && !k.patches.any({ p => p.file == r })] },
+        "read" => Told { sign: "→", title: "Read ${short_path(first, a.home)}", lines: ["Path: ${short_path(r, a.home)}" for r in k.resources] },
+        "glob" | "grep" => Told { sign: "✱", title: "${title_case(k.action)} \"$first\"", lines: ["Pattern: $r" for r in k.resources] },
+        "external_directory" => {
+            let lines: Vec<str> = ["Patterns"]
+            for r in k.resources { lines.push("- ${short_path(r, a.home)}") }
+            let end = if first.ends_with("/*") && first.len() > 2 { first.len() - 2 } else { first.len() }
+            Told { sign: "←", title: "Access external directory ${short_path(first[..end].clone(), a.home)}", lines }
+        },
+        "subagent" => Told { sign: "#", title: "${title_case(first)} Subagent", lines: if k.about.is_empty() { [] } else { ["◉ ${k.about}"] } },
+        "webfetch" => Told { sign: "%", title: "WebFetch $first", lines: ["URL: $r" for r in k.resources] },
+        "websearch" => Told { sign: "◈", title: "Web Search \"$first\"", lines: ["Query: $r" for r in k.resources] },
+        _ => {
+            let lines: Vec<str> = ["Tool: ${k.action}"]
+            for r in k.resources { if r != "*" { lines.push("On: $r") } }
+            // What it is given is not known from its name.
+            if !k.input.is_empty() { for l in k.input.split("\n") { lines.push("  $l") } }
+            Told { sign: "⚙", title: "Call tool ${k.action}", lines }
+        },
+    }
+}
+
+/// What a request would do, in full.
+priv fn App.ask_lines(a: App, k: Ask, width: u64) -> Page {
+    let out = Page.new()
+    if k.action == "shell" {
+        if !k.about.is_empty() { command_lines(k.about, width, mut out) } else { for r in k.resources { command_lines(r, width, mut out) } }
+        return out
+    }
+    let t = a.told_ask(k)
+    let s = styled("${t.sign} ", .Muted)
+    s.push(plainly(t.title), Pen { ink: .Base })
+    wrap(s, Frame { width, indent: 2, hang: 2 }, mut out)
+    if !t.lines.is_empty() || !k.patches.is_empty() { out.blank(PLAIN) }
+    for l in t.lines { wrap(styled(plainly(l), if k.action is "external_directory" | "subagent" && l != "Patterns" { .Base } else { .Muted }), Frame { width, hang: 2 }, mut out) }
+    for p in k.patches { if k.patches.len() == 1 && k.resources.contains(p.file) { diff_lines(p, width, 0, mut out) } else { put_patch(p, "Edit", width, 0, mut out) } }
+    out
+}
+
+/// What "Always allow" would allow, which stands in place of the request while that is highlighted.
+priv fn always_lines(k: Ask, width: u64) -> Page {
+    let out = Page.new()
+    if k.save.len() == 1 && k.save[0] == "*" { wrap(styled("This will always allow ${plainly(k.action)} for this project.", .Muted), Frame { width }, mut out); return out }
+    wrap(styled("This will always allow the following patterns for this project.", .Muted), Frame { width }, mut out)
+    for p in k.save { wrap(styled("- ${plainly(p)}", .Base), Frame { width, hang: 2 }, mut out) }
+    out
+}
+
+/// A button's words. Cut short they could be taken for one another, so there is a form that fits.
+priv fn button(answer: (str, str), wide: u64) -> str {
+    if wide >= 42 { return answer.1.clone() }
+    match answer.0 { "once" => "Once", "always" => "Always", _ => "Reject" }
+}
+
+/// Whether the highlighted answer is the one for good.
+priv fn App.is_for_good(a: App, k: Ask) -> bool {
+    let options = answers(k)
+    options[std.num.min(a.answer, options.len() - 1)].0 == "always"
+}
+
+/// Lays a permission request out. One too long for the screen scrolls, and always says so.
+fn ask_rows(mut a: App, at: u64, wide: u64, rows: u64) -> Vec<BoxRow> {
+    let k = a.chat.asks[at]
+    if a.is_refusing(k) { return reason_rows(mut a, wide, rows) }
+    let width = if wide > 8 { wide - 8 } else { 1 }
+    let space = box_room(rows)
+    let good = a.is_for_good(k)
+    let body = if good { always_lines(k, width) } else { a.ask_lines(k, width) }
+    let total = body.len()
+    if !good { a.turn_ask(k, body, width) }
+    // The buttons always take a row. The title makes way when there is no room for it.
+    let titled = true
+    let room = part_room(total, 2, space)
+    if room.is_none() { titled = false; room = part_room(total, 1, space) }
+    a.cramped = room.is_none() || wide < BOX_WIDE
+    if a.cramped { return too_small(wide, rows) }
+    let most = room ?? 0
+    if !is_low(rows) && !a.is_whole() { most = std.num.min(most, body_room(rows)) }
+    let out: Vec<BoxRow> = [air()]
+    if titled {
+        let s = Styled {}
+        s.push("△ ", Pen { ink: .Warn })
+        s.push("Permission required", Pen { ink: .Base })
+        if k.sid != a.chat.sid { s.push(" · from ${a.asker(k.sid)}", Pen { ink: .Muted }) }
+        out.push(BoxRow { line: row_of(s) })
+        // Without a title of its own, the request starts further down.
+        if good || k.action == "shell" { out.push(air()) }
+    }
+    let _ = put_part(mut a, body, width, most, mut out)
+    if a.is_whole() { for _ in height_of(out) + 2..space { out.push(air()) } }
+    out.push(air())
+    out.push(BoxRow { part: .Keys })
+    squeeze(mut out, space)
+    out
+}
+
+/// Who asks when it is not the open session.
+priv fn App.asker(a: App, sid: str) -> str {
+    for (k, _) in a.family() { if k.sid == sid && !k.title.trim().is_empty() { return tidy(k.title) } }
+    "a subagent"
+}
+
+/// The box for what a subagent should do instead of what it is refused.
+priv fn reason_rows(mut a: App, wide: u64, rows: u64) -> Vec<BoxRow> {
+    let out: Vec<BoxRow> = [air(), BoxRow { line: one_line("△ Reject permission", .Warn), spare: TITLE }, BoxRow { line: one_line("Tell ocb what to do differently", .Muted), spare: NOTE }, air()]
+    out.push(BoxRow { part: .Input { rows: wrapped(a.box, text_room(wide), 4).rows } })
+    out.push(air())
+    out.push(BoxRow { part: .Keys, spare: HINTS })
+    squeeze(mut out, box_room(rows))
+    a.cramped = wide < BOX_WIDE
+    if a.cramped { too_small(wide, rows) } else { out }
+}
+
+/// Finds the place in a request again after its rows got another width.
+fn App.turn_ask(mut a: App, k: Ask, body: Page, width: u64) {
+    if a.ask_wide == width { return }
+    if a.ask_wide > 0 && body.len() > 0 {
+        let old = a.ask_lines(k, a.ask_wide)
+        a.ask_down = body.row_from(0, body.len(), old.place_from(0, std.num.min(a.ask_down, old.len() - 1)))
+    }
+    a.ask_wide = width
+}
+
+/// Lays the question on screen out, as OpenCode does.
+fn form_rows(mut a: App, at: u64, wide: u64, rows: u64) -> Vec<BoxRow> {
+    let f = a.chat.forms[at]
+    let width = if wide > 8 { wide - 8 } else { 1 }
+    let space = box_room(rows)
+    let out: Vec<BoxRow> = [air()]
+    out.push(BoxRow { line: one_line(fit(tidy(f.title), width), .Muted), spare: TITLE })
+    out.push(air())
+    let note = Page.new()
+    if !f.note.trim().is_empty() {
+        wrap(styled(clean(f.note.trim()), .Base), Frame { width }, mut note)
+        put_some(mut note, 6, NOTE, mut out)
+        out.push(air())
+    }
+    if !f.single() { out.push(BoxRow { line: form_tabs(f, width), spare: NOTE }); out.push(air()) }
+    let fits = true
+    if f.reviewing() { fits = review_rows(mut a, f, width, rows, mut out) } else {
+        a.ask_down = 0
+        field_rows(mut a, f, wide, body_room(rows), mut out)
+    }
+    if !f.error.is_empty() && wide < 90 { out.push(BoxRow { line: one_line(fit(tidy(f.error), width), .Error) }) }
+    out.push(air())
+    // In the review they say that Enter sends it all.
+    out.push(BoxRow { part: .Keys, spare: if f.reviewing() { 0 } else { HINTS } })
+    squeeze(mut out, space)
+    a.cramped = !fits || height_of(out) > space || wide < BOX_WIDE
+    if a.cramped { too_small(wide, rows) } else { out }
+}
+
+/// The names of all fields and of the review, or where in them one is when there is no room for that.
+priv fn form_tabs(f: Form, width: u64) -> Line {
+    let shown = f.shown()
+    let names = [fit(tidy(f.fields[i].title), 24) for i in shown]
+    let s = Styled {}
+    let room: u64 = 6
+    for n in names { room += width_of(n) + 2 }
+    if room > width {
+        let done: u64 = 0
+        for i in shown { if !f.fields[i].picked.is_empty() && f.fields[i].problem().is_empty() { done += 1 } }
+        let now = (shown.find_index({ i => i == f.at }) ?? 0) + 1
+        s.push(fit("${if f.reviewing() { "Review" } else { "Field $now of ${shown.len()}" }}   · $done/${shown.len()} completed", width), Pen { ink: .Muted })
+        return row_of(s)
+    }
+    for k in 0..names.len() { s.push(names[k], Pen { ink: if shown[k] == f.at { .Base } else { .Muted }, bold: shown[k] == f.at }); s.push("  ", Pen { ink: .Muted }) }
+    s.push("Submit", Pen { ink: if f.reviewing() { .Base } else { .Muted }, bold: f.reviewing() })
+    row_of(s)
+}
+
+priv fn field_rows(mut a: App, f: Form, wide: u64, room: u64, mut out: Vec<BoxRow>) {
+    let q = f.fields[f.at]
+    let width = if wide > 8 { wide - 8 } else { 1 }
+    let ask = Page.new()
+    wrap(styled(clean(if q.note.is_empty() { q.title } else { q.note }), .Base), Frame { width }, mut ask)
+    let top = out.len()
+    put_some(mut ask, std.num.max(3, room / 2), QUESTION, mut out)
+    out[top].spare = 0
+    out.push(air())
+    if f.is_text() {
+        let lead = one_line(" ", .Base)
+        a.room = text_room(wide) - std.num.min(text_room(wide) - 1, 1)
+        out.push(BoxRow { line: lead, part: .Input { rows: wrapped(a.box, a.room, 6).rows } })
+        return
+    }
+    let rows = f.rows()
+    let n = rows.len() + (if f.has_own() { 1 } else { 0 })
+    // With what is said about them they need two rows each.
+    let each: u64 = if rows.any({ c => !c.note.is_empty() }) { 2 } else { 1 }
+    let shown = std.num.min(n, std.num.max(3, room / each))
+    let from = window(f.row, n, shown)
+    for i in from..from + shown {
+        let on = i == f.row
+        if i == rows.len() && f.typing {
+            let lead = lead_line(q, i)
+            let left = width_of(lead.text)
+            a.room = text_room(wide) - std.num.min(text_room(wide) - 1, left)
+            out.push(BoxRow { line: lead, part: .Input { rows: wrapped(a.box, a.room, 6).rows } })
+            continue
+        }
+        out.push(BoxRow { line: if i < rows.len() { choice_line(q, rows[i], i, on, width) } else { own_line(q, i, on, width) }, part: .Pick { at: i, on }, spare: if on { 0 } else { OTHERS } })
+        if i < rows.len() && !rows[i].note.is_empty() {
+            let hang: u64 = if q.sort == .Many { 7 } else { 3 }
+            out.push(BoxRow { line: one_line("${std.text.repeat(" ", hang)}${fit(tidy(rows[i].note), width - std.num.min(width - 1, hang))}", .Muted), spare: if on { QUESTION } else { OTHERS } })
+        }
+    }
+    if n > shown { out.push(BoxRow { line: one_line("${from + 1} to ${from + shown} of $n", .Muted), spare: OTHERS }) }
+}
+
+priv fn choice_line(q: Field, c: Choice, at: u64, on: bool, width: u64) -> Line {
+    let picked = q.picked.contains(c.value)
+    let s = Styled {}
+    let ink: Ink = if on { .Primary } else { .Muted }
+    s.push("${at + 1}. ", Pen { ink })
+    if q.sort == .Many { s.push(if picked { "[✓] " } else { "[ ] " }, Pen { ink: if picked { .Primary } else { ink } }) }
+    let used = width_of(s.text)
+    s.push(fit(tidy(c.label), width - std.num.min(width - 1, used + 2)), Pen { ink: if on { .Primary } else { .Base } })
+    if q.sort != .Many && picked { s.push(" ✓", Pen { ink: .Primary }) }
+    row_of(s)
+}
+
+/// What stands before the text box of an answer of one's own.
+priv fn lead_line(q: Field, at: u64) -> Line { one_line(if q.sort == .Many { "${at + 1}. [✓] " } else { "${at + 1}. " }, .Primary) }
+
+/// The row for an answer of one's own.
+priv fn own_line(q: Field, at: u64, on: bool, width: u64) -> Line {
+    let picked = q.has_own_picked()
+    let c = Choice { value: if picked { quote(q.own) } else { "" }, label: if q.own.is_empty() { "Type your own answer" } else { q.own.clone() } }
+    choice_line(q, c, at, on, width)
+}
+
+/// Every answer in words, before they are sent. False when the window has no room for even one.
+priv fn review_rows(mut a: App, f: Form, width: u64, rows: u64, mut out: Vec<BoxRow>) -> bool {
+    let lines = Page.new()
+    for i in f.shown() {
+        let q = f.fields[i]
+        let s = Styled {}
+        s.push("${fit(tidy(q.title), 40)}: ", Pen { ink: .Muted })
+        let why = q.problem()
+        s.push(if q.picked.is_empty() { if q.required { "(required)" } else { "(not answered)" } } else if !why.is_empty() { why.clone() } else { tidy(q.answer()) }, Pen { ink: if !why.is_empty() { .Error } else if q.picked.is_empty() { .Muted } else { .Base } })
+        wrap(s, Frame { width, hang: 2 }, mut lines)
+    }
+    // The keys take a row, and so does an error. The title can go.
+    let extra: u64 = if f.error.is_empty() { 1 } else { 2 }
+    let room = part_room(lines.len(), extra + 1, box_room(rows))
+    if room.is_none() { room = part_room(lines.len(), extra, box_room(rows)) }
+    let .Some(most) = room else { return false }
+    let _ = put_part(mut a, lines, width, if is_low(rows) { most } else { std.num.min(most, body_room(rows)) }, mut out)
+    true
+}
+
+/// Draws a box's rows, with a coloured bar down the left. In a low window they are all there is.
+fn draw_box(a: App, rows: Vec<BoxRow>, wide: u64, low: bool, color: tui.Color, mut v: tui.View<Msg>) {
+    let inner = if wide > 5 { wide - 5 } else { 1 }
+    if !low { v.spacer(.Hug, .Fixed { cells: 1 }) }
+    for r in rows {
+        match r.part {
+            .Plain => barred(wide, color, a.colors.panel, mut v) { mut v =>
+                // The page's own surface would be a black strip across the box.
+                if r.line.ground != .Page { draw_line(a, r.line, inner, mut v) } else {
+                    v.rich(.{ width: .Fill, height: .Fixed { cells: 1 }, background: a.colors.panel }) { mut v => draw_runs(a, r.line, r.line.indent, mut v) }
+                }
+            },
+            .Pick { at, .. } => barred(wide, color, a.colors.panel, mut v) { mut v =>
+                v.box_keyed("choice$at", tui.Box { width: .Fill, height: .Fixed { cells: 1 } }) { mut v =>
+                    v.on_click(.Choose { at })
+                    v.rich(.{ background: a.colors.panel }) { mut v =>
+                        for u in r.line.runs { v.span(r.line.text[u.start..u.end], .{ foreground: a.colors.ink(u.ink), bold: u.bold }) }
+                    }
+                }
+            },
+            .Input { rows: n } => draw_answer(a, r.line, wide, n, color, mut v),
+            .Keys => barred(wide, color, if a.front() is .Form { .. } { a.colors.panel } else { a.colors.raised }, mut v) { mut v => draw_keys(a, wide, mut v) },
+        }
+    }
+    let form = a.front() is .Form { .. }
+    if !low { if form { barred(wide, color, a.colors.panel, mut v) { mut v => v.text("", .{}) } } else { draw_edge(wide, color, a.colors.raised, mut v) } }
+}
+
+/// The text box of a question, behind the words of `lead`.
+fn draw_answer(a: App, lead: Line, wide: u64, n: u64, color: tui.Color, mut v: tui.View<Msg>) {
+    let left = width_of(lead.text)
+    let ground = if left > 0 { a.colors.panel } else { a.colors.raised }
+    let hint = if a.front() is .Form { at } { answer_hint(a.chat.forms[at]) } else { "What to do instead" }
+    v.row(tui.Box { width: cells(wide), height: cells(n) }) { mut v =>
+        v.col(tui.Box { width: .Fixed { cells: 1 } }) { mut v =>
+            for _ in 0..n { v.text("┃", .{ foreground: color }) }
+        }
+        if left > 0 { v.col(tui.Box { width: cells(left + 2), height: .Fill, background: ground, padding: .{ left: 2 } }) { mut v => v.rich(.{ background: ground }) { mut v => draw_runs(a, lead, 0, mut v) } } }
+        v.col(tui.Box { width: .Fill, height: .Fill, background: ground, padding: .{ left: if left > 0 { 0 } else { 2 }, right: 2 } }) { mut v =>
+            draw_input(a.colors, "answer", wrapped(a.box, text_room(wide) - std.num.min(text_room(wide) - 1, left), n), a.box.is_empty(), hint, mut v)
+        }
+    }
+}
+
+priv fn answer_hint(f: Form) -> str {
+    if f.reviewing() { return "" }
+    if !f.is_text() { return "Type your own answer" }
+    let q = f.fields[f.at]
+    if !q.hint.is_empty() { return tidy(q.hint) }
+    if q.sort == .Text { return "Type your answer" }
+    let (least, most) = (if q.least is .Some(n) { shown_number(n) } else { "" }, if q.most is .Some(n) { shown_number(n) } else { "" })
+    if !least.is_empty() && !most.is_empty() { "$least-$most" } else if !least.is_empty() { "at least $least" } else if !most.is_empty() { "at most $most" } else { "Type your answer" }
+}
+
+fn draw_keys(a: App, wide: u64, mut v: tui.View<Msg>) {
+    match a.front() {
+        .Ask { at } => {
+            if a.is_refusing(a.chat.asks[at]) {
+                draw_hint(a.colors, "enter", "confirm  ", mut v)
+                v.spacer(.Fill, .Hug)
+                draw_hint(a.colors, "esc", "cancel", mut v)
+                return
+            }
+            let options = answers(a.chat.asks[at])
+            let cols: u64 = 5
+            for o in options { cols += width_of(button(o, wide)) + 2 }
+            for i in 0..options.len() {
+                let on = i == a.answer
+                // Too narrow for all of them, so only the one that Enter would press is there.
+                if cols > wide && !on { continue }
+                v.row_keyed("answer$i", tui.Box { background: if on { a.colors.warn } else { a.colors.raised }, padding: .x(1) }) { mut v =>
+                    v.on_click(.Answer { id: a.front_id.clone(), at: i })
+                    v.text(button(options[i], wide), .{ foreground: if on { a.colors.on_warn } else { a.colors.ink(.Muted) } })
+                }
+            }
+            if cols > wide && wide > BOX_WIDE + 1 { v.text(" ⇆", .{ foreground: a.colors.ink(.Muted) }) }
+            // The hints would take their room from the buttons.
+            if wide >= 66 {
+                v.spacer(.Fill, .Hug)
+                if wide >= 86 { draw_hint(a.colors, a.shown_keys("permission.prompt.fullscreen"), if a.is_whole() { "minimize  " } else { "fullscreen  " }, mut v) }
+                draw_hint(a.colors, "⇆", "select  ", mut v)
+                draw_hint(a.colors, "enter", "confirm", mut v)
+            }
+        },
+        .Form { at } => draw_form_keys(a.colors, a.chat.forms[at], wide, mut v),
+        .Prompt => {},
+    }
+}
+
+fn draw_form_keys(p: Palette, f: Form, wide: u64, mut v: tui.View<Msg>) {
+    if f.sent { v.text("Sending", .{ foreground: p.ink(.Muted) }); return }
+    let many = !f.reviewing() && f.fields[f.at].sort == .Many
+    let does = if f.reviewing() || f.single() { "submit" } else if !many { "confirm" } else if f.typing { "done" } else if f.row >= f.rows().len() && f.fields[f.at].own.is_empty() { "edit" } else { "toggle" }
+    let hints: Vec<(str, str)> = [("enter", does), ("esc", if f.typing && !f.is_text() { "close" } else { "dismiss" })]
+    if !f.reviewing() && !f.typing { hints.insert(0, ("↑↓", "select")) ?? () }
+    if !f.single() { hints.insert(0, ("⇆", "tab")) ?? () }
+    let left = wide - std.num.min(wide, 5)
+    for i in 0..hints.len() {
+        let size = width_of(hints[i].0) + 1 + width_of(hints[i].1) + 2
+        if size > left + 2 { break }
+        left -= std.num.min(size, left)
+        draw_hint(p, hints[i].0, "${hints[i].1}${if i + 1 < hints.len() { "  " } else { "" }}", mut v)
+    }
+    if wide >= 90 && !f.error.is_empty() { v.spacer(.Fill, .Hug); v.text(fit(tidy(f.error), left), .{ foreground: p.ink(.Error) }) }
+}
+
+/// The replies a permission request offers, as what is sent and what is shown.
+pub fn answers(k: Ask) -> Vec<(str, str)> {
+    if !k.save.is_empty() { [("once", "Allow once"), ("always", "Always allow"), ("reject", "Reject")] }
+    else { [("once", "Allow once"), ("reject", "Reject")] }
+}
+
+fn App.reply(mut a: App, at: u64) {
+    let .Ask { at: which } = a.front() else { return }
+    let options = answers(a.chat.asks[which])
+    if at >= options.len() || (options[at].0 == "reject" && a.ask_reason(a.chat.asks[which].clone())) { return }
+    let k = std.Vec.remove(mut a.chat.asks, which) ?? return
+    a.ask(.Answered, .Post, "/api/session/${k.sid}/permission/${k.id}/reply", "{\"decision\":\"${options[at].0}\"}", k.id.clone())
+}
+
+fn App.on_ask_key(mut a: App, at: u64, code: u32, mods: u8, kind: u8) -> tui.Action {
+    let key = tui.KeyEvent { code, mods, kind }
+    if a.is_refusing(a.chat.asks[at]) { return a.on_reason_key(at, key) }
+    // Typing never answers. A letter goes to the prompt at any time, as pasted text does.
+    if types(code, mods) {
+        if is_text_key(code, mods) { a.guard = GUARD }
+        let _ = a.hold(key)
+        return .None
+    }
+    if a.cramped { return .None }
+    let n = answers(a.chat.asks[at]).len()
+    let was_good = a.is_for_good(a.chat.asks[at])
+    let back = code == terminal.KEY_LEFT || (code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0)
+    if back { a.answer = (a.answer + n - 1) % n }
+    else if code == terminal.KEY_RIGHT || code == terminal.KEY_TAB { a.answer = (a.answer + 1) % n }
+    else if code == terminal.KEY_UP { a.ask_down -= std.num.min(1, a.ask_down) }
+    else if code == terminal.KEY_DOWN { a.ask_down += 1 }
+    else if code == terminal.KEY_ESCAPE { if a.is_whole() { a.access.whole = "" } else { a.reply(n - 1) } }
+    else if code == terminal.KEY_ENTER {
+        if a.hold(key) { return .None }
+        let choice = a.answer
+        a.reply(choice)
+    }
+    else if code == terminal.KEY_PAGE_UP { a.scroll(a.leaf(), true) }
+    else if code == terminal.KEY_PAGE_DOWN { a.scroll(a.leaf(), false) }
+    else { return .None }
+    // The other text starts at its top.
+    if at < a.chat.asks.len() && was_good != a.is_for_good(a.chat.asks[at]) { a.ask_down = 0 }
+    .Redraw
+}

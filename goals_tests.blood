@@ -1,0 +1,47 @@
+namespace ocb
+
+priv fn with_goal(status: str, reason: str) -> App {
+    let a = ready()
+    a.chat.sid = "ses_1"
+    a.chat.goal = .Some(Goal { id: "g", objective: std.text.join(["Objective row $i" for i in 0..40], "\n"), status: status.clone(), reason: reason.clone(), rounds: 2, most: 50 })
+    a
+}
+
+test "the goal's box says all of it, and what can be done" {
+    let a = with_goal("paused", "Reached the limit of 50 rounds")
+    let _ = screen(mut a, 100, 30)
+    let _ = a.on(.Show { menu: .Goal })
+    let s = screen(mut a, 100, 30)
+    assert s.contains("Goal") && s.contains("Objective row 0") && s.contains("resume r") && s.contains("clear x") && !s.contains("pause p") && !s.contains("Objective row 39")
+    let _ = press(mut a, terminal.KEY_END)
+    let t = screen(mut a, 100, 30)
+    assert t.contains("Objective row 39") && t.contains("◎ Paused") && t.contains("Reached the limit of 50 rounds")
+    // Only what fits its state is asked for.
+    let _ = press(mut a, 'p')
+    assert a.outbox.is_empty()
+    let _ = press(mut a, 'r')
+    assert a.outbox[0].path == "/api/session/ses_1/command" && a.outbox[0].body == "{\"name\":\"goal\",\"text\":\"resume\"}" && a.menu == .Goal
+    let _ = a.on(.Reply { tag: .Area, status: 400, body: "{\"message\":\"No paused goal to resume.\"}", about: a.outbox[0].about.clone() })
+    assert a.told_last() == "No paused goal to resume."
+    let _ = press(mut a, 'x')
+    assert a.menu == .None && a.outbox[1].body.contains("clear")
+}
+
+test "the app wakes up for a goal only while one waits, and the box goes with it" {
+    let a = with_goal("active", "")
+    a.tend_goal()
+    assert a.alarms.list.len() == 1 && a.alarms.list[0].0 == .Goal
+    // Nobody wakes up for a session that works.
+    a.chat.running = true
+    a.tend_goal()
+    assert a.alarms.list.is_empty()
+    a.chat.running = false
+    a.tend_goal()
+    a.hush(.Goal)
+    a.part_rang(.Goal)
+    assert a.outbox[0].path == "/api/session/ses_1" && a.choose.goal_asked
+    a.show(.Goal)
+    a.chat.goal = .None
+    a.tend_goal()
+    assert a.menu == .None && a.alarms.list.is_empty()
+}

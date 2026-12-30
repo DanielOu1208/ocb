@@ -1,0 +1,115 @@
+namespace ocb
+
+// The engine in this same program, for working without an OpenCode server. It speaks as the server
+// does, so everything above this file is the same for both.
+
+// `w` holds what each call that is on its way was for, by its number.
+
+/// Hands requests to the engine, in order. It takes them at once and answers when it can, so nobody waits here.
+pub fn ask_engine(mut outbox: Vec<Req>, w: std.sync.Mutex<Vec<(u64, Tag, str)>>, calls: std.sync.Channel<engine.Call>) {
+    for r in move std.mem.take(mut outbox) {
+        let number = w.with { mut list =>
+            let n: u64 = 1
+            for x in list { n = std.num.max(n, x.0 + 1) }
+            list.push((n, r.tag, r.about.clone()))
+            n
+        }
+        let method = match r.method { .Get => "GET", .Delete => "DELETE", .Patch => "PATCH", .Put => "PUT", _ => "POST" }
+        let _ = calls.send(engine.Call { number, method, path: r.path.clone(), body: r.body.clone() })
+    }
+}
+
+/// The start of an event, as far as its type.
+priv fn type_of(json: str) -> view str {
+    let from = (json.find("\"type\":\"") ?? return "") + 8
+    let to = json.find_from("\"", from) ?? return ""
+    json[from..to]
+}
+
+/// What the engine says, as a message for the app. Nothing when the app has no use for it.
+pub fn said_locally(w: std.sync.Mutex<Vec<(u64, Tag, str)>>, said: engine.Out) -> Option<Msg> {
+    match said {
+        .Event { json } => {
+            let kind = type_of(json)
+            if kind == "server.connected" { return .Some(.Online) }
+            if is_own_event(kind) { return .Some(.Event { json: json.clone() }) }
+            for e in EVENTS { if e == kind { return .Some(.Event { json: json.clone() }) } }
+            .None
+        },
+        .Reply { number, status, body } => {
+            let (tag, about) = w.with { mut list =>
+                let Some(i) = list.find_index({ c => c.0 == number }) else { return (Tag.Done, "") }
+                let was = std.Vec.remove(mut list, i) ?? return (Tag.Done, "")
+                (was.1, was.2.clone())
+            }
+            .Some(reply_to(tag, about, status, body))
+        },
+    }
+}
+
+/// Makes what `hear_local` waits with, and its bell.
+pub fn open_ears(ears: std.sync.Channel<std.sys.Poller>) -> std.sys.Waker needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    let bell = p.waker(std.sys.Token { raw: BELL })?
+    let _ = ears.send(move p)
+    bell
+}
+
+/// How long the screen has to end the program once its terminal is gone, and then the engine.
+priv const SCREEN_ENDS_NS: u64 = 3_000_000_000
+priv const ENGINE_ENDS_NS: u64 = 5_000_000_000
+
+/// Passes on what the engine says until it is gone, and hears when the program is told to end. One task does
+/// both, because every task costs memory while it sleeps. What comes through `ears` is rung for what the engine says.
+///
+/// It goes on reading after the screen has closed, because the engine waits for that while it stops. What is said about
+/// signals and a terminal that is gone in `leave_on_signal` and `leave_alone` is true here too.
+pub fn hear_local(
+    w: std.sync.Mutex<Vec<(u64, Tag, str)>>, out: std.sync.Channel<engine.Out>, ears: std.sync.Channel<std.sys.Poller>, beside: std.sync.Channel<Req>, leave: i32, hurry: i32, calls: std.sync.Channel<engine.Call>,
+    inbox: std.sync.Channel<Msg>, waker: terminal.Waker, log: engine.Logbook,
+) needs { Listening, std.tasks.Tasks, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let p = ears.recv() ?? return
+    defer { std.sys.Poll.close(mut p) ?? () }
+    for fd in [leave, hurry] { if fd >= 0 { std.sys.Poll.register(mut p, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable)) ?? () } }
+    let ready: Vec<std.sys.PollEvent> = []
+    // When the terminal was found to be gone, and when the engine was told to end because of that.
+    let (gone, ending): (u64, u64) = (0, 0)
+    scope {
+        // Only once there is an editor somebody listens to it.
+        let listens = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while true {
+            let any = false
+            while out.try_recv() is .Ok(said) {
+                if said is .Event { json } { let _ = log.event(type_of(json), json) }
+                if said_locally(w, said) is .Some(m) { any = enqueue(inbox, waker, move m) || any }
+            }
+            if any {
+                let _ = waker.wake()
+                // Text that comes faster than a frame is drawn together.
+                if !inbox.is_closed() { std.tasks.sleep(std.time.millis(FRAME_MS)) ?? () }
+                continue
+            }
+            let now = std.perf.now_ns()
+            if ending != 0 && (out.is_closed() || now >= ending + ENGINE_ENDS_NS) { std.os.exit(0) }
+            if out.is_closed() { break }
+            if gone != 0 && ending == 0 && now >= gone + SCREEN_ENDS_NS && !inbox.is_closed() {
+                std.sync.Channel.close(calls)
+                ending = now
+            }
+            let _ = std.sys.Poll.wait(mut p, mut ready, .Some(if gone == 0 { LOOK_NS } else { 50_000_000 })) ?? { std.tasks.sleep(std.time.millis(FRAME_MS)) ?? (); 0 }
+            if ready.is_empty() && gone == 0 && leave >= 0 && !inbox.is_closed() && !std.sys.Stdio.is_tty(0) { gone = std.perf.now_ns() }
+            for e in ready {
+                let fd = e.token.raw.to_i32()
+                if e.token.raw == BELL && listens.is_empty() && beside.len() > 0 { listens.push_linear(fork { keep_beside(beside, inbox, waker) }) }
+                if e.token.raw == BELL || fd < 0 { continue }
+                // Each is told once. Nobody reads the signals, so they would be there again at once.
+                std.sys.Poll.deregister(mut p, fd) ?? ()
+                let _ = deliver(inbox, waker, if fd == hurry { .Hurry } else { .Leave })
+            }
+        }
+        listens.drain_with({ move t => std.tasks.Task.cancel(move t) })
+    }
+}
+
+/// What the engine's bell is called among the signals.
+pub const BELL: u64 = 0xffff_ffff

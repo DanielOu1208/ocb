@@ -1,0 +1,35 @@
+namespace ocb
+
+test "what is changed here counts more than OpenCode's file, which stays as it is" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ocb-options")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (home, data) = (t.path(), "${t.path()}/data")
+        let env = std.sys.EnvMap.from([("HOME", home.clone())])?
+        std.sys.Fs.make_dir_all("$home/.config/opencode")?
+        std.sys.Fs.make_dir_all(data)?
+        let file = "$home/.config/opencode/cli.json"
+        let theirs = "{ // mine\n \"session\": {\"verbosity\": \"high\", \"thinking\": \"show\"}, \"keybinds\": {\"session.new\": \"f5\"}, \"scroll\": {\"speed\": 0} }"
+        std.sys.write_text(file, theirs)?
+        let a = App.new("/p", home)
+        a.read_options(env, home, data)
+        assert a.options.verbosity == "high" && a.options.thinking == "show" && a.options.scroll_speed == 3.0 && a.options.leader_ms == 2_000 && a.shown_keys("session.new") == "f5"
+        a.set_option("session.verbosity", .Str { value: "medium" })
+        assert a.options.verbosity == "medium" && a.options.thinking == "show"
+        a.tend_options()
+        assert std.sys.Fs.read_text(file)? == theirs && std.sys.Fs.read_text("$data/cli.json")? == "{\"session\":{\"verbosity\":\"medium\"}}\n"
+        let b = App.new("/p", home)
+        b.read_options(env, home, data)
+        assert b.options.verbosity == "medium" && b.options.thinking == "show"
+        // Both are looked at again after a while, and a mistake is told and leaves the rest.
+        std.sys.write_text(file, "{\"keybinds\": {\"session.new\": \"f6\", \"nope\": \"x\"}, \"session\": {\"tps\": false}}")?
+        b.may_look_at_options()
+        b.tend_options()
+        assert b.shown_keys("session.new") == "f6" && !b.options.tps && b.options.thinking == "hide" && b.options.verbosity == "medium" && b.told_last().contains("Unrecognized keybind: nope")
+        // Null goes back to what the other file says.
+        b.set_option("session.verbosity", .Null)
+        assert b.options.verbosity == "low"
+        b.tend_options()
+        assert std.sys.Fs.read_text("$data/cli.json")? == "{\"session\":{}}\n"
+    }
+}

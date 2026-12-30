@@ -1,0 +1,55 @@
+namespace engine
+
+priv fn moving_setup(dir: str) -> Setup { Setup { place: Place { root: "/", home: dir.clone(), data: "$dir/data" }, env: std.sys.EnvMap.empty(), auth_file: "$dir/data/auth.json", auto: false } }
+
+priv fn sent_from(dir: str, only: str) -> str needs { Io } { let out = ""; with_quiet(moving_setup(dir), { h => out = h.logins_out(only) }); out }
+
+/// How many were kept, and what was left out. Or why nothing was.
+priv fn brought_to(dir: str, list: std.json.Value) -> str needs { Io } {
+    let out = ""
+    with_quiet(moving_setup(dir), { h => out = match h.logins_in(list) { .Ok((n, left)) => "$n ${std.text.join(left, ";")}", .Err(why) => "no: $why" } })
+    out
+}
+
+priv fn keys_at(dir: str, provider: str) -> str needs { std.sys.Fs } {
+    let v = std.json.Value.parse(std.sys.Fs.read_text("$dir/data/auth.json") ?? "") ?? std.json.Value.Null
+    if v.get_view(provider) is .Some(e) { std.text.join(["${c.label} ${c.key}" for c in credentials_in(provider, e)], ", ") } else { "" }
+}
+
+test "keys and the sign-in move to another computer, each only once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("moving")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (one, two) = ("${t.path()}/one", "${t.path()}/two")
+        let file = "$one/data/auth.json"
+        keep_credentials(file, "zai", [Credential { id: "cred_1", provider: "zai", label: "work", key: "made-up-work" }, Credential { id: "cred_2", provider: "zai", label: "home", key: "made-up-home" }])?
+        save_key(file, "openai", "made-up-openai")?
+        save_login("$one/data", plan_login(), Login { access: "made-up-access", refresh: "made-up-refresh", until: 5, client_id: "app_1", token_url: "https://elsewhere.example/token", account: "me@example.com", more: "{\"sub\":\"u1\",\"known\":[{\"client\":\"app_0\"}]}" })?
+        let all = sent_from(one, "")
+        assert objects_in(json_of(sent_from(one, "zai"))).len() == 2 && sent_from(one, "nobody") == "[]"
+        let list = json_of(all)
+        assert std.text.join(["${ocb.text_at(x, "integrationID")} ${ocb.text_at(x, "label")} ${ocb.flag_at(x, "active")} ${ocb.text_at(view_at(x, "value"), "type")}" for x in objects_in(list)], ", ") == "openai me@example.com true oauth, zai work true key, zai home false key, openai default false key"
+        // Where tokens are renewed is never taken from a file.
+        assert !all.contains("elsewhere.example")
+        assert brought_to(two, list) == "4 " && brought_to(two, list) == "0 "
+        assert keys_at(two, "zai") == "work made-up-work, home made-up-home" && keys_at(two, "openai") == "default made-up-openai"
+        let l = load_login("$two/data", plan_login()) ?? Login {}
+        assert l.refresh == "made-up-refresh" && l.client_id == "app_1" && l.token_url == "https://auth.openai.com/api/accounts/oauth/token" && l.account == "me@example.com" && kept_of(l).sub == "u1"
+    }
+}
+
+test "a list from OpenCode gives its keys, and what makes no sense gives nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("moving")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        save_key("$dir/data/auth.json", "zai", "made-up-here")?
+        let theirs = json_of(r#"[{"id":"cred_9","integrationID":"zai","label":"default","active":true,"value":{"type":"key","key":"made-up-there"}},{"id":"cred_8","integrationID":"openai","label":"me","active":true,"value":{"type":"oauth","methodID":"chatgpt","refresh":"r","access":"a","expires":1}}]"#)
+        assert brought_to(dir, theirs).starts_with("1 openai \"me\": this sign-in belongs to another app")
+        // The one in use here stays in use.
+        assert keys_at(dir, "zai") == "default made-up-here, default made-up-there"
+        let before = std.sys.Fs.read_text("$dir/data/auth.json")?
+        for bad in [r#"[{"id":"a","integrationID":"x","value":{"type":"key","key":"made-up-x"}},{"id":"b"}]"#, r#"[{"id":"a","integrationID":"x","value":{"type":"key","key":"two\nlines"}}]"#, "[5]"] { assert brought_to(dir, json_of(bad)).starts_with("no: ") }
+        assert std.sys.Fs.read_text("$dir/data/auth.json")? == before
+    }
+}

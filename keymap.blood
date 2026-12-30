@@ -1,0 +1,253 @@
+namespace ocb
+
+// Keys and what they run: the usual ones from the table of commands, or the person's own from `keybinds` in
+// `cli.json`. A command can have several keys, and a key can be two in a row, or come after the leader.
+
+/// One key press. Letters are small, with Shift apart.
+@derive(Copy, Eq, Show)
+pub struct Stroke { pub code: u32 = 0, pub mods: u8 = 0 }
+
+/// One way to run a command. `then` is there for two keys in a row, such as `gg`.
+@derive(Copy, Eq, Show)
+pub struct Bind { pub command: u16, pub leader: bool = false, pub first: Stroke = Stroke {}, pub then: Stroke = Stroke {} }
+
+pub struct Keymap {
+    pub binds: Vec<Bind> = []
+    pub leader: Option<Stroke> = .None
+}
+
+/// Keys that were pressed and wait for the next one.
+@derive(Copy, Eq, Show)
+pub struct Held { pub leader: bool = false, pub first: Stroke = Stroke {}, pub until_ns: u64 = 0 }
+
+fn Held.any(h: Held) -> bool { h.leader || h.first.code != 0 }
+
+/// What a key does.
+@derive(Eq, Show)
+pub enum Press {
+    /// It runs a command.
+    Runs { id: str }
+    /// It is the first of several.
+    Waits
+    /// It ended or changed a wait, and must not be typed.
+    Eaten
+    /// No command has it here, so it can be typed.
+    Nothing
+}
+
+priv const KEY_NAMES: [(str, u32); 35] = [
+    ("return", terminal.KEY_ENTER), ("enter", terminal.KEY_ENTER), ("escape", terminal.KEY_ESCAPE), ("esc", terminal.KEY_ESCAPE),
+    ("tab", terminal.KEY_TAB), ("space", 32), ("backspace", terminal.KEY_BACKSPACE), ("delete", terminal.KEY_DELETE), ("insert", terminal.KEY_INSERT),
+    ("up", terminal.KEY_UP), ("down", terminal.KEY_DOWN), ("left", terminal.KEY_LEFT), ("right", terminal.KEY_RIGHT),
+    ("pageup", terminal.KEY_PAGE_UP), ("pgup", terminal.KEY_PAGE_UP), ("pagedown", terminal.KEY_PAGE_DOWN), ("pgdown", terminal.KEY_PAGE_DOWN),
+    ("home", terminal.KEY_HOME), ("end", terminal.KEY_END), ("plus", 43), ("comma", 44), ("minus", 45), ("menu", terminal.KEY_MENU),
+    ("kpenter", 57414), ("kpleft", 57417), ("kpright", 57418), ("kpup", 57419), ("kpdown", 57420), ("kppageup", 57421), ("kppagedown", 57422),
+    ("kphome", 57423), ("kpend", 57424), ("kpinsert", 57425), ("kpdelete", 57426), ("linefeed", 10),
+]
+
+/// A key as the table has it, from what the terminal told.
+pub fn stroke_of(code: u32, mods: u8) -> Stroke {
+    let (c, m) = (code, mods & (terminal.MOD_SHIFT | terminal.MOD_ALT | terminal.MOD_CTRL | terminal.MOD_SUPER | terminal.MOD_HYPER))
+    if (mods & terminal.MOD_META) != 0 { m = m | terminal.MOD_ALT }
+    // Older terminals send Ctrl+- as Ctrl+_.
+    if c == '_' && (m & terminal.MOD_CTRL) != 0 { c = '-'; m = m & ~terminal.MOD_SHIFT }
+    // Newer ones say that Shift was held for a sign that is only typed with it.
+    if m == terminal.MOD_SHIFT && c is '!' | '?' { m = 0 }
+    // Older terminals send Ctrl with a letter as a number, which Tab and Enter have too, and a capital without
+    // saying that Shift was held.
+    if (m & terminal.MOD_CTRL) != 0 && c >= 1 && c <= 26 && c != terminal.KEY_TAB && c != terminal.KEY_ENTER { c += 96 }
+    if c >= 'A' && c <= 'Z' {
+        c += 32
+        // They send the same for Alt with F and B and for Alt+Shift with them, and it means going by words.
+        if m != terminal.MOD_ALT || (c != 'f' && c != 'b') { m = m | terminal.MOD_SHIFT }
+    }
+    Stroke { code: c, mods: m }
+}
+
+/// Whether a key is the one that `name` spells, such as `ctrl+n`. For keys that nobody can change.
+pub fn is_key(code: u32, mods: u8, name: str) -> bool { stroke_named(name) == .Some(stroke_of(code, mods)) }
+
+/// Reads one key: `ctrl+shift+a`, `f2`, `]`.
+pub fn stroke_named(text: str) -> Option<Stroke> {
+    let rest = text.trim().clone()
+    let mods: u8 = 0
+    while true {
+        let i = rest.find("+") ?? break
+        if i == 0 || i + 1 == rest.len() { break }
+        mods = mods | match lower(rest[..i]) {
+            "ctrl" | "control" => terminal.MOD_CTRL,
+            "shift" => terminal.MOD_SHIFT,
+            "alt" | "meta" | "option" => terminal.MOD_ALT,
+            "super" | "cmd" | "win" => terminal.MOD_SUPER,
+            "hyper" => terminal.MOD_HYPER,
+            _ => return .None,
+        }
+        rest = rest[i + 1..].clone()
+    }
+    if rest.is_empty() { return .None }
+    let one = std.text.decode_char(rest, 0)
+    if one.len == rest.len() { return .Some(stroke_of(one.c, mods)) }
+    let name = lower(rest)
+    for k in KEY_NAMES { if k.0 == name { return .Some(Stroke { code: k.1, mods }) } }
+    let n = if name.starts_with("f") { std.num.parse_u64(name[1..]) ?? 0 } else { 0 }
+    if n > 0 && n < 36 { .Some(Stroke { code: terminal.KEY_F1 + n.to_u32() - 1, mods }) } else { .None }
+}
+
+/// Reads one way to press a command: `<leader>n`, `gg`, `ctrl+k`.
+priv fn bind_named(text: str, command: u16) -> Option<Bind> {
+    let b = Bind { command }
+    let rest = text.trim().clone()
+    if lower(rest).starts_with("<leader>") { b.leader = true; rest = rest[8..].trim().clone() }
+    if stroke_named(rest) is .Some(s) { b.first = s; return .Some(b) }
+    // Two keys in a row, with a blank between them or without.
+    let cut = rest.find(" ") ?? (if rest.contains("+") { return .None } else { std.text.decode_char(rest, 0).len })
+    if rest.is_empty() || cut >= rest.len() { return .None }
+    b.first = stroke_named(rest[..cut])?
+    b.then = stroke_named(rest[cut..])?
+    .Some(b)
+}
+
+/// The keys in one value of `keybinds`. Fails with what is wrong with it.
+priv struct BadKey { why: str }
+
+priv fn keys_in(v: std.json.Value, mut out: Vec<str>) fails { BadKey } {
+    if v.as_bool() is .Some(on) && !on { return }
+    if v.as_str() is .Some(text) {
+        if text == "none" { return }
+        for k in text.split(",") { if !k.trim().is_empty() { out.push(k.trim().clone()) } }
+        return
+    }
+    if v.is_array() {
+        for i in 0..v.len() {
+            let .Some(item) = v.at_view(i) else { continue }
+            if item.as_bool().is_some() || item.is_array() { fail BadKey { why: "Expected string | object" } }
+            keys_in(item, mut out)?
+        }
+        return
+    }
+    if !v.is_object() { fail BadKey { why: "Expected a key such as ctrl+n, a list of keys, \"none\" or false" } }
+    if v.get_view("name") is .Some(name) && name.as_str() is .Some(text) {
+        let spelled = ""
+        for m in ["ctrl", "shift", "meta", "super", "hyper"] { if flag_at(v, m) { spelled.push("$m+") } }
+        out.push("$spelled$text")
+        return
+    }
+    // The end of a key press is not told apart here, so a command that waits for it has no key.
+    if text_at(v, "event") == "release" { return }
+    let .Some(key) = v.get_view("key") else { fail BadKey { why: "Missing key" } }
+    keys_in(key, mut out)?
+}
+
+/// Reads the table of commands with the person's own keys, and says what is wrong in those. What is wrong
+/// leaves the usual key.
+pub fn Keymap.new(own: std.json.Value) -> (Keymap, Vec<str>) {
+    let (m, wrong) = (Keymap { binds: Vec.with_capacity<Bind>(COMMANDS.len() + 80), leader: stroke_named("ctrl+x") }, Vec.new<str>())
+    if own.get_view("leader") is .Some(v) {
+        let keys: Vec<str> = []
+        try { keys_in(v, mut keys)? } catch { e => { wrong.push("Invalid keybind \"leader\": ${e.why}") } }
+        if keys.is_empty() { m.leader = .None } else { m.leader = stroke_named(keys[0]); if m.leader.is_none() { wrong.push("Invalid keybind \"leader\": ${keys[0]}") } }
+    }
+    for i in 0..COMMANDS.len() {
+        let (id, at) = (COMMANDS[i].id.clone(), i.to_u16())
+        let keys: Vec<str> = []
+        let theirs = !COMMANDS[i].fixed && own.get_view(id).is_some()
+        if own.get_view(id) is .Some(v) && theirs {
+            try { keys_in(v, mut keys)? } catch { e => { wrong.push("Invalid keybind \"$id\": ${e.why}"); theirs = false } }
+        }
+        if !theirs { keys = [k.clone() for k in COMMANDS[i].keys.split(",") if k != "none"] }
+        for k in keys { if bind_named(k, at) is .Some(b) { if !b.leader || m.leader.is_some() { m.binds.push(b) } } else { wrong.push("Invalid keybind \"$id\": $k") } }
+    }
+    if own is .Object { keys, .. } {
+        let unknown = [k.clone() for k in keys.view_of() if k != "leader" && !(command_at(k) is .Some(i) && !COMMANDS[i].fixed)]
+        if !unknown.is_empty() { wrong.push("Unrecognized keybind${if unknown.len() == 1 { "" } else { "s" }}: ${std.text.join(unknown, ", ")}") }
+    }
+    (m, wrong)
+}
+
+/// What a key does after those in `held`, for the commands that `wanted` lets through: the first that ends
+/// with it, or waits for another. `None` when there is none.
+fn Keymap.find(m: Keymap, held: Held, s: Stroke, wanted: (u64) -> bool) -> Option<(u64, bool)> {
+    for b in m.binds {
+        if b.leader != held.leader { continue }
+        let two = b.then.code != 0
+        let fits = if held.first.code != 0 { two && b.first == held.first && b.then == s } else { b.first == s }
+        if fits && wanted(b.command.to_u64()) { return .Some((b.command.to_u64(), two && held.first.code == 0)) }
+    }
+    .None
+}
+
+/// Whether a key works for its command now. Some do only while nothing is typed.
+priv fn App.takes_key(a: App, at: u64, s: Stroke) -> bool {
+    if COMMANDS[at].id == "app.exit" && (!a.input.is_empty() || a.answering() || a.menu != .None) { return false }
+    // Escape always leaves the shell mode, the others only when they have nothing to take away.
+    if COMMANDS[at].id == "prompt.shell.exit" && s.code != terminal.KEY_ESCAPE && !(if s.code == terminal.KEY_BACKSPACE { a.input.caret() == 0 && a.selected().is_none() } else { a.input.is_empty() }) { return false }
+    a.part_ready(COMMANDS[at].area, COMMANDS[at].id)
+}
+
+/// Where a command counts besides its own zone: some keys are shown in a list too.
+priv fn counts_in(at: u64, z: Zone) -> bool {
+    COMMANDS[at].zone == z || (z == .List && COMMANDS[at].id == "session.rename") || (z == .Inline && COMMANDS[at].id == "prompt.queue")
+}
+
+/// The zones that are near now, the nearest first.
+pub fn App.zones(a: App) -> Vec<Zone> {
+    if a.menu != .None {
+        if a.menu.is_inline() { return [.Inline, .Prompt, .Global, .Input] }
+        return match a.menu { .Children => [.Kids, .List, .Global], .Shells => [.Shell, .List, .Global], _ => [.List, .Global] }
+    }
+    if a.front() != .Prompt { return [.Ask, .Base, .Global] }
+    if a.reads_diff() { return [.Diff, .Base, .Global] }
+    [.Prompt, .Base, .Global, .Input]
+}
+
+/// Whether the keys before this one still wait for it.
+pub fn App.is_waiting(a: App) -> bool { a.held_keys.any() && !(a.held_keys.leader && std.perf.now_ns() > a.held_keys.until_ns) }
+
+/// Finds what a key does here. The leader is given up after a while, or with Escape. Backspace takes back the
+/// last key before this one.
+pub fn App.press(mut a: App, code: u32, mods: u8) -> Press {
+    let s = stroke_of(code, mods)
+    let held = if a.is_waiting() { a.held_keys } else { Held {} }
+    if held.any() { a.hush(.Leader) }
+    a.held_keys = Held {}
+    if held.any() {
+        if s == (Stroke { code: terminal.KEY_ESCAPE }) { return .Eaten }
+        if s.code == terminal.KEY_BACKSPACE {
+            if held.leader && held.first.code != 0 { held.first = Stroke {}; a.held_keys = held }
+            return .Eaten
+        }
+    } else if a.keys.leader == .Some(s) {
+        a.held_keys = Held { leader: true, until_ns: std.perf.now_ns() + a.options.leader_ms * 1_000_000 }
+        a.wake_in(.Leader, a.options.leader_ms)
+        return .Waits
+    }
+    for z in a.zones() {
+        let .Some((at, waits)) = a.keys.find(held, s, { i => counts_in(i, z) && a.takes_key(i, s) }) else { continue }
+        if !waits { return .Runs { id: COMMANDS[at].id.clone() } }
+        a.held_keys = Held { first: s, ..held }
+        return .Waits
+    }
+    if held.any() { .Eaten } else { .Nothing }
+}
+
+/// Keys that are shown with a sign, or shorter than they are spelled.
+priv const SHORT_NAMES: [(str, u32); 8] = [
+    ("enter", terminal.KEY_ENTER),     ("↑", terminal.KEY_UP), ("↓", terminal.KEY_DOWN), ("←", terminal.KEY_LEFT), ("→", terminal.KEY_RIGHT),
+    ("pgup", terminal.KEY_PAGE_UP), ("pgdn", terminal.KEY_PAGE_DOWN), ("del", terminal.KEY_DELETE),
+]
+
+priv fn Stroke.shown(s: Stroke) -> str {
+    let out = ""
+    for m in [("ctrl", terminal.MOD_CTRL), ("alt", terminal.MOD_ALT), ("super", terminal.MOD_SUPER), ("hyper", terminal.MOD_HYPER), ("shift", terminal.MOD_SHIFT)] { if (s.mods & m.1) != 0 { out.push("${m.0}+") } }
+    for k in SHORT_NAMES { if k.1 == s.code { return "$out${k.0}" } }
+    for k in KEY_NAMES { if k.1 == s.code { return "$out${k.0}" } }
+    if s.code >= terminal.KEY_F1 && s.code < terminal.KEY_F1 + 35 { return "${out}f${s.code - terminal.KEY_F1 + 1}" }
+    "$out${std.text.from_scalar(s.code)}"
+}
+
+/// The keys of a command as a person reads them, such as `ctrl+c` and `ctrl+x q`.
+pub fn Keymap.shown(m: Keymap, id: str) -> Vec<str> {
+    let at = command_at(id) ?? return []
+    let lead = if m.leader is .Some(s) { "${s.shown()} " } else { "" }
+    ["${if b.leader { lead } else { "" }}${b.first.shown()}${if b.then.code != 0 { b.then.shown() } else { "" }}" for b in m.binds if b.command.to_u64() == at]
+}

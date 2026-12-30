@@ -1,0 +1,159 @@
+namespace ocb
+
+// The rows of the conversation, written straight into the cells of the screen. The library would copy the text of
+// all rows, measure it, take it apart and lay it out with every frame. Here a row goes from its page into its cells,
+// and while a reply only grows, nothing but the rows is drawn at all.
+
+/// What is needed for writing rows into cells.
+pub struct Board {
+    /// Whether whoever draws the frames calls `write_rows` after each. Otherwise rows are texts for the library.
+    pub on: bool = false
+    /// Whether the rows of the last whole frame were written here, so that they can be written again without one.
+    pub up: bool = false
+    /// Whether the text of a reply has grown since, and nothing else has changed.
+    pub grew: bool = false
+    /// Whether the rows of the last frame can be taken from it, where they stood in it, and the links in them.
+    pub there: bool = false
+    priv was: Window = Window {}
+    priv links: Vec<LinkSpot> = []
+    /// What the mouse was on then.
+    priv over: str = ""
+    /// The colour that the terminal has behind the rows, as it is packed in a cell.
+    priv behind: u32 = 0
+}
+
+/// Whether the rows of the frame that is being drawn are written into its cells later. Nothing may lie over them,
+/// because boxes are drawn first. In a very narrow window the library cuts what does not fit.
+fn App.goes_on_board(mut a: App, sp: Space) -> bool {
+    let w = a.read.window
+    a.board.up = a.board.on && w.cols >= 20 && !sp.over && a.toasts.is_empty() && (a.menu == .None || a.menu.is_inline())
+    a.board.up
+}
+
+/// Writes the rows of a frame that has just been drawn.
+pub fn App.write_rows(mut a: App, mut g: terminal.Grid) {
+    a.board.grew = false
+    let w = a.read.window
+    let x = w.x + a.shift()
+    if !a.board.up || w.rows == 0 || w.y >= g.rows || x >= g.cols { a.board.there = false; return }
+    let behind = (terminal.cell(g, x, w.y).b >> 32).to_u32()
+    if behind != a.board.behind { a.board.behind = behind; a.board.there = false }
+    a.write_window(false, mut g)
+}
+
+/// Whether only the text of a reply changed with the last message, and drawing its rows is enough. The grip of a bar
+/// beside them moves with each.
+fn App.only_grew(mut a: App, kind: str) -> bool {
+    if !(kind is "session.text.delta" | "session.reasoning.delta") || !a.board.up || !a.board.there || a.up > 0 || a.read.window.bar { return false }
+    a.board.grew = true
+    true
+}
+
+/// Writes the rows of a reply that has grown into the last frame. False when it has not.
+pub fn App.write_grown(mut a: App, mut g: terminal.Grid) -> bool {
+    if !std.mem.replace(mut a.board.grew, false) { return false }
+    let was = a.read.window
+    let total = a.lay_out(was.cols)
+    let from = a.top_row(total, std.num.max(was.rows, 1))
+    a.rows.at_top = from == 0
+    a.read.window = Window { from, total, ..was }
+    a.write_window(true, mut g)
+    for l in a.read.links { a.put_link(l, mut g) }
+    let (now, before) = (std.num.min(total - from, was.rows), std.num.min(was.total - was.from, was.rows))
+    if now < before { terminal.fill_rect(mut g, ui.tokens.Area { h: (before - now).to_u16(), ..area(was.x + a.shift(), was.y + now, was.cols) }, BLANK, tui.engine.raw_to_term_style(0, a.board.behind, 0)) }
+    true
+}
+
+/// Writes the rows that can be seen. Those that stood in the last frame are taken from there, wherever they were in
+/// it. With `anew`, the cells are still those of that frame.
+priv fn App.write_window(mut a: App, anew: bool, mut g: terminal.Grid) {
+    let (w, was) = (a.read.window, a.board.was)
+    // Tabs down the side stand before all of it.
+    let left = w.x + a.shift()
+    let there = a.board.there && left == was.x && w.cols == was.cols && a.board.over == a.read.over && !a.rows.anew && is_shown(g, was.x, was.y)
+    // Rows from here on are still being written, or come after those that are.
+    let done = std.num.min(a.rows.old() + a.rows.tail.len() + a.rows.end.rows.kept, std.num.min(was.from + was.rows, was.total))
+    let old = std.mem.take(mut a.board.links)
+    a.read.links.clear()
+    // One line for all of them, so that its list of runs is made only once.
+    let l = Line {}
+    for i in w.from..std.num.min(w.from + w.rows, w.total) {
+        let y = w.y + i - w.from
+        if there && i >= was.from && i < done && !a.rows.spins(i) {
+            let from = was.y + i - was.from
+            if !anew || from != y { copy_cells(mut g, from, y, left, w.cols) }
+            for x in old { if x.y == from { a.read.links.push(LinkSpot { y, url: x.url.clone(), ..x }) } }
+            continue
+        }
+        a.rows.read(i, mut l)
+        a.note_links(l, i)
+        a.write_row(l, left, y, w.cols, anew, mut g)
+    }
+    a.rows.anew = false
+    a.rows.end.rows.kept = a.rows.end.shown
+    a.board.was = Window { x: left, ..w }
+    a.board.links = a.read.links.clone()
+    a.board.over = a.read.over.clone()
+    // What is selected gets marks in the cells.
+    a.board.there = a.read.select.taken is .Nothing
+}
+
+/// Whether the last frame is still there. After a change of size, for one, all of it has to be drawn anew.
+priv fn is_shown(g: terminal.Grid, x: u64, y: u64) -> bool { x < g.cols && y < g.rows && g.front_a.get(y * g.cols + x) != std.u64.MAX }
+
+/// Takes a stretch of a row from the last frame.
+priv fn copy_cells(mut g: terminal.Grid, from: u64, y: u64, x: u64, cols: u64) {
+    let (at, to) = (from * g.cols + x, y * g.cols + x)
+    std.buf.copy_from_slice<u64>(mut g.next_a, to, std.buf.slice<u64>(g.front_a, at, at + cols), 0, cols)
+    std.buf.copy_from_slice<u64>(mut g.next_b, to, std.buf.slice<u64>(g.front_b, at, at + cols), 0, cols)
+    terminal.mark_row_damaged(mut g, y)
+}
+
+priv const BLANK: std.text.Char = std.text.Char(32)
+
+/// Writes one row, as `draw_line` and `draw_runs_on` have it drawn.
+priv fn App.write_row(a: App, l: Line, x: u64, y: u64, cols: u64, anew: bool, mut g: terminal.Grid) {
+    let (sign, ink, ground, at) = a.margin(l)
+    let under = a.board.behind
+    let behind = if ground.is_default() { under } else { ground.raw() }
+    let left = if l.ground == .Page && l.edge == .None { 0 } else { std.num.min(at, cols) }
+    if anew || behind != under {
+        if left > 0 { terminal.fill_rect(mut g, area(x, y, left), BLANK, tui.engine.raw_to_term_style(0, under, 0)) }
+        terminal.fill_rect(mut g, area(x + left, y, cols - left), BLANK, tui.engine.raw_to_term_style(0, behind, 0))
+    }
+    let (to, end) = (x + left, x + cols)
+    if !sign.is_empty() && to < end {
+        let below = if l.edge is .Undone && !a.colors.page.is_default() { a.colors.page.raw() } else if l.edge is .Undone { under } else { behind }
+        to = terminal.put_str_range(mut g, to, y, end - to, sign, 0, sign.len(), tui.engine.raw_to_term_style(ink.raw(), below, 0))
+    }
+    let pad = l.indent - std.num.min(l.indent, to - x)
+    // Only a row with more bytes than columns can be too wide.
+    let wide = to + pad + l.text.len() > end && to + pad + width_of(l.text) > end
+    if wide { a.write_text(cut_line(l, end - std.num.min(end, to + pad)), pad, ground, behind, to, y, end, mut g) } else { a.write_text(l, pad, ground, behind, to, y, end, mut g) }
+}
+
+priv fn App.write_text(a: App, l: Line, pad: u64, ground: tui.Color, behind: u32, x: u64, y: u64, end: u64, mut g: terminal.Grid) {
+    let to = x
+    a.each_span(l, pad, ground) { text, from, until, s =>
+        if to < end {
+            let style = tui.engine.raw_to_term_style(s.foreground.raw(), if s.background.is_default() { behind } else { s.background.raw() }, s.resolved_attributes())
+            to = terminal.put_str_range(mut g, to, y, end - to, text, from, until, style)
+        }
+    }
+}
+
+priv fn area(x: u64, y: u64, cols: u64) -> ui.tokens.Area { ui.tokens.Area.new(x.to_u16(), y.to_u16(), cols.to_u16(), 1) }
+
+/// A line that is too wide, with a sign for what is missing.
+@cold
+priv fn cut_line(l: Line, room: u64) -> Line {
+    let t = ui.tokens.trim_with(l.text, 0, l.text.len(), room, .Right, .Unicode)
+    let runs: Vec<Run> = []
+    for r in l.runs {
+        if r.start > t.head { break }
+        let whole = r.end <= t.head
+        runs.push(Run { end: if whole { r.end } else { t.head + 3 }, ..r })
+        if !whole { break }
+    }
+    Line { text: "${l.text[..t.head]}…", runs, indent: l.indent, ground: l.ground, edge: l.edge, toggles: l.toggles.clone(), spin: l.spin, more: l.more, lost: l.lost, bars: l.bars }
+}

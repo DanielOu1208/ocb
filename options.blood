@@ -1,0 +1,259 @@
+namespace ocb
+
+// The settings of the screen. They stand in `cli.json` in OpenCode's folder, which is the person's and is only
+// read. What is changed in here goes to a `cli.json` in ocb's own folder, in the same form, and counts more,
+// key by key.
+
+/// What `cli.json` says, with OpenCode's usual values for what it leaves out.
+pub struct Options {
+    /// All of it as it stands in the two files, for `option_at`.
+    pub all: std.json.Value = .Null
+    // appearance
+    pub mode: str = "system"
+    // session
+    pub sidebar: str = "auto"
+    pub submit_scroll: str = "bottom"
+    pub thinking: str = "hide"
+    pub markdown: str = "rendered"
+    pub grouping: str = "auto"
+    pub verbosity: str = "low"
+    pub tps: bool = true
+    pub new_location: str = "launch"
+    pub permissions: str = "prompt"
+    // tabs
+    pub tabs_mode: str = "auto"
+    pub tabs_scope: str = "cwd"
+    pub tabs_layout: str = "horizontal"
+    pub tabs_indicators: str = "status"
+    /// Columns for tabs down the side. OpenCode keeps that elsewhere.
+    pub tabs_width: u64 = RAIL_COLS
+    // diffs
+    pub diff_view: str = "auto"
+    pub diff_wrap: str = "word"
+    pub diff_tree: bool = true
+    pub diff_single: bool = false
+    pub diff_source: str = "branch"
+    pub diff_fullscreen: bool = false
+    // input
+    pub scroll_speed: f64 = 3.0
+    /// Whether it gets faster with the wheel, whatever the speed is.
+    pub scroll_faster: bool = false
+    /// Whether there is a bar beside the conversation.
+    pub scrollbar: bool = false
+    pub mouse: bool = true
+    pub paste: str = "compact"
+    pub hints: bool = true
+    /// Whether the file that is open in the person's editor goes along with a prompt.
+    pub editor: bool = true
+    pub leader_ms: u64 = 2_000
+    pub cursor: str = "block"
+    pub cursor_blinks: bool = true
+    // alerts and terminal
+    pub notifications: bool = false
+    pub sound: bool = false
+    pub title: bool = true
+    pub copy: str = "select"
+}
+
+/// Where the settings of the screen come from, and what has to be written.
+pub struct OptionFiles {
+    /// OpenCode's file and ocb's own, and what they said when they were last read.
+    theirs: str = ""
+    own: str = ""
+    said_theirs: str = ""
+    said_own: str = ""
+    /// Changes that are not saved yet, as path and value.
+    changed: Vec<(str, std.json.Value)> = []
+    /// When they were last looked at, and whether it is time to look again.
+    looked_ns: u64 = 0
+    look: bool = false
+}
+
+/// The time between two looks at the files, while keys are pressed.
+priv const LOOK_AGAIN_NS: u64 = 2_000_000_000
+
+/// What stands at a path such as `session.verbosity`.
+priv fn value_at(v: std.json.Value, path: str) -> std.json.Value {
+    let at = v.clone()
+    for p in path.split(".") { at = if at.get_view(p) is .Some(x) { x.to_owned() } else { return .Null } }
+    at
+}
+
+/// `v` with a value at a path, and with what leads there. Null takes away what is there.
+priv fn put_at(v: std.json.Value, path: [str], value: std.json.Value) -> std.json.Value {
+    if path.len() == 0 { return value.clone() }
+    let (out, found) = (std.json.object(), false)
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != path[0] { out.push(keys[i], values[i]); continue }
+            found = true
+            let new = put_at(values[i], path[1..], value)
+            if !new.is_null() { out.push(path[0], new) }
+        }
+    }
+    if !found {
+        let new = put_at(.Null, path[1..], value)
+        if !new.is_null() { out.push(path[0], new) }
+    }
+    out.finish()
+}
+
+/// `under` with everything `over` says, key by key.
+priv fn laid_over(under: std.json.Value, over: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = over else { return if over.is_null() { under.clone() } else { over.clone() } }
+    if !under.is_object() { return over.clone() }
+    let out = under.clone()
+    for i in 0..keys.len() {
+        let was = if under.get_view(keys[i]) is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+        out = put_at(out, [keys[i].clone()], laid_over(was, values[i]))
+    }
+    out
+}
+
+/// One of several words, or the usual one when it says something else.
+priv fn word_at(v: std.json.Value, path: str, words: [str]) -> str {
+    let said = value_at(v, path)
+    for w in words { if said.as_str() == .Some(w.clone()) { return w.clone() } }
+    words[0].clone()
+}
+
+priv fn switch_at(v: std.json.Value, path: str, usual: bool) -> bool { value_at(v, path).as_bool() ?? usual }
+
+priv fn number_at(v: std.json.Value, path: str, usual: f64, from: f64, to: f64) -> f64 {
+    let n = value_at(v, path).as_f64() ?? return usual
+    if n >= from && n <= to { n } else { usual }
+}
+
+/// Reads the settings out of the two files. The first word of each list is the usual one.
+pub fn Options.read(v: std.json.Value) -> Options {
+    let usual = Options {}
+    // An older name for the same thing.
+    let tabs = value_at(v, "tabs.enabled").as_bool()
+    let mode = if value_at(v, "tabs.mode").is_null() && tabs is .Some(on) { if on { "on" } else { "off" } } else { word_at(v, "tabs.mode", ["auto", "on", "off"]) }
+    Options {
+        all: v.clone(),
+        mode: word_at(v, "theme.mode", ["system", "dark", "light"]),
+        sidebar: word_at(v, "session.sidebar", ["auto", "hide"]),
+        submit_scroll: word_at(v, "session.submit_scroll", ["bottom", "keep"]),
+        thinking: word_at(v, "session.thinking", ["hide", "show"]),
+        markdown: word_at(v, "session.markdown", ["rendered", "source"]),
+        grouping: word_at(v, "session.grouping", ["auto", "none"]),
+        verbosity: word_at(v, "session.verbosity", ["low", "medium", "high"]),
+        tps: switch_at(v, "session.tps", usual.tps),
+        new_location: word_at(v, "session.new_location", ["launch", "inherit"]),
+        permissions: word_at(v, "session.permissions", ["prompt", "autoaccept"]),
+        tabs_mode: mode,
+        tabs_scope: word_at(v, "tabs.scope", ["cwd", "global"]),
+        tabs_layout: word_at(v, "tabs.layout", ["horizontal", "vertical"]),
+        tabs_indicators: word_at(v, "tabs.indicators", ["status", "numbers"]),
+        tabs_width: number_at(v, "tabs.width", 42.0, RAIL_LEAST.to_f64(), RAIL_MOST.to_f64()).to_u64(),
+        diff_view: word_at(v, "diffs.view", ["auto", "split", "unified"]),
+        diff_wrap: word_at(v, "diffs.wrap", ["word", "none"]),
+        diff_tree: switch_at(v, "diffs.tree", usual.diff_tree),
+        diff_single: switch_at(v, "diffs.single", usual.diff_single),
+        diff_source: word_at(v, "diffs.source", ["branch", "working", "committed", "turn"]),
+        diff_fullscreen: switch_at(v, "diffs.fullscreen", usual.diff_fullscreen),
+        scroll_speed: number_at(v, "scroll.speed", usual.scroll_speed, 0.001, 1_000.0),
+        scroll_faster: switch_at(v, "scroll.acceleration", usual.scroll_faster),
+        scrollbar: switch_at(v, "session.scrollbar", usual.scrollbar),
+        mouse: switch_at(v, "mouse", usual.mouse),
+        paste: word_at(v, "prompt.paste", ["compact", "full"]),
+        hints: switch_at(v, "prompt.hints", usual.hints),
+        editor: switch_at(v, "prompt.editor", usual.editor),
+        leader_ms: number_at(v, "leader.timeout", 2_000.0, 1.0, 60_000.0).to_u64(),
+        cursor: word_at(v, "cursor.style", ["block", "underline", "line", "default"]),
+        cursor_blinks: switch_at(v, "cursor.blinking", usual.cursor_blinks),
+        notifications: switch_at(v, "attention.notifications", usual.notifications),
+        sound: switch_at(v, "attention.sound", usual.sound),
+        title: switch_at(v, "terminal.title", usual.title),
+        copy: word_at(v, "terminal.copy", [if std.os.target() is .Linux { "both" } else { "select" }, "manual", "select", "primary", "both"]),
+    }
+}
+
+/// The switches of OpenCode's that do nothing here, for `/project`.
+priv const DO_NOTHING: [str; 3] = ["animations", "session.image_preview", "attention.sound"]
+
+/// Those of them that somebody has switched on.
+fn Options.without_use(o: Options) -> Vec<str> { ["${p} in cli.json" for p in DO_NOTHING if value_at(o.all, p).as_bool() == .Some(true)] }
+
+/// What a setting says in the two files, by its path. Null when neither has it.
+pub fn App.option_at(a: App, path: str) -> std.json.Value { value_at(a.options.all, path) }
+
+/// Reads the settings of the screen, and everything that is made from them.
+@cold
+pub fn App.read_options(mut a: App, env: std.sys.EnvMap, home: str, data: str) needs { std.sys.Fs } {
+    a.looks.data = data.clone()
+    a.option_files.theirs = "${engine.own_folder(env, home)}/cli.json"
+    a.option_files.own = if data.is_empty() { "" } else { "$data/cli.json" }
+    a.look_at_options()
+    a.read_tabs(env)
+    a.read_looks(env, home)
+}
+
+/// Reads one of the two files. Says so when it cannot be read as settings.
+priv fn App.option_file(mut a: App, path: str, text: str) -> std.json.Value {
+    if text.is_empty() { return .Null }
+    if engine.read_jsonc(text) is .Some(v) { if v.is_object() { return v.clone() } }
+    a.looks.news = "$path, line ${engine.fault_line(text)}: this is not valid JSON, so its settings are not used"
+    .Null
+}
+
+/// Looks whether the files say something else now, and uses that.
+fn App.look_at_options(mut a: App) needs { std.sys.Fs } {
+    let f = a.option_files
+    let (said_theirs, said_own) = (engine.read_small(f.theirs) ?? "", if f.own.is_empty() { "" } else { engine.read_small(f.own) ?? "" })
+    if said_theirs == f.said_theirs && said_own == f.said_own { return }
+    let (theirs, own) = (a.option_files.theirs.clone(), a.option_files.own.clone())
+    let (under, over) = (a.option_file(theirs, said_theirs), a.option_file(own, said_own))
+    a.option_files.said_theirs = said_theirs
+    a.option_files.said_own = said_own
+    a.use_options(laid_over(under, over))
+}
+
+/// Takes in what the settings say now.
+priv fn App.use_options(mut a: App, v: std.json.Value) {
+    let keys = value_at(v, "keybinds")
+    if keys != value_at(a.options.all, "keybinds") {
+        let (m, wrong) = Keymap.new(keys)
+        a.keys = m
+        if !wrong.is_empty() { a.looks.news = "cli.json: ${std.text.join(wrong, ". ")}" }
+    }
+    a.options = Options.read(v)
+    a.tabs.numbers = a.options.tabs_indicators == "numbers"
+    if a.looks.mode != a.options.mode {
+        a.looks.mode = a.options.mode.clone()
+        a.wear(a.looks.shown.clone())
+    }
+}
+
+/// Changes a setting: used at once, and saved in ocb's own file. Null goes back to what OpenCode's file says.
+pub fn App.set_option(mut a: App, path: str, value: std.json.Value) {
+    let all = put_at(a.options.all, [p.clone() for p in path.split(".")], value)
+    a.option_files.changed.push((path.clone(), value.clone()))
+    a.use_options(all)
+}
+
+/// Notes that a key was pressed, so that the files are looked at when that was not done lately.
+fn App.may_look_at_options(mut a: App) {
+    let now = std.perf.now_ns()
+    if a.option_files.theirs.is_empty() || now < a.option_files.looked_ns + LOOK_AGAIN_NS { return }
+    a.option_files.looked_ns = now
+    a.option_files.look = true
+}
+
+/// Saves what was changed, and looks at the files again when it is time to.
+fn App.tend_options(mut a: App) needs { std.sys.Fs } {
+    if !a.option_files.changed.is_empty() {
+        let changed = std.mem.take(mut a.option_files.changed)
+        let own = a.option_files.own.clone()
+        if own.is_empty() { return }
+        // Another window may have changed something else in the meantime.
+        let v = engine.read_jsonc(engine.read_small(own) ?? "") ?? std.json.Value.Null
+        for c in changed { v = put_at(v, [p.clone() for p in c.0.split(".")], c.1) }
+        if (try engine.write_private(own, std.bytes.of_str("${v.encode()}\n"))) is .Err(e) { a.tell(.Error, "This cannot be saved: ${tidy(engine.io_text(e))}") } else { a.option_files.look = true }
+    }
+    if std.mem.replace(mut a.option_files.look, false) {
+        a.look_at_options()
+        a.tell_news()
+    }
+}

@@ -1,0 +1,162 @@
+namespace engine
+
+/// Gives a test the hub itself. Jobs wait until the test runs them with `work_on_next`.
+@inline
+pub fn with_hub(setup: Setup, f: (Hub) -> ()) needs { Io, Parts } {
+    let slots: Vec<Slot> = []
+    for _ in 0..MAX_RUNS { slots.push(Slot { stop: std.sync.Atomic.new(false), bell: std.sync.Semaphore.new(0) }) }
+    let settings = settings_now(setup.place, setup.env)
+    let state = std.sync.Mutex.new(State { providers: Parts.providers(setup.env, setup.auth_file), settings })
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    let jobs = std.sync.Channel.new<Job>(0)
+    defer std.sync.Channel.release(move jobs)
+    let calls = std.sync.Channel.new<Call>(0)
+    defer std.sync.Channel.release(move calls)
+    let out = std.sync.Channel.new<Out>(0)
+    defer std.sync.Channel.release(move out)
+    let seq = std.sync.Atomic.new(1u64)
+    let quit = std.sync.Atomic.new(false)
+    let pause = std.sync.Semaphore.new(0)
+    let h = Hub { setup, pace: Pace { first_ms: 10, most_ms: 40 }, state, jobs, slots, calls, out, seq, quit, pause }
+    f(h)
+}
+
+priv fn extra(name: str, maker: Maker) -> ExtraTool { ExtraTool { name: name.clone(), own_name: name.clone(), maker: maker.clone() } }
+
+/// Everything the hub said so far, as text.
+priv fn told_so_far(h: Hub) -> str {
+    let all = ""
+    while true {
+        let .Ok(o) = h.out.try_recv() else { return all }
+        if o is .Event { json } { all.push("$json\n") }
+    }
+    all
+}
+
+test "tools come onto the table and go off it while sessions work" {
+    let first = Stage { tools: [StageTool { name: "read" }, StageTool { name: "shell" }] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("tools")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_hub(stage_setup(t.path(), false)) { h =>
+            let web: Maker = .Mcp { server: "web" }
+            assert [x.name.clone() for x in h.tools_for([])] == ["read", "shell", "question"]
+            assert h.set_tools(.Plugin { id: "p" }, [extra("mine", web)]).is_empty()
+            let refused = h.set_tools(web, [
+                extra("web_go", web), extra("read", web), extra("web go", web), extra(std.text.repeat("x", 65), web), extra("mine", web), extra("question", web),
+                ExtraTool { schema: "{\"type\":\"object\"},\"x\":{}", ..extra("web_bad", web) }, ExtraTool { schema: "[]", ..extra("web_list", web) }, extra("web_go", web),
+            ])
+            assert refused.len() == 8 && refused[0] == "read: a built-in tool has that name" && refused[4].starts_with("question") && refused[5].starts_with("web_bad: what it takes") && refused[7] == "web_go: another tool has that name"
+            // Whoever came first, the order is the same.
+            assert [x.name.clone() for x in h.tools_for([])] == ["read", "shell", "question", "web_go", "mine"]
+            assert h.set_tools(web, [extra("web_other", web)]).is_empty()
+            assert [x.name.clone() for x in h.tools_for([])] == ["read", "shell", "question", "web_other", "mine"]
+            let only: Vec<Rule> = [Rule { action: "*", resource: "*", effect: .Deny }, Rule { action: "web_*", resource: "*", effect: .Allow }, Rule { action: "read", resource: "*", effect: .Allow }]
+            assert [x.name.clone() for x in h.tools_for(only)] == ["read", "web_other"]
+            h.drop_tools(web)
+            assert h.extra_tool("web_other").is_none() && h.extra_tool("mine").is_some()
+            // A plugin can stand in for a built-in tool.
+            assert h.set_tools(.Plugin { id: "p" }, [ExtraTool { about: "better", ..extra("read", .Agents) }]).is_empty()
+            let now = h.tools_for([])
+            assert [x.name.clone() for x in now] == ["shell", "question", "read"] && now[2].about == "better"
+        }
+    }
+}
+
+test "names of servers and tools become names that models can use" {
+    assert tool_name("my.server", "do it/now") == "my_server_do_it_now" && tool_name("", "x") == "x" && tool_name("é", "a") == "__a"
+}
+
+/// A session whose model calls one tool, with what came of the call and everything that was said.
+priv fn one_call(setup: Setup, tool: ExtraTool, args: str, auto: bool) -> (Piece, str) needs { Io, Parts, Curtain } {
+    let said = ""
+    with_hub(Setup { auto, ..setup.clone() }) { h =>
+        let _ = h.set_tools(tool.maker, [tool.clone()])
+        h.make_session(SessionInfo { id: "ses_1", directory: h.setup.place.root.clone(), provider: "acme", model: "m1" }) ?? ()
+        let _ = h.report("ses_1", "go", "a start")
+        h.work_on_next()
+        said = told_so_far(h)
+    }
+    for m in saved("ses_1") { for p in m.pieces { if p is .Tool { .. } { return (p.clone(), said) } } }
+    (Piece.Text { text: "no call" }, said)
+}
+
+test "a call of an added tool goes by the rules and to its maker" {
+    let call = calling([("web_go", "{\"to\":\"x\"}")])
+    let first = Stage { replies: [call, [say("ok"), done(.Stop)]] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("tools")?
+        defer std.test.TempDir.close_quiet(move t)
+        let setup = stage_setup(t.path(), false)
+        let tool = extra("web_go", .Mcp { server: "web" })
+        let (allowed, said) = one_call(setup, tool, "{}", true)
+        assert allowed is .Tool { error, .. } && error == "MCP server \"web\" is not available"
+        // It was a report that started this, and it is told as one.
+        assert said.contains("\"type\":\"synthetic\",\"payload\":{\"text\":\"go\",\"description\":\"a start\"}") && said.contains("session.execution.succeeded")
+        assert saved("ses_1")[0].kind == .Report
+    }
+}
+
+test "a rule in the settings keeps a tool from being called" {
+    let call = calling([("web_go", "{}")])
+    let first = Stage { replies: [call, [say("ok"), done(.Stop)]] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("tools")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all("${t.path()}/home/.config/opencode")?
+        std.sys.write_text("${t.path()}/home/.config/opencode/opencode.json", "{\"tools\":{\"web_*\":false}}")?
+        let (denied, _) = one_call(stage_setup(t.path(), false), extra("web_go", .Mcp { server: "web" }), "{}", true)
+        assert denied is .Tool { error, .. } && error == no_such_tool("web_go")
+        Curtain.open { mut s => assert !s.asked[0].tools.any({ x => x.name == "web_go" }) }
+    }
+}
+
+test "the rules say what an added tool may do, and a question shows what it is given" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("tools")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_hub(stage_setup(t.path(), false)) { h =>
+            let r = Run { sid: "ses_1", slot: 0, place: h.setup.place.clone() }
+            let c = Asked { id: "c", name: "web_go", args: "", at: 0 }
+            let tool = extra("web_go", .Mcp { server: "web" })
+            assert h.judge_call(r, usual_rules(), .Some(tool.clone()), c, json_of("{\"to\":\"x\"}")).0 == .Free
+            let judged = h.judge_call(r, [], .Some(tool.clone()), c, json_of("{\"to\":\"x\"}")).0
+            assert judged is .Asks { gate: own } && own == (Gate { action: "web_go", resources: ["*"], save: ["*"], metadata: "{\"input\":{\"to\":\"x\"}}", open: [["*"]] })
+            assert judged is .Asks { gate: own } && allowed(own, [("web_go", "*")]) && !allowed(own, [("web_stop", "*")])
+            let sub = ExtraTool { action: "subagent", acts_on: "agent", ..tool.clone() }
+            let rules = usual_rules()
+            for (on, effect) in [("deploy", Effect.Ask), ("never", .Deny)] { rules.push(Rule { action: "subagent", resource: on.clone(), effect }) }
+            assert h.judge_call(r, rules, .Some(sub.clone()), c, json_of("{\"agent\":\"explore\"}")).0 == .Free
+            let asked = h.judge_call(r, rules, .Some(sub.clone()), c, json_of("{\"agent\":\"deploy\"}")).0
+            assert asked is .Asks { gate } && gate.save == ["deploy"]
+            assert h.judge_call(r, rules, .Some(sub.clone()), Asked { name: "subagent", ..c }, json_of("{\"agent\":\"never\"}")).0 == .Refused { why: "Subagent denied: never" }
+        }
+    }
+}
+
+test "a long answer is cut for the model and kept whole in a private file" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("tools")?
+        defer std.test.TempDir.close_quiet(move t)
+        let long = std.text.repeat("a line of text\n", 9_000)
+        let short = fit_output(long, t.path())
+        assert short.len() < 60_000 && short.contains("full output saved to ${t.path()}/tool-output/sh_") && fit_output("short", t.path()) == "short"
+        let files = std.sys.Fs.list("${t.path()}/tool-output")?
+        assert files.len() == 1 && files[0].name.ends_with(".out") && std.sys.Fs.read_text("${t.path()}/tool-output/${files[0].name}")? == long
+        assert std.sys.Fs.stat("${t.path()}/tool-output/${files[0].name}")?.mode & 0o777 == 0o600
+        // The settings can say how much it may be.
+        let room = (Small { max_lines: 5, max_bytes: 20 }).room()
+        assert fit_output("1\n2\n3\n4\n5\n6\n7\n", t.path(), room).starts_with("1\n2\n3\n\n[lines 4-5 of 7 cut (4 bytes); full output saved to ")
+        assert fit_output("1\n2\n3\n4\n5", t.path(), room) == "1\n2\n3\n4\n5" && fit_output(std.text.repeat("x", 21), t.path(), room).starts_with("xxxxxxxxxx\n\n[part of line 1 of 1 cut (1 byte)")
+        assert (Small {}).room() == Room { lines: 2_000, bytes: 51_200 }
+    }
+}
+
+test "models stand in the order of their providers, whoever answered first" {
+    let all: Vec<Provider> = [Provider { id: id.clone(), name: "", base: "", wire: .OpenAi, env: [] } for id in ["a", "b", "c"]]
+    for order in [["a", "b", "c"], ["c", "b", "a"], ["b", "c", "a"], ["c", "a", "b"]] {
+        let s = State { providers: all.clone() }
+        for p in order { s.add_models(p, [ModelInfo { id: "same", provider: p.clone(), name: "" }, ModelInfo { id: "$p-2", provider: p.clone(), name: "" }]) }
+        assert ["${m.provider}/${m.id}" for m in s.models] == ["a/same", "a/a-2", "b/same", "b/b-2", "c/same", "c/c-2"]
+    }
+}

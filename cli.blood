@@ -1,0 +1,520 @@
+namespace ocb
+
+// Commands without the screen: `ocb models`, `ocb session list` and so on. Words and exit codes are OpenCode's.
+// Those that only look something up or change a file start nothing: no server, no plugin.
+
+/// Why a command did not do its work.
+pub struct CliFault { pub text: str }
+
+/// Does what the command line asks for, and gives the exit status.
+pub fn run_verb(g: Given) -> u8 needs { engine.Io, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.os.Libc } {
+    try {
+        if g.verb != "run" {
+            let env = engine.log_as(std.sys.Env.snapshot(), g.get("log-level"), g.has("print-logs"))
+            let line = engine.Logbook.open(env, engine.data_dir(env) ?? "").write(.Info, "started", [("version", VERSION.clone()), ("command", g.verb.clone())])
+            if !line.is_empty() { std.sys.Stdio.eprintln(line.trim_end()) }
+        }
+        match g.verb {
+            "run" => return engine.run_main(run_ask(g)?, engine.log_as(std.sys.Env.snapshot(), g.get("log-level"), g.has("print-logs"))),
+            "models" => cli_models()?,
+            "session list" => cli_sessions(g)?,
+            "session delete" => cli_delete(g.operand(0))?,
+            "session export" => cli_export(g)?,
+            "session import" => cli_import(g)?,
+            "auth list" => cli_accounts(g)?,
+            "auth login" => cli_login(g)?,
+            "auth logout" => cli_logout(g)?,
+            "auth switch" => cli_switch(g)?,
+            "mcp list" => cli_servers()?,
+            "mcp add" => cli_add_server(g)?,
+            "mcp auth" => cli_sign_in(g)?,
+            "mcp logout" => cli_sign_out(g.operand(0))?,
+            "stats" => cli_stats(g)?,
+            "plugin list" => cli_plugins()?,
+            "plugin add" => cli_add_plugin(g.operand(0))?,
+            "plugin check" => return cli_check_plugins(g)?,
+            "plugin update" => return cli_update_plugins(g)?,
+            "plugin remove" => cli_remove_plugin(g.operand(0))?,
+            "auth export" => cli_export_logins(g)?,
+            "auth import" => cli_import_logins(g)?,
+            "reload" => cli_reload()?,
+            "debug config" => cli_config()?,
+            "debug agents" => cli_agents()?,
+            "debug paths" => cli_paths()?,
+            _ => fail CliFault { text: "${g.verb} is not supported" },
+        }
+        0
+    } catch {
+        CliFault { text } => { std.sys.Stdio.eprintln(engine.harmless(text)); 1 },
+        engine.RunFault { text, .. } => { std.sys.Stdio.write_err_bytes_no_sigpipe(engine.error_line(text)) ?? (); 1 },
+    }
+}
+
+/// What `ocb run` is to do.
+fn run_ask(g: Given) -> engine.RunAsk fails { engine.RunFault } {
+    let ask = engine.RunAsk {
+        agent: g.get("agent"), session: g.get("session"), last: g.has("continue"), fork_it: g.has("fork"), worktree: if g.flags.any({ f => f.0 == "worktree" }) { .Some(g.get("worktree")) } else { .None },
+        title: if g.flags.any({ f => f.0 == "title" }) { .Some(g.get("title")) } else { .None }, archived: g.has("archived"), json: g.get("format") == "json", thinking: g.has("thinking"), auto: g.has("auto"),
+        prompt: std.text.join(g.operands, " "), files: g.all("file"),
+    }
+    if !g.get("model").is_empty() { ask.read_model(g.get("model"))? }
+    ask
+}
+
+// --- Asking the engine ---
+
+priv fn here() -> engine.Setup needs { std.sys.Fs, std.sys.Env } fails { CliFault } {
+    try { engine.setup_here(false, "", std.sys.Env.snapshot())? } catch { engine.RunFault { text, .. } => fail CliFault { text } }
+}
+
+priv fn put_out(text: str) needs { std.sys.Stdio } { if !text.is_empty() { std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(text)) ?? () } }
+
+/// Why the engine did not do something.
+priv fn refusal(body: str) -> CliFault { CliFault { text: text_at(std.json.Value.parse(body) ?? .Null, "message") } }
+
+/// Asks an engine that starts nothing one thing.
+priv fn ask_once(method: str, path: str, body: str = "") -> (u16, str) needs { engine.Io, std.sys.Env } fails { CliFault } {
+    let got: (u16, str) = (503, "")
+    engine.with_quiet(here()?, { h => got = h.once(method, path, body) })
+    got
+}
+
+/// The same, for the data in the answer.
+priv fn ask_data(method: str, path: str, body: str = "") -> std.json.Value needs { engine.Io, std.sys.Env } fails { CliFault } {
+    let (status, reply) = ask_once(method, path, body)?
+    if status >= 400 { fail refusal(reply) }
+    engine.data_of(reply)
+}
+
+/// JSON in which the control characters from 80 to 9F are written as numbers, which means the same. A terminal obeys them.
+fn without_controls(json: str) -> str {
+    let out = ""
+    let b: [u8] = json
+    let from: u64 = 0
+    for i in 1..std.num.max(b.len(), 1) {
+        if b[i - 1] != 0xC2 || b[i] >= 0xA0 { continue }
+        out.push(json[from..i - 1])
+        out.push("\\u${std.text.fmt_hex_u64(b[i].to_u64(), 4)}")
+        from = i + 1
+    }
+    if from == 0 { json.clone() } else { "$out${json[from..]}" }
+}
+
+/// JSON as `JSON.stringify(value, null, 2)` writes it.
+pub fn pretty(v: std.json.Value, deep: u64 = 0) -> str {
+    let (pad, end) = (std.text.repeat("  ", deep + 1), std.text.repeat("  ", deep))
+    if v.is_array() {
+        if v.len() == 0 { return "[]" }
+        return "[\n${std.text.join(["$pad${if v.at_view(i) is .Some(x) { pretty(x, deep + 1) } else { "null" }}" for i in 0..v.len()], ",\n")}\n$end]"
+    }
+    if !v.is_object() { return without_controls(v.encode()) }
+    if v.len() == 0 { return "{}" }
+    "{\n${std.text.join(["$pad${without_controls(quote(k))}: ${if v.get_view(k) is .Some(x) { pretty(x, deep + 1) } else { "null" }}" for k in engine.fields_of(v)], ",\n")}\n$end}"
+}
+
+/// The next line that is typed, or what there is of it at the end.
+priv fn line_in() -> str needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    while line.len() < 65_536 && !std.bytes.ends_with(line.view_of(), b"\n") {
+        let one = std.bytes.Bytes.new()
+        if (std.sys.Stdio.read_in(mut one) ?? 0) == 0 { break }
+        line.push_bytes(one.view_of())
+    }
+    line.into_str_lossy().trim_end().clone()
+}
+
+/// One of several things, chosen on the terminal by its number.
+priv fn choose_one(what: str, options: Vec<str>) -> u64 needs { std.sys.Stdio } fails { CliFault } {
+    if options.len() == 1 { return 0 }
+    std.sys.Stdio.eprintln(what)
+    for i in 0..options.len() { std.sys.Stdio.eprintln("  ${i + 1}. ${tidy(options[i])}") }
+    std.sys.Stdio.write_err_bytes("Number: ") ?? ()
+    let line = line_in()
+    let n = std.num.parse_u64(line.trim()) ?? fail CliFault { text: "Cancelled" }
+    if n == 0 || n > options.len() { fail CliFault { text: "Cancelled" } }
+    n - 1
+}
+
+/// Whether somebody can be asked.
+priv fn has_terminal() -> bool needs { std.sys.Stdio } { std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2) }
+
+// --- Models and sessions ---
+
+fn cli_models() needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let list = std.json.Value.Null
+    engine.with_quiet(here()?, { h => h.load_all_models(); list = engine.data_of(h.once("GET", "/api/model").1) })
+    let names: Vec<str> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(m) { names.push("${tidy("${text_at(m, "providerID")}/${text_at(m, "id")}")}\n") } }
+    names.sort()
+    put_out(std.text.join(names, ""))
+}
+
+/// The time of day where the person is, as `toLocaleString` gives it: `12/29/2026, 1:05:09 AM`.
+priv fn listed_time(ms: u64) -> str needs { std.sys.Clock } {
+    let at = std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }
+    let t = std.time.at_offset(at, std.sys.Clock.zone_offset(at) ?? 0)
+    let two = std.text.show(t.time.minute + 100)[1..].clone()
+    let sec = std.text.show(t.time.second + 100)[1..].clone()
+    let hour = t.time.hour % 12
+    "${t.date.month.to_u64()}/${t.date.day.to_u64()}/${t.date.year}, ${if hour == 0 { 12 } else { hour }}:$two:$sec ${if t.time.hour < 12 { "AM" } else { "PM" }}"
+}
+
+fn cli_sessions(g: Given) needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let project = engine.project_of(here()?.place.root).id
+    let most = if g.get("max-count").is_empty() { "100" } else { g.get("max-count") }
+    let list = ask_data("GET", "/api/session?project=${encoded(project)}&parentID=null&order=desc&limit=$most")?
+    let rows: Vec<str> = []
+    for i in 0..list.len() {
+        let .Some(s) = list.at_view(i) else { continue }
+        let (created, updated) = if s.get_view("time") is .Some(t) { (num_at(t, "created"), num_at(t, "updated")) } else { (0u64, 0u64) }
+        let (id, title, dir) = (text_at(s, "id"), text_at(s, "title"), if s.get_view("location") is .Some(l) { text_at(l, "directory") } else { "" })
+        if g.get("format") == "json" {
+            rows.push("{\"id\":${quote(id)},\"title\":${quote(title)},\"updated\":$updated,\"created\":$created,\"projectId\":${quote(text_at(s, "projectID"))},\"directory\":${quote(dir)}}")
+        } else { rows.push("$id\t${tidy(if title.is_empty() { "Untitled session" } else { title.replace("\n", " ").replace("\r", " ").replace("\t", " ") })}\t${listed_time(updated)}\n") }
+    }
+    put_out(if g.get("format") == "json" { "${pretty(std.json.Value.parse("[${std.text.join(rows, ",")}]") ?? .Null)}\n" } else { std.text.join(rows, "") })
+}
+
+fn cli_delete(sid: str) needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let _ = ask_data("DELETE", "/api/session/${encoded(sid)}")?
+    put_out("Session $sid deleted\n")
+}
+
+fn cli_export(g: Given) needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let sid = g.operand(0)
+    if sid.is_empty() {
+        if !has_terminal() { fail CliFault { text: "Pass a session ID when running without an interactive terminal" } }
+        let list = ask_data("GET", "/api/session?directory=${encoded(here()?.place.root)}&parentID=null&order=desc&limit=50")?
+        if list.len() == 0 { fail CliFault { text: "No sessions found" } }
+        let i = choose_one("Select session to export", [if list.at_view(k) is .Some(s) { "${text_at(s, "title")}  ${text_at(s, "id")}" } else { "" } for k in 0..list.len()])?
+        sid = if list.at_view(i) is .Some(s) { text_at(s, "id") } else { "" }
+    }
+    let all = ask_data("GET", "/api/experimental/session/${encoded(sid)}/export?sanitize=${g.has("sanitize")}")?
+    put_out("${pretty(all)}\n")
+}
+
+/// The largest session that is read from a file.
+priv const IMPORT_MOST: u64 = 268_435_456
+
+fn cli_import(g: Given) needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let named = g.operand(0)
+    let setup = here()?
+    let text = if named.starts_with("http://") || named.starts_with("https://") { fetched(named, setup.place.data)? } else {
+        let path = if named.starts_with("/") { named } else { "${setup.place.root}/$named" }
+        let st = std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? path) catch { _ => fail CliFault { text: "Error: Failed to read session data: no such file or directory, open '$named'" } }
+        if !(st.kind is .File) || st.len > IMPORT_MOST { fail CliFault { text: "Error: Failed to read session data: this is no file, or larger than 256 MB: $named" } }
+        std.sys.Fs.read_text(path) ?? fail CliFault { text: "Error: Failed to read session data: $named" }
+    }
+    let v = std.json.Value.parse(text) ?? fail CliFault { text: "Error: Expected a valid JSON string" }
+    if !v.is_object() { fail CliFault { text: "Error: This is no session: it must have `info` and `messages`" } }
+    let dir = std.path.normalize(if g.get("directory").is_empty() { setup.place.root.clone() } else if g.get("directory").starts_with("/") { g.get("directory") } else { "${setup.place.root}/${g.get("directory")}" })
+    let whole = engine.merged(v, std.json.Value.parse("{\"location\":{\"directory\":${quote(dir)}}}") ?? .Null)
+    let (status, body) = ask_once("POST", "/api/experimental/session/import", whole.encode())?
+    if status == 409 { std.sys.Stdio.eprintln("Session already exists"); return }
+    if status >= 400 { fail CliFault { text: "Error: Failed to import session: ${refusal(body).text}" } }
+    put_out("Imported session: ${text_at(engine.data_of(body), "id")}\n")
+}
+
+/// The text at an address.
+priv fn fetched(url: str, data: str) -> str needs { std.sys.Process, std.sys.Fs } fails { CliFault } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    // From a file for this user only, so that the address, which can hold a token, is on no command line.
+    let file = "$data/fetch-${std.os.current_pid()}"
+    if (try engine.write_private(file, std.bytes.of_str("url = ${quote(url)}\n"))).is_err() { fail CliFault { text: "Error: Failed to fetch session data: $data cannot be written to" } }
+    defer { std.sys.Fs.remove(file) ?? () }
+    cmd.args = ["-q", "-sSfL", "--proto", "=http,https", "--proto-redir", "=http,https", "--max-time", "60", "--max-filesize", "$IMPORT_MOST", "-K", file.clone()]
+    let o = std.sys.run_bytes(cmd, IMPORT_MOST) catch { e => fail CliFault { text: "Error: Failed to fetch session data: ${engine.io_text(e)}" } }
+    if !(o.status is .Code { code: 0 }) { fail CliFault { text: "Error: Failed to fetch session data: ${std.text.from_utf8_lossy(o.stderr.view_of()).trim()}" } }
+    std.text.from_utf8_lossy(o.stdout.view_of())
+}
+
+// --- Accounts ---
+
+/// Something to connect to, and what connects it.
+priv struct Account { id: str, name: str, links: Vec<std.json.Value> }
+
+priv fn accounts_of(list: std.json.Value) -> Vec<Account> {
+    let out: Vec<Account> = []
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { continue }
+        let links: Vec<std.json.Value> = []
+        if x.get_view("connections") is .Some(all) { for k in 0..all.len() { if all.at_view(k) is .Some(c) { links.push(c.to_owned()) } } }
+        // On the screen the name says whose plan is in use. Here the account does.
+        out.push(Account { id: text_at(x, "id"), name: if links.any({ c => text_at(c, "method") == "oauth" }) && text_at(x, "id") == "openai" { "OpenAI" } else { text_at(x, "name") }, links })
+    }
+    out
+}
+
+fn cli_accounts(g: Given) needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let all = [a.clone() for a in accounts_of(ask_data("GET", "/api/integration")?) if !a.links.is_empty()]
+    if g.get("format") == "json" {
+        let rows = ["{\"id\":${quote(a.id)},\"name\":${quote(a.name)},\"connections\":[${std.text.join([c.encode() for c in a.links], ",")}]}" for a in all]
+        put_out("${pretty(std.json.Value.parse("[${std.text.join(rows, ",")}]") ?? .Null)}\n")
+        return
+    }
+    if all.is_empty() { put_out("No authenticated integrations\n"); return }
+    let wide: u64 = 0
+    for a in all { wide = std.num.max(wide, width_of(a.name) + 2) }
+    let out = ""
+    for a in all { for c in a.links {
+        let stored = text_at(c, "type") == "credential"
+        out.push("${padded(a.name, wide)}${padded(text_at(c, if stored { "label" } else { "name" }), 28)}${if stored { "stored" } else { "environment" }}\n")
+    } }
+    put_out(out)
+}
+
+priv fn padded(text: str, wide: u64) -> str { "${tidy(text)}${std.text.repeat(" ", wide - std.num.min(wide, width_of(text)))}" }
+
+/// The integration that goes by an ID or a name.
+priv fn account_named(all: Vec<Account>, named: str) -> Account fails { CliFault } {
+    for a in all { if a.id == named { return a.clone() } }
+    let some = [a.clone() for a in all if std.text.ascii_lower_str(a.name) == std.text.ascii_lower_str(named)]
+    if some.len() == 1 { return some[0].clone() }
+    fail CliFault { text: if some.is_empty() { "Integration not found: $named" } else { "Integration name ${quote(named)} is ambiguous: ${std.text.join([a.id.clone() for a in some], ", ")}" } }
+}
+
+/// The one that a command is about: named, or chosen on the terminal among those with something saved.
+priv fn wanted_account(g: Given, all: Vec<Account>) -> Account needs { std.sys.Stdio } fails { CliFault } {
+    if !g.operand(0).is_empty() { return account_named(all, g.operand(0))? }
+    if !has_terminal() { fail CliFault { text: "Pass an integration ID or name when running without an interactive terminal" } }
+    let some = [a.clone() for a in all if a.links.any({ c => text_at(c, "type") == "credential" })]
+    if some.is_empty() { fail CliFault { text: "No stored credentials found" } }
+    some[choose_one("Select integration", [a.name.clone() for a in some])?].clone()
+}
+
+/// The saved accounts of an integration, the active one first: ID and label.
+priv fn saved_of(a: Account) -> Vec<(str, str)> needs { engine.Io, std.sys.Env } fails { CliFault } {
+    let (status, body) = ask_once("GET", "/api/credential")?
+    let list = if status < 400 { engine.data_of(body) } else { std.json.Value.Null }
+    let out: Vec<(str, str)> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(c) && text_at(c, "integrationID") == a.id { out.push((text_at(c, "id"), text_at(c, "label"))) } }
+    for c in a.links { if text_at(c, "type") == "credential" && !out.any({ x => x.0 == text_at(c, "id") }) && (out.is_empty() || text_at(c, "method") == "oauth") { out.push((text_at(c, "id"), text_at(c, "label"))) } }
+    out
+}
+
+priv fn wanted_credential(g: Given, a: Account, verb: str) -> (str, str) needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let all = saved_of(a)?
+    if all.is_empty() {
+        let env = [text_at(c, "name") for c in a.links if text_at(c, "type") == "env"]
+        fail CliFault { text: if !env.is_empty() && verb == "log out" { "${a.name} is authenticated through ${std.text.join(env, ", ")}; unset the environment variable to disconnect" } else { "No stored credentials for ${a.name}" } }
+    }
+    let named = g.operand(1)
+    if named.is_empty() {
+        if !has_terminal() { fail CliFault { text: "Pass a credential ID or label when running without an interactive terminal" } }
+        return all[choose_one("Select ${a.name} account to $verb", ["${all[i].1}${if i == 0 { " (active)" } else { "" }}  ${all[i].0}" for i in 0..all.len()])?].clone()
+    }
+    for c in all { if c.0 == named { return c.clone() } }
+    let some = [c.clone() for c in all if std.text.ascii_lower_str(c.1) == std.text.ascii_lower_str(named)]
+    if some.len() == 1 { return some[0].clone() }
+    fail CliFault { text: if some.is_empty() { "Credential not found for ${a.name}: $named" } else { "Credential label ${quote(named)} is ambiguous. Use an ID: ${std.text.join([c.0.clone() for c in some], ", ")}" } }
+}
+
+fn cli_logout(g: Given) needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let a = wanted_account(g, accounts_of(ask_data("GET", "/api/integration")?))?
+    let (id, _) = wanted_credential(g, a, "log out")?
+    let by_account = a.links.any { c => text_at(c, "id") == id && text_at(c, "method") == "oauth" }
+    if by_account {
+        // The one who gave the sign-in is told, which takes the whole engine.
+        let end = signed_in("${a.id}:out", false)?
+        if !end.is_empty() { fail CliFault { text: end } }
+    } else {
+        let (status, body) = ask_once("DELETE", "/api/credential/${encoded(id)}")?
+        if status == 404 && text_at(std.json.Value.parse(body) ?? .Null, "_tag") == "NotFoundError" { let _ = ask_data("DELETE", "/api/integration/${encoded(a.id)}/connect/key")? } else if status >= 400 { fail refusal(body) }
+    }
+    put_out("Removed account from ${a.name}\n")
+}
+
+fn cli_switch(g: Given) needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let a = wanted_account(g, accounts_of(ask_data("GET", "/api/integration")?))?
+    let (id, _) = wanted_credential(g, a, "switch to")?
+    let _ = ask_data("POST", "/api/credential/${encoded(id)}/activate", "{}")?
+    put_out("Switched account for ${a.name}\n")
+}
+
+/// Reads a line that nobody else should see.
+priv fn hidden_line(what: str) -> str needs { std.sys.Stdio, std.sys.Process } fails { CliFault } {
+    if !has_terminal() { fail CliFault { text: "API key input requires an interactive terminal" } }
+    let quiet = std.sys.command("/bin/sh")
+    quiet.args = ["-c", "stty -echo < /dev/tty"]
+    let loud = std.sys.command("/bin/sh")
+    loud.args = ["-c", "stty echo < /dev/tty"]
+    if !((std.sys.Process.run_status(quiet) ?? fail CliFault { text: "The terminal cannot be kept from showing the key" }).status is .Code { code: 0 }) { fail CliFault { text: "The terminal cannot be kept from showing the key" } }
+    std.sys.Stdio.write_err_bytes("$what: ") ?? ()
+    let line = line_in()
+    let _ = std.sys.Process.run_status(loud) ?? fail CliFault { text: "Type `stty echo` to see again what you type" }
+    std.sys.Stdio.eprintln("")
+    let text = line.trim().clone()
+    if text.is_empty() { fail CliFault { text: "Cancelled" } }
+    text
+}
+
+/// Signs in to something in the browser and waits for the end. Gives why it failed, or nothing.
+priv fn signed_in(of: str, browser: bool) -> str needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let why = "The sign-in did not end"
+    engine.with_engine(here()?, { mut t =>
+        let (status, body) = t.ask("POST", "/api/integration/${encoded(of)}/connect/oauth", "{}")
+        if status >= 400 { why = refusal(body).text; return }
+        let id = text_at(engine.data_of(body), "attemptID")
+        let told = false
+        // As long as the engine waits for the browser.
+        for _ in 0..6_600 {
+            let now = engine.data_of(t.ask("GET", "/api/integration/${encoded(of)}/connect/oauth/$id").1)
+            let url = text_at(now, "url")
+            if browser && !told && !url.is_empty() { told = true; std.sys.Stdio.eprintln("Sign in in the browser. If it does not open, go to:\n$url") }
+            match text_at(now, "status") {
+                "complete" => { why = ""; return },
+                "failed" | "expired" => { why = if text_at(now, "message").is_empty() { "The sign-in took too long" } else { text_at(now, "message") }; return },
+                _ => {},
+            }
+            let _ = t.event(100)
+        }
+    })
+    why
+}
+
+fn cli_login(g: Given) needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let list = ask_data("GET", "/api/integration")?
+    let all = accounts_of(list)
+    // As /connect has them: also the providers of the catalogue that need only a key.
+    for (id, name, _) in engine.catalogue_rows() { if !all.any({ a => a.id == id }) { all.push(Account { id: id.clone(), name: name.clone(), links: [] }) } }
+    let named = g.operand(0)
+    if named.is_empty() && !has_terminal() { fail CliFault { text: "Pass an integration ID or name when running without an interactive terminal" } }
+    for (id, name, why) in engine.not_here_rows() { if !named.is_empty() && !all.any({ a => a.id == named }) && (id == named || std.text.ascii_lower_str(name) == std.text.ascii_lower_str(named)) { fail CliFault { text: "$name cannot be used here: $why" } } }
+    let a = if named.is_empty() { all[choose_one("Select integration", [x.name.clone() for x in all])?].clone() } else { account_named(all, named)? }
+    let ways: Vec<(str, str)> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) && text_at(x, "id") == a.id && x.get_view("methods") is .Some(m) { for k in 0..m.len() { if m.at_view(k) is .Some(w) && text_at(w, "type") != "env" { ways.push((if text_at(w, "type") == "key" { "key" } else { text_at(w, "id") }, text_at(w, "label"))) } } } }
+    if ways.is_empty() { ways.push(("key", "API key")) }
+    let way = g.get("method")
+    if way.is_empty() {
+        if ways.len() > 1 && !has_terminal() { fail CliFault { text: "Pass --method when running without an interactive terminal. Available: ${std.text.join([w.0.clone() for w in ways], ", ")}" } }
+        way = ways[choose_one("Login method", [w.1.clone() for w in ways])?].0.clone()
+    }
+    let known = [w.0.clone() for w in ways if w.0 == way || std.text.ascii_lower_str(w.1) == std.text.ascii_lower_str(way)]
+    if known.is_empty() { fail CliFault { text: "Authentication method not found: $way. Available: ${std.text.join([w.0.clone() for w in ways], ", ")}" } }
+    if known[0] == "key" {
+        if !plan_note(a.id).is_empty() { std.sys.Stdio.eprintln(plan_note(a.id)) }
+        let key = hidden_line("API key for ${a.name}")?
+        let _ = ask_data("POST", "/api/integration/${encoded(a.id)}/connect/key", "{\"key\":${quote(key)}}")?
+    } else {
+        let why = signed_in(a.id, true)?
+        if !why.is_empty() { fail CliFault { text: why } }
+    }
+    put_out("Connected ${a.name}\n")
+}
+
+// --- MCP servers ---
+
+/// The servers once each has said how it is, but at most ten seconds later.
+priv fn servers_now() -> std.json.Value needs { engine.Io, std.sys.Env } fails { CliFault } {
+    let list = std.json.Value.Null
+    engine.with_engine(here()?, { mut t =>
+        for _ in 0..100 {
+            list = engine.data_of(t.ask("GET", "/api/mcp").1)
+            let waits = false
+            for i in 0..list.len() { if list.at_view(i) is .Some(x) && x.get_view("status") is .Some(s) && !(text_at(s, "status") is "connected" | "failed" | "disabled" | "needs_auth") { waits = true } }
+            if !waits { return }
+            let _ = t.event(100)
+        }
+    })
+    list
+}
+
+fn cli_servers() needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let list = servers_now()?
+    if list.len() == 0 { put_out("No MCP servers configured\n"); return }
+    let wide: u64 = 0
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) { wide = std.num.max(wide, width_of(text_at(x, "name"))) } }
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { continue }
+        let (status, error) = if x.get_view("status") is .Some(s) { (text_at(s, "status"), text_at(s, "error")) } else { ("", "") }
+        let mark = match status { "connected" => "✓", "needs_auth" => "⚠", "failed" => "✗", _ => "○" }
+        put_out("$mark ${padded(text_at(x, "name"), wide)}  ${match status { "needs_auth" => "needs authentication", "failed" => "failed: ${tidy(error)}", _ => status }}\n")
+    }
+}
+
+/// The settings file that a server is added to: the first there is, or the first of them.
+priv fn settings_file(dir: str) -> str needs { std.sys.Fs } {
+    let all: Vec<str> = ["$dir/opencode.json", "$dir/opencode.jsonc", "$dir/.opencode/opencode.json", "$dir/.opencode/opencode.jsonc"]
+    for f in all { let st: Option<std.sys.Stat> = (try std.sys.Fs.stat(std.sys.Fs.resolve(f) ?? f)).ok(); if st is .Some(x) && x.kind is .File { return f.clone() } }
+    all[0].clone()
+}
+
+/// An object of texts from `name=value` words.
+priv fn pairs_json(words: Vec<str>) -> str { "{${std.text.join(["${quote(w[..w.find("=") ?? w.len()])}:${quote(w[std.num.min((w.find("=") ?? w.len()) + 1, w.len())..])}" for w in words], ",")}}" }
+
+fn cli_add_server(g: Given) needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let url = g.get("url")
+    let command = g.operands.slice(1, g.operands.len())
+    let (headers, env) = (g.all("header"), g.all("env"))
+    if !url.is_empty() && !command.is_empty() { fail CliFault { text: "Provide either --url <url> or a command after --, not both" } }
+    if url.is_empty() && command.is_empty() { fail CliFault { text: "Provide either --url <url> or a command after --" } }
+    if !url.is_empty() && (!url.contains("://") || url.contains(" ") || url.ends_with("://")) { fail CliFault { text: "Invalid URL: $url" } }
+    if !url.is_empty() && !env.is_empty() { fail CliFault { text: "--env is only valid for local MCP servers" } }
+    if !command.is_empty() && !headers.is_empty() { fail CliFault { text: "--header is only valid for remote MCP servers" } }
+    let def = if url.is_empty() { "{\"type\":\"local\",\"command\":${engine.list_json(command)}${if env.is_empty() { "" } else { ",\"environment\":${pairs_json(env)}" }}}" } else { "{\"type\":\"remote\",\"url\":${quote(url)}${if headers.is_empty() { "" } else { ",\"headers\":${pairs_json(headers)}" }}}" }
+    let setup = here()?
+    let file = settings_file(if g.has("global") { engine.own_folder(setup.env, setup.place.home) } else { setup.place.root.clone() })
+    let there = std.sys.Fs.exists(file) ?? true
+    let old = if there { std.sys.Fs.read_text(file) ?? fail CliFault { text: "$file cannot be read" } } else { "" }
+    let .Some(new) = engine.with_setting(old, ["mcp", "servers", g.operand(0)], std.json.Value.parse(def) ?? .Null) else { fail CliFault { text: "$file is not valid JSON, so nothing was changed" } }
+    keep_settings(file, new)?
+    put_out("MCP server ${quote(g.operand(0))} added to $file\n")
+}
+
+/// Writes a settings file.
+fn keep_settings(file: str, new: str) needs { std.sys.Fs } fails { CliFault } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/")?
+        // Through a link to the file that it leads to. It can hold keys, so a new one is for this user only.
+        if std.sys.Fs.exists(file)? { std.sys.Fs.write_atomic(std.sys.Fs.resolve(file)?, std.bytes.of_str(new))? } else { engine.write_private(file, std.bytes.of_str(new))? }
+    } catch { e => fail CliFault { text: "$file cannot be written: ${engine.io_text(e)}" } }
+}
+
+fn cli_sign_in(g: Given) needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let named = g.operand(0)
+    if named.is_empty() && !has_terminal() { fail CliFault { text: "Pass an MCP server name when running without an interactive terminal" } }
+    let list = servers_now()?
+    let some: Vec<str> = []
+    let there = false
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { continue }
+        if text_at(x, "name") == named { there = true }
+        if !text_at(x, "integrationID").is_empty() { some.push(text_at(x, "name")) }
+    }
+    if named.is_empty() {
+        if some.is_empty() { fail CliFault { text: "No OAuth-capable MCP servers configured. Add one with `ocb mcp add`" } }
+        named = some[choose_one("Select MCP server", some)?].clone()
+    } else {
+        if !there { fail CliFault { text: "MCP server not found: $named" } }
+        if !some.contains(named) { fail CliFault { text: "MCP server ${quote(named)} is not an OAuth-capable remote server" } }
+    }
+    let why = signed_in("mcp:$named", true)?
+    if !why.is_empty() { fail CliFault { text: why } }
+    put_out("Connected $named\n")
+}
+
+fn cli_sign_out(name: str) needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let gone: Option<bool> = .None
+    engine.with_quiet(here()?, { h => gone = h.forget_server(name) })
+    let .Some(had) = gone else { fail CliFault { text: "MCP server not found: $name" } }
+    put_out(if had { "Removed OAuth credentials for $name\n" } else { "No stored credentials for $name\n" })
+}
+
+// --- Looking into it ---
+
+fn cli_config() needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    // Never what is in them: a key could stand there.
+    put_out("${pretty(ask_data("GET", "/api/project/settings")?)}\n")
+}
+
+fn cli_agents() needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let text = ""
+    engine.with_quiet(here()?, { h => text = h.agents_in_full() })
+    put_out("${pretty(std.json.Value.parse(text) ?? .Null)}\n")
+}
+
+fn cli_paths() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let s = here()?
+    let rows: Vec<(str, str)> = [("home", s.place.home.clone()), ("data", s.place.data.clone()), ("config", engine.own_folder(s.env, s.place.home)), ("log", "${s.place.data}/log")]
+    for (name, path) in rows { put_out("${padded(name, 11)}$path\n") }
+}

@@ -1,0 +1,444 @@
+namespace ocb
+
+// Selecting with the mouse. In the conversation the two ends are places in the messages, so what is selected stays
+// so while the chat grows, is scrolled or gets another width, and what is copied is the text itself: without bars,
+// numbers and the line breaks that only wrapping made. Everywhere else it is what stands in the cells. While
+// nothing is selected nothing is kept.
+
+/// What one step of the mouse takes along: a letter, a word after a double click, a line after a triple one.
+@derive(Copy, Eq, Show)
+pub enum Unit { Letter, Word, Line }
+
+/// An end of what is selected in the conversation: a message by its ID, a line of one of its parts, and how many
+/// bytes of it that are no blanks come before the letter there and with it.
+@derive(Eq, Show)
+pub struct Point {
+    pub id: str
+    pub place: Place
+    pub after: u64
+}
+
+/// Where an end is on the rows now, and for which layout that holds.
+@derive(Copy)
+pub struct Spotted { pub row: u64 = 0, pub before: u64 = 0, pub after: u64 = 0, pub stamp: u64 = 0, pub counted: u64 = 0 }
+
+/// What is selected.
+pub enum Taken {
+    Nothing
+    Chat { from: Point, to: Point }
+    /// Cells of the screen, as column and row.
+    Cells { from: (u64, u64), to: (u64, u64) }
+}
+
+pub struct Selecting {
+    pub taken: Taken = .Nothing
+    pub unit: Unit = .Letter
+    /// Whether the button is down, and whether the mouse has moved since or was pressed more than once.
+    pub held: bool = false
+    pub moved: bool = false
+    /// The last press, to count how many come in a row.
+    pub col: u64 = 0
+    pub row: u64 = 0
+    pub presses: u64 = 0
+    pub at_ns: u64 = 0
+    /// Whether the right one of two texts that stand side by side was taken.
+    pub right: bool = false
+    /// Where the mouse is while it is held, for going on at the edge of the conversation.
+    pub mouse_col: u64 = 0
+    pub mouse_row: u64 = 0
+    /// The two ends on the rows, as they were found last.
+    pub from: Spotted = Spotted {}
+    pub to: Spotted = Spotted {}
+    /// Whether what the cells say is to be copied once they are drawn.
+    pub copy: bool = false
+}
+
+/// How soon a press has to follow the one before to count as a double click.
+priv const AGAIN_WITHIN_NS: u64 = 500_000_000
+/// How often the conversation goes on by a row while the mouse is held at its edge.
+priv const DRAG_MS: u64 = 50
+
+/// Where the rows of the conversation are on the screen, and which of them.
+@derive(Copy, Eq, Show)
+pub struct Window { pub x: u64 = 0, pub y: u64 = 0, pub cols: u64 = 0, pub rows: u64 = 0, pub from: u64 = 0, pub total: u64 = 0, pub bar: bool = false }
+
+fn Window.has(w: Window, col: u64, row: u64) -> bool { col >= w.x && col < w.x + w.cols && row >= w.y && row < w.y + w.rows }
+
+/// The row of the conversation at a row of the screen, when there is one.
+fn Window.row_at(w: Window, row: u64) -> Option<u64> {
+    if row < w.y || row >= w.y + w.rows || w.from + row - w.y >= w.total { .None } else { .Some(w.from + row - w.y) }
+}
+
+fn App.is_selecting(a: App) -> bool { !(a.read.select.taken is .Nothing) }
+
+fn App.select_nothing(mut a: App) {
+    a.read.select = Selecting { col: a.read.select.col, row: a.read.select.row, presses: a.read.select.presses, at_ns: a.read.select.at_ns }
+    a.hush(.Drag)
+}
+
+// --- Places in the conversation ---
+
+/// The byte of a line's text at a column of it, and the one after that letter. Past the end both are the end.
+fn letter_at(text: str, col: u64) -> (u64, u64) {
+    let (at, used): (u64, u64) = (0, 0)
+    while at < text.len() {
+        let next = at + std.text.decode_char(text, at).len
+        // What has no width of its own belongs to the letter before it.
+        while next < text.len() && width_of(text[at..next + std.text.decode_char(text, next).len]) == width_of(text[at..next]) { next += std.text.decode_char(text, next).len }
+        used += width_of(text[at..next])
+        if used > col { return (at, next) }
+        at = next
+    }
+    (text.len(), text.len())
+}
+
+/// How many bytes of `text[..to]` are no blanks.
+fn solid_in(text: str, to: u64) -> u64 { let b: [u8] = text; to - std.bytes.count_byte(b[0..to], ' ') }
+
+/// The place after `n` bytes that are no blanks: right behind the last of them, or with `skip` at the next one.
+fn after_solid(text: str, n: u64, skip: bool) -> u64 {
+    let b: [u8] = text
+    let (at, seen): (u64, u64) = (0, 0)
+    while at < b.len() && (seen < n || (skip && b[at] == ' ')) {
+        if b[at] != ' ' { seen += 1 }
+        at += 1
+    }
+    at
+}
+
+fn App.row(mut a: App, i: u64) -> Line {
+    a.bring(i, i + 1)
+    let l = Line {}
+    a.rows.read(i, mut l)
+    l
+}
+
+/// What stands at a column of row `i`.
+fn App.point_at(mut a: App, i: u64, col: u64) -> Option<Point> {
+    let l = a.row(i)
+    let (which, at) = a.rows.find(i)
+    let .Some(p) = (if which == 2 { a.growing_place(at) } else { a.rows.page(which).place(at) }) else { return .None }
+    let (from, to) = letter_at(l.text, col - std.num.min(col, l.indent))
+    let place = Place { past: p.past + solid_in(l.text, from), ..p }
+    .Some(Point { id: a.chat.messages[p.msg].id.clone(), after: p.past + solid_in(l.text, to), place })
+}
+
+/// Whether what was found of an end still holds.
+priv fn App.still(a: App, s: Spotted, m: u64) -> bool { s.stamp != 0 && s.counted == a.rows.counted && (s.stamp == a.rows.stamp || m < a.rows.settled_to) }
+
+/// The row that shows an end now, and how many bytes of it come before the letter and with it.
+fn App.spot(mut a: App, p: Point, old: Spotted) -> Option<Spotted> {
+    let .Some(m) = a.chat.find(p.id) else { return .None }
+    if a.still(old, m) { return .Some(Spotted { stamp: a.rows.stamp, ..old }) }
+    let want = Place { msg: m, ..p.place }
+    let row: u64 = 0
+    if m < a.rows.settled_to {
+        let t: u64 = 0
+        while t + 1 < a.rows.settled.len() && a.rows.settled[t + 1].at <= m { t += 1 }
+        a.bring(if t == 0 { 0 } else { a.rows.settled[t - 1].end }, a.rows.settled[t].end)
+        row = a.rows.near_at + a.rows.near.row_of(want)
+    } else {
+        let tail = a.rows.old() + a.rows.tail.len()
+        if m >= a.chat.shown_to() { row = tail + a.rows.end.shown + a.rows.queue.row_of(want) }
+        else if a.rows.tail.held && a.chat.growing() == .Some((m, want.part)) { row = tail + a.rows.end.rows.row_from(0, a.rows.end.shown, want) }
+        else { row = a.rows.old() + a.rows.tail.row_of(want) }
+    }
+    if row >= a.rows.len() { return .None }
+    a.bring(row, row + 1)
+    let (which, at) = a.rows.find(row)
+    let here = (if which == 2 { a.growing_place(at) } else { a.rows.page(which).place(at) }) ?? return .None
+    let less = here.past
+    .Some(Spotted { row, before: want.past - std.num.min(want.past, less), after: p.after - std.num.min(p.after, less), stamp: a.rows.stamp, counted: a.rows.counted })
+}
+
+/// What is selected in the conversation, as a row and a byte of it for the start and the end. Nothing when it is
+/// not there any more.
+fn App.selected_rows(mut a: App) -> Option<((u64, u64), (u64, u64))> {
+    let .Chat { from, to } = a.read.select.taken else { return .None }
+    let (p, q) = (from.clone(), to.clone())
+    let old = (a.read.select.from, a.read.select.to)
+    let .Some(x) = a.spot(p, old.0) else { return .None }
+    let .Some(y) = a.spot(q, old.1) else { return .None }
+    a.read.select.from = x
+    a.read.select.to = y
+    let (first, last) = if x.row < y.row || (x.row == y.row && x.before <= y.before) { (x, y) } else { (y, x) }
+    let (top, bottom) = (a.row(first.row), a.row(last.row))
+    let start = (first.row, after_solid(top.text, first.before, true))
+    let end = (last.row, after_solid(bottom.text, last.after, false))
+    match a.read.select.unit {
+        .Letter => {},
+        .Word => { start.1 = word_around(top.text, start.1).0; end.1 = word_around(bottom.text, end.1 - std.num.min(end.1, 1)).1 },
+        .Line => {
+            start.1 = 0
+            while start.0 > 0 && a.row(start.0).more { start.0 -= 1 }
+            while end.0 + 1 < a.rows.len() && a.row(end.0 + 1).more { end.0 += 1 }
+            end.1 = a.row(end.0).text.len()
+        },
+    }
+    .Some((start, end))
+}
+
+/// What sort of letter stands at a byte, for telling where a word ends.
+priv fn sort_at(b: [u8], i: u64) -> u8 {
+    let c = b[i]
+    if c == ' ' { return 0 }
+    if c >= 128 || c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { 1 } else { 2 }
+}
+
+/// The word around a byte of a text.
+fn word_around(text: str, at: u64) -> (u64, u64) {
+    let b: [u8] = text
+    if at >= b.len() { return (std.num.min(at, b.len()), b.len()) }
+    let (from, to, kind) = (at, at, sort_at(b, at))
+    while from > 0 && sort_at(b, from - 1) == kind { from -= 1 }
+    while to < b.len() && sort_at(b, to) == kind { to += 1 }
+    (from, to)
+}
+
+/// The text of a row between two bytes, without what is only drawn. Cells of a table have a tab between them, and
+/// of two texts side by side only one is taken. Nothing for a row that is only drawn.
+fn copied(l: Line, from: u64, to: u64, right: bool) -> Option<str> {
+    let (out, gap, any): (str, bool, bool) = ("", false, l.text.is_empty())
+    let sides = l.edge == .Block && l.runs.any({ r => r.drawn })
+    let middle = width_of(l.text) / 2
+    for r in l.runs {
+        if r.drawn { gap = true; continue }
+        any = true
+        let (a, b) = (std.num.max(r.start, from), std.num.min(r.end, to))
+        if a >= b { continue }
+        if sides && right != (width_of(l.text[..r.start]) >= middle) { continue }
+        if gap && !out.is_empty() { out = out.trim_end_view().to_owned(); if !sides { out.push("\t") } }
+        if gap && !sides && !out.is_empty() { out.push(l.text[a..b].trim_start_view()) } else { out.push(l.text[a..b]) }
+        gap = false
+    }
+    if any { .Some(out) } else { .None }
+}
+
+/// A text without the blanks at its end.
+priv fn no_blanks(text: str) -> str {
+    let b: [u8] = text
+    let n = b.len()
+    while n > 0 && b[n - 1] == ' ' { n -= 1 }
+    text[..n].clone()
+}
+
+/// What is selected in the conversation, as text.
+fn App.marked_text(mut a: App) -> str {
+    let .Some((start, end)) = a.selected_rows() else { return "" }
+    let out = ""
+    let first = true
+    for i in start.0..end.0 + 1 {
+        let l = a.row(i)
+        let from = if i == start.0 { start.1 } else { 0 }
+        let to = if i == end.0 { end.1 } else { l.text.len() }
+        let .Some(text) = copied(l, from, to, a.read.select.right) else { continue }
+        if !first { if l.more { out.push(std.text.repeat(" ", l.lost)) } else { out = no_blanks(out); out.push("\n") } }
+        // How far a line is pushed in belongs to it.
+        let base = (if l.edge == .Thought { LEFT + 2 } else { LEFT }) + 2 * l.bars.popcount().to_u64()
+        if from == 0 && !l.more && l.indent > base && !text.is_empty() && l.edge != .Block { out.push(std.text.repeat(" ", l.indent - base)) }
+        out.push(text)
+        first = false
+    }
+    no_blanks(out)
+}
+
+// --- The mouse ---
+
+/// How often the button was pressed at the same place in a row, from one to three. `once` begins anew each time.
+fn App.count_press(mut a: App, col: u64, row: u64, once: bool) -> u64 {
+    let s = a.read.select.clone()
+    let now = std.perf.now_ns()
+    let again = s.presses > 0 && s.col == col && s.row == row && now - s.at_ns < AGAIN_WITHIN_NS
+    a.read.select.presses = if again && !once { s.presses % 3 + 1 } else { 1 }
+    a.read.select.col = col
+    a.read.select.row = row
+    a.read.select.at_ns = now
+    a.read.select.presses
+}
+
+/// The left button was pressed. What it means is known when it is let go: a click opens something, and more
+/// than that selects.
+fn App.select_from(mut a: App, col: u64, row: u64) {
+    // What only does something when it is clicked has no words to take.
+    let does = a.read.toast.has(col, row) || (!a.read.window.has(col, row) && !a.key_under(col, row).is_empty())
+    let presses = a.count_press(col, row, does)
+    a.select_nothing()
+    a.compose.marked = .None
+    let unit: Unit = match presses { 1 => .Letter, 2 => .Word, _ => .Line }
+    let w = a.read.window
+    let taken: Taken = .Cells { from: (col, row), to: (col, row) }
+    let right = false
+    if a.menu == .None && w.has(col, row) && !a.over_side(col) {
+        // Below the last row there is nothing to take, but dragging up from there is common.
+        let i = w.row_at(row) ?? w.total - std.num.min(w.total, 1)
+        if w.total > 0 { if a.point_at(i, if w.row_at(row).is_some() { col - w.x } else { w.cols }) is .Some(p) { taken = .Chat { from: p.clone(), to: p.clone() }; right = (col - w.x) * 2 > w.cols } else { taken = .Nothing } }
+    }
+    a.read.select = Selecting { taken, unit, held: true, moved: presses > 1, col, row, presses, at_ns: a.read.select.at_ns, right, mouse_col: col, mouse_row: row }
+}
+
+/// The mouse moved with the button down.
+fn App.pull_to(mut a: App, col: u64, row: u64) {
+    let s = a.read.select.clone()
+    if !s.held || (!s.moved && col == s.col && row == s.row) { return }
+    a.read.select.moved = true
+    a.read.select.mouse_col = col
+    a.read.select.mouse_row = row
+    match s.taken {
+        .Nothing => {},
+        .Cells { from, .. } => { a.read.select.taken = .Cells { from, to: (col, row) } },
+        .Chat { from, .. } => {
+            let w = a.read.window
+            let edge = row <= w.y || row + 1 >= w.y + w.rows
+            if edge { a.wake_in(.Drag, DRAG_MS) } else { a.hush(.Drag) }
+            let i = w.from + std.num.min(std.num.clamp(row, w.y, w.y + w.rows - 1) - w.y, w.total - w.from - 1)
+            // Above and below all of it, all of it is meant.
+            let at = if row < w.y { 0 } else if row >= w.y + w.rows || w.row_at(row).is_none() { std.u64.MAX } else { std.num.max(col, w.x) - w.x }
+            if a.point_at(i, at) is .Some(p) { let f = from.clone(); a.read.select.taken = .Chat { from: f, to: p.clone() }; a.read.select.to = Spotted {} }
+        },
+    }
+}
+
+/// The mouse is still held at the edge of the conversation, so that goes on by a row.
+fn App.drag_on(mut a: App) {
+    let s = a.read.select.clone()
+    if !s.held || !(s.taken is .Chat { .. }) { return }
+    let (col, row) = (s.mouse_col, s.mouse_row)
+    let w = a.read.window
+    a.scroll(if row < w.y || row >= w.y + w.rows { 3 } else { 1 }, row <= w.y)
+    // The rows under the mouse are others with the next frame.
+    if row <= w.y { a.read.window.from = w.from - std.num.min(w.from, 1) } else if w.from + w.rows < w.total { a.read.window.from = w.from + 1 }
+    a.pull_to(col, row)
+}
+
+/// The button was let go: copies what is selected, unless the settings say that only Ctrl+C does. Returns whether
+/// it was only a click.
+fn App.select_done(mut a: App) -> bool {
+    let s = a.read.select.clone()
+    a.hush(.Drag)
+    a.read.select.held = false
+    if !s.moved { a.select_nothing(); return true }
+    if a.options.copy != "manual" { a.copy_selected() }
+    if a.read.select.taken is .Chat { .. } { if a.marked_text().is_empty() { a.select_nothing() } }
+    false
+}
+
+/// Copies what is selected.
+fn App.copy_selected(mut a: App) {
+    // The cells are read when they have been drawn.
+    if a.read.select.taken is .Cells { .. } { a.read.select.copy = true; return }
+    let text = a.marked_text()
+    a.copy_marked(text)
+}
+
+/// Puts a selected text on the clipboard, and with `primary` or `both` where the middle button finds it.
+fn App.copy_marked(mut a: App, text: str) {
+    if text.is_empty() { return }
+    if a.options.copy is "primary" | "both" { a.read.primary = text.clone() }
+    if a.options.copy != "primary" { a.copy_text(text, "Copied to clipboard") }
+}
+
+/// A key while something is selected. True when that was all it was for.
+fn App.select_key(mut a: App, code: u32, mods: u8) -> bool {
+    if !a.is_selecting() { return false }
+    if is_key(code, mods, "ctrl+c") && a.options.copy == "manual" { a.copy_selected(); return true }
+    a.select_nothing()
+    is_key(code, mods, "escape")
+}
+
+// --- On the screen ---
+
+/// Marks what is selected in the cells of a frame that has just been drawn, and gives links their address.
+/// True when there is something to copy now.
+fn App.touch_up(mut a: App, mut g: terminal.Grid) -> bool {
+    for l in a.read.links { a.put_link(l, mut g) }
+    match a.read.select.taken {
+        .Nothing => return false,
+        .Chat { .. } => { a.mark_rows(mut g); return false },
+        .Cells { from, to } => {
+            if !a.read.select.moved { return false }
+            let by = a.shift()
+            let text = a.mark_cells((from.0 + by, from.1), (to.0 + by, to.1), mut g)
+            if !std.mem.replace(mut a.read.select.copy, false) { return false }
+            a.copy_marked(text)
+            if text.is_empty() { a.select_nothing() }
+            true
+        },
+    }
+}
+
+/// Changes the cells `from..to` of a row: `look` is put on top of what they are.
+priv fn dress(mut g: terminal.Grid, row: u64, from: u64, to: u64, look: u64) {
+    if row >= g.rows { return }
+    let end = std.num.min(to, g.cols)
+    if from >= end { return }
+    let (a, b): (Vec<u64>, Vec<u64>) = ([], [])
+    for c in from..end { let x = terminal.cell(g, c, row); a.push(x.a | look); b.push(x.b) }
+    let _ = terminal.put_lanes(mut g, row, from, a, b)
+}
+
+/// The bits of a cell whose colours are exchanged.
+priv const MARKED: u64 = ui.tokens.ATTR_REVERSE.to_u64() << ui.tokens.CELL_ATTR_SHIFT
+
+priv fn App.mark_rows(mut a: App, mut g: terminal.Grid) {
+    if !a.read.select.moved { return }
+    let w = a.read.window
+    let .Some((start, end)) = a.selected_rows() else { return }
+    for i in std.num.max(start.0, w.from)..std.num.min(end.0 + 1, std.num.min(w.from + w.rows, w.total)) {
+        let l = a.row(i)
+        let (from, to) = (if i == start.0 { start.1 } else { 0 }, if i == end.0 { end.1 } else { l.text.len() })
+        let sides = l.edge == .Block && l.runs.any({ r => r.drawn })
+        let middle = width_of(l.text) / 2
+        for r in l.runs {
+            let (x, y) = (std.num.max(r.start, from), std.num.min(r.end, to))
+            if r.drawn || x >= y { continue }
+            if sides && a.read.select.right != (width_of(l.text[..r.start]) >= middle) { continue }
+            let at = a.shift() + w.x + l.indent + width_of(l.text[..x])
+            dress(mut g, w.y + i - w.from, at, std.num.min(at + width_of(l.text[x..y]), a.shift() + w.x + w.cols), MARKED)
+        }
+    }
+}
+
+/// Marks cells from one to another as text is read, inside the box where it began, and gives what they say.
+priv fn App.mark_cells(mut a: App, from: (u64, u64), to: (u64, u64), mut g: terminal.Grid) -> str {
+    let (first, last) = if from.1 < to.1 || (from.1 == to.1 && from.0 <= to.0) { (from, to) } else { (to, from) }
+    if from.1 >= g.rows || from.0 >= g.cols { return "" }
+    // A box ends where another colour begins behind it.
+    let (left, right, behind) = (from.0, from.0 + 1, terminal.cell_style(g, from.0, from.1).bg)
+    while left > 0 && terminal.cell_style(g, left - 1, from.1).bg == behind { left -= 1 }
+    while right < g.cols && terminal.cell_style(g, right, from.1).bg == behind { right += 1 }
+    let out = ""
+    for row in first.1..std.num.min(last.1 + 1, g.rows) {
+        let x = if row == first.1 && a.read.select.unit != .Line { std.num.max(first.0, left) } else { left }
+        let y = std.num.min(if row == last.1 && a.read.select.unit != .Line { last.0 + 1 } else { right }, right)
+        if a.read.select.unit == .Word {
+            while row == first.1 && x > left && is_word_cell(g, x, row) && is_word_cell(g, x - 1, row) { x -= 1 }
+            while row == last.1 && y < right && is_word_cell(g, y - 1, row) && is_word_cell(g, y, row) { y += 1 }
+        }
+        // The bar of a box, what surrounds the text and the blanks behind it are no text.
+        while x < y && is_edge(terminal.cell_text(g, x, row)) { x += 1 }
+        while y > x && is_edge(terminal.cell_text(g, y - 1, row)) && terminal.cell_width(g, y - 1, row) != 0 { y -= 1 }
+        if row > first.1 { out.push("\n") }
+        for c in x..y { if terminal.cell_width(g, c, row) != 0 { out.push(terminal.cell_text(g, c, row)) } }
+        dress(mut g, row, x, y, MARKED)
+    }
+    out.trim().clone()
+}
+
+priv fn is_edge(cell: str) -> bool { cell is "" | " " | "┃" | "╹" | "▀" | "▄" | "█" }
+
+priv fn is_word_cell(g: terminal.Grid, col: u64, row: u64) -> bool {
+    let t = terminal.cell_text(g, col, row)
+    terminal.cell_width(g, col, row) == 0 || (!t.is_empty() && sort_at(std.bytes.of_str(t), 0) == 1)
+}
+
+/// A link on the screen: where it stands, and its address.
+pub struct LinkSpot { pub x: u64, pub y: u64, pub cols: u64, pub url: str }
+
+fn App.put_link(a: App, l: LinkSpot, mut g: terminal.Grid) {
+    // A box over the conversation has nothing to do with what is behind it.
+    if a.menu != .None && !a.menu.is_inline() { return }
+    dress(mut g, l.y, a.shift() + l.x, a.shift() + l.x + l.cols, terminal.link_slot(mut g, l.url) << ui.tokens.CELL_FLAGS_SHIFT)
+}
+
+/// Where an address leads that a click may follow: only to the web and to mail, never to a program or a file.
+fn is_web(u: str) -> bool { u.starts_with("https://") || u.starts_with("http://") || u.starts_with("mailto:") }

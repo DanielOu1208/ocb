@@ -1,0 +1,216 @@
+namespace engine
+
+/// Reads a stream given as text, in the two pieces that a cut at `at` makes.
+priv fn read_cut(wire: Wire, body: [u8], at: u64) -> Vec<Delta> fails { ModelError } {
+    let got: Vec<Delta> = []
+    let r = Reply { wire, seed: 7 }
+    let head = HttpHead { status: 200, fields: [("content-type", "text/event-stream")] }
+    let _ = r.take(head, b"", { d => got.push(d.clone()) })
+    if r.take(head, body[0..at], { d => got.push(d.clone()) }) { let _ = r.take(head, body[at..body.len()], { d => got.push(d.clone()) }) }
+    r.end(.Whole, "", { d => got.push(d.clone()) })?
+    got
+}
+
+priv fn read_openai(chunks: Vec<str>) -> Vec<Delta> fails { ModelError } {
+    let body = ""
+    for c in chunks { body.push("data: $c\n\n") }
+    body.push("data: [DONE]\n\n")
+    read_cut(.OpenAi, std.bytes.of_str(body), 0)?
+}
+
+test "a stream cut at any byte reads the same" {
+    let openai = "data: {\"choices\":[{\"delta\":{\"content\":\"é🌍\"}}]}\r\n\r\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let bytes = std.bytes.of_str(openai)
+    for at in 0..bytes.len() + 1 { assert read_cut(.OpenAi, bytes, at)? == [.Text("é🌍"), .Finish(.Stop)] }
+    let claude = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"ls\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"é\\\":1}\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+    let more = std.bytes.of_str(claude)
+    for at in 0..more.len() + 1 {
+        assert read_cut(.Anthropic, more, at)? == [.CallStart { id: "t", name: "ls" }, .CallArgs { id: "t", json: "{\"é\":1}" }, .Finish(.ToolCalls)]
+    }
+}
+
+test "calls that share a number are told apart by ID" {
+    let got = read_openai([
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"x","arguments":"{\"n\":1}"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"y","arguments":"{\"n\""}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":":2}"}}]},"finish_reason":"stop"}]}"#,
+    ])?
+    assert got == [
+        .CallStart { id: "a", name: "x" }, .CallArgs { id: "a", json: "{\"n\":1}" },
+        .CallStart { id: "b", name: "y" }, .CallArgs { id: "b", json: "{\"n\"" }, .CallArgs { id: "b", json: ":2}" },
+        .Finish(.ToolCalls),
+    ]
+}
+
+test "a call without an ID gets one, and arguments wait for the name" {
+    let got = read_openai([
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"a\""}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"x","arguments":":1}"}}]}}]}"#,
+    ])?
+    assert got == [.CallStart { id: "call_7_0", name: "x" }, .CallArgs { id: "call_7_0", json: "{\"a\":1}" }, .Finish(.ToolCalls)]
+}
+
+test "Gemini's signature comes before its call" {
+    let got = read_openai([r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"x","arguments":"{}"},"extra_content":{"google":{"thought_signature":"zz"}}}]}}]}"#])?
+    assert got[0] == .Thought("")
+    assert got[1] == .Signature("google:zz")
+    assert got[2] == .CallStart { id: "a", name: "x" }
+}
+
+priv fn tokens_from(s: str) -> Tokens { openai_tokens(std.json.Value.parse(s) ?? .Null) }
+
+test "tokens are counted once, however a provider reports them" {
+    assert tokens_from(r#"{"prompt_tokens":10,"completion_tokens":5}"#) == Tokens { input: 10, output: 5 }
+    assert tokens_from(r#"{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":4,"cache_write_tokens":3},"completion_tokens_details":{"reasoning_tokens":2}}"#) == Tokens { input: 3, output: 3, reasoning: 2, cache_read: 4, cache_write: 3 }
+    assert tokens_from(r#"{"prompt_tokens":10,"completion_tokens":5,"prompt_cache_hit_tokens":8}"#) == Tokens { input: 2, output: 5, cache_read: 8 }
+    assert tokens_from(r#"{"prompt_tokens":10,"completion_tokens":5,"cached_tokens":1}"#) == Tokens { input: 9, output: 5, cache_read: 1 }
+    assert tokens_from(r#"{"prompt_tokens":1,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":4},"completion_tokens_details":null}"#) == Tokens { output: 1, cache_read: 4 }
+}
+
+test "Mistral's lists of parts are read" {
+    let got = read_openai([r#"{"choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"Hm"}]},{"type":"text","text":"Hi"}]},"finish_reason":"stop"}]}"#])?
+    assert got == [.Thought("Hm"), .Text("Hi"), .Finish(.Stop)]
+}
+
+test "Moonshot's usage is found within the choice" {
+    let got = read_openai([r#"{"choices":[{"delta":{},"finish_reason":"stop","usage":{"prompt_tokens":3,"completion_tokens":2}}]}"#])?
+    assert got == [.Usage(Tokens { input: 3, output: 2 }), .Finish(.Stop)]
+}
+
+/// The wait read from one header of a reply.
+priv fn wait_from(name: str, value: str) -> u64 {
+    let fields: Vec<(str, str)> = [("date", "Mon, 28 Dec 2026 10:00:00 GMT"), (name.clone(), value.clone())]
+    http_error(HttpHead { status: 429, fields }, std.bytes.Bytes.new()).retry_after_ms
+}
+
+test "waits are read from every place a provider puts them" {
+    assert wait_from("retry-after", "7") == 7_000
+    assert wait_from("retry-after", "0.5") == 500
+    assert wait_from("retry-after-ms", "1200") == 1_200
+    assert wait_from("retry-after", "Mon, 28 Dec 2026 10:00:30 GMT") == 30_000
+    assert wait_from("retry-after", "Mon, 28 Dec 2026 09:00:00 GMT") == 0
+    assert wait_from("retry-after", "soon") == 0
+    let body = std.bytes.Bytes.new()
+    body.push_str(r#"[{"error":{"message":"Quota exceeded","details":[{"retryDelay": "34s"}]}}]"#)
+    let e = http_error(HttpHead { status: 429 }, body)
+    assert e == ModelError { status: 429, message: "Quota exceeded", retry_after_ms: 34_000, again: true, body: body.to_str()? }
+}
+
+priv fn says_again(status: u16, say: str) -> bool {
+    http_error(HttpHead { status, fields: [("x-should-retry", say.clone())] }, std.bytes.Bytes.new()).again
+}
+
+test "a provider can say whether to try again" {
+    assert says_again(500, "")
+    assert !says_again(500, "false")
+    assert !says_again(400, "")
+    assert says_again(400, "true")
+    assert says_again(529, "")
+}
+
+test "a long error is cut between characters" {
+    let long = short_error(std.text.repeat("é", 1_000))
+    assert long.len() < 410
+    assert long.ends_with("é…")
+}
+
+test "the status and headers are read apart from the body, in pieces, past a 100 Continue" {
+    let all = "HTTP/1.1 100 Continue\r\n\r\nHTTP/2 429 \r\nRetry-After:  9 \r\nX: a:b\r\n\r\nHTTP/1.1 is the body"
+    let raw = std.bytes.Bytes.new()
+    let head = HttpHead {}
+    let done: u64 = 0
+    let bytes = std.bytes.of_str(all)
+    for i in 0..bytes.len() {
+        raw.push_byte(bytes[i])
+        if done == 0 && http_take_head(mut raw, mut head) { done = i }
+    }
+    assert head.status == 429
+    assert head.get("retry-after") == "9"
+    assert head.get("x") == "a:b"
+    assert raw.to_str()? == "HTTP/1.1 is the body"
+}
+
+test "a conversation that is too long is told from other refusals" {
+    for said in [
+        "prompt is too long: 210000 tokens > 200000 maximum",
+        "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000",
+        "This model's maximum context length is 128000 tokens.",
+        "Your input exceeds the context window of this model.",
+        "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).",
+        "Request too large",
+    ] { assert is_too_long(ModelError { status: 400, message: said.clone() }) }
+    assert is_too_long(ModelError { status: 413, message: "No" })
+    for (status, said) in [(400u16, "Unknown field: tools"), (429, "Too many tokens"), (400, "Too many tokens, please wait"), (401, "Bad key"), (0, "The connection to x was lost.")] {
+        assert !is_too_long(ModelError { status, message: said.clone() })
+    }
+}
+
+test "filler in a stream is passed over" {
+    let first = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n"
+    let last = "data: {\"choices\":[{\"delta\":{\"content\":\"b\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    for filler in ["data: \n\n", "data:\n\n", "data: null\n\n", "data: : keepalive\n\n", ": keepalive\n\n", "event: ping\ndata:  \n\n"] {
+        assert read_cut(.OpenAi, std.bytes.of_str("$filler$first$filler$last"), 9)? == [.Text("a"), .Text("b"), .Finish(.Stop)]
+    }
+    let claude = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: \n\ndata: {\"type\":\"message_stop\"}\n\n"
+    assert read_cut(.Anthropic, std.bytes.of_str(claude), 0)? == [.Finish(.Stop)]
+}
+
+test "bytes that are not UTF-8 cost one character, not the reply" {
+    let body = std.bytes.Bytes.new()
+    body.push_str("data: {\"choices\":[{\"delta\":{\"content\":\"caf")
+    body.push_byte(0xE9)
+    body.push_str(" 🌍\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+    for at in 0..body.len() + 1 { assert read_cut(.OpenAi, body, at)? == [.Text("caf\u{fffd} 🌍"), .Finish(.Stop)] }
+}
+
+test "calls with one ID but different numbers are two calls" {
+    let got = read_openai([
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"same","function":{"name":"x","arguments":"{\"n\":"}},{"index":1,"id":"same","function":{"name":"y","arguments":"{\"m\":"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"same","function":{"arguments":"1}"}},{"index":1,"id":"same","function":{"arguments":"2}"}}]}}]}"#,
+    ])?
+    assert got == [
+        .CallStart { id: "same", name: "x" }, .CallArgs { id: "same", json: "{\"n\":" }, .CallStart { id: "same_2", name: "y" }, .CallArgs { id: "same_2", json: "{\"m\":" },
+        .CallArgs { id: "same", json: "1}" }, .CallArgs { id: "same_2", json: "2}" }, .Finish(.ToolCalls),
+    ]
+}
+
+test "calls with one ID in a reply of Anthropic's are two calls" {
+    let body = ""
+    for i in 0u64..2 {
+        body.push("data: {\"type\":\"content_block_start\",\"index\":$i,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"n$i\",\"input\":{}}}\n\n")
+        body.push("data: {\"type\":\"content_block_delta\",\"index\":$i,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n")
+    }
+    body.push("data: {\"type\":\"message_stop\"}\n\n")
+    assert read_cut(.Anthropic, std.bytes.of_str(body), 0)? == [
+        .CallStart { id: "t", name: "n0" }, .CallArgs { id: "t", json: "{}" }, .CallStart { id: "t_2", name: "n1" }, .CallArgs { id: "t_2", json: "{}" }, .Finish(.ToolCalls),
+    ]
+}
+
+test "a secret of a header is taken out of an error, also without the word before it" {
+    let e = ModelError { message: "made-up-secret-1 is no good, nor is Bearer made-up-secret-1", body: "{\"got\":\"made-up-secret-1\",\"app\":\"My App\"}" }
+    let out = without_headers(e, [("Authorization", "Bearer made-up-secret-1"), ("X-Title", "My App")])
+    assert out.message == "[key] is no good, nor is [key]" && out.body == "{\"got\":\"[key]\",\"app\":\"My App\"}"
+}
+
+test "sums of what a file says end at the largest number" {
+    let t = Tokens { input: std.u64.MAX - 1, output: std.u64.MAX, reasoning: 5, cache_read: std.u64.MAX, cache_write: 1 }
+    let used = Used {}.plus(t, std.u64.MAX).plus(t, 7)
+    assert used.tokens.input == std.u64.MAX && used.tokens.reasoning == 10 && used.cost == std.u64.MAX && t.total() == std.u64.MAX && t.prompt() == std.u64.MAX
+}
+
+test "numbers beyond all reason are cut down, not added up until they overflow" {
+    for n in ["18446744073709551615", "1e300", "9223372036854775807"] {
+        let t = tokens_from("{\"prompt_tokens\":$n,\"completion_tokens\":$n,\"prompt_tokens_details\":{\"cached_tokens\":$n,\"cache_write_tokens\":$n},\"completion_tokens_details\":{\"reasoning_tokens\":$n}}")
+        assert t.total() <= 5_000_000_000_000
+        let sum = Tokens {}
+        for _ in 0..1_000 { sum = sum.plus(t) }
+        let usage = "{\"input_tokens\":$n,\"cache_read_input_tokens\":$n,\"cache_creation_input_tokens\":$n,\"output_tokens\":$n}"
+        let got = read_cut(.Anthropic, std.bytes.of_str("data: {\"type\":\"message_delta\",\"usage\":$usage}\n\ndata: {\"type\":\"message_stop\"}\n\n"), 0)?
+        assert if got[0] is .Usage(sum) { sum.total() <= 5_000_000_000_000 } else { false }
+        // A context size is multiplied by 100 later.
+        assert node_num(std.json.Doc.parse_bytes(std.bytes.of_str("{\"context\":$n}"))?.root(), ["context"]) <= 1_000_000_000_000
+        assert (arg_int(json_of("{\"a\":$n}"), "a") ?? 0) <= 1_000_000_000_000_000
+        assert (arg_int(json_of("{\"a\":-$n}"), "a") ?? 0) >= -1_000_000_000_000_000
+    }
+    assert arg_int(json_of(r#"{"a":"-9223372036854775808"}"#), "a") == .Some(-1_000_000_000_000_000)
+}

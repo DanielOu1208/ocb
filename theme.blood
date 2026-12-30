@@ -1,0 +1,258 @@
+namespace ocb
+
+/// What a piece of text is, so the palette lives in one place.
+@derive(Copy, Eq, Show)
+pub enum Ink {
+    Base
+    Body
+    Muted
+    Primary
+    Error
+    Warn
+    Accent
+    Code
+    Keyword
+    Ident
+    Operator
+    Number
+    Type
+    Added
+    Removed
+    Link
+    /// The page itself, for drawing its colour as half a row.
+    Back
+}
+
+/// The surface a line sits on.
+@derive(Copy, Eq, Show)
+pub enum Ground {
+    Page
+    Panel
+    Added
+    Removed
+}
+
+/// Every colour on the screen. The app holds one, so choosing another theme takes effect with the next
+/// frame: rows that are laid out only say what their text is, never how it looks.
+@derive(Eq, Show)
+pub struct Palette {
+    pub name: str
+    pub dark: bool = true
+    // Text, by what it is.
+    pub base: tui.Color
+    pub body: tui.Color
+    pub muted: tui.Color
+    pub primary: tui.Color
+    pub error: tui.Color
+    pub warn: tui.Color
+    pub accent: tui.Color
+    pub code: tui.Color
+    pub keyword: tui.Color
+    pub ident: tui.Color
+    pub operator: tui.Color
+    pub number: tui.Color
+    pub kind: tui.Color
+    pub added: tui.Color
+    pub removed: tui.Color
+    pub link: tui.Color
+    // What it stands on: the page, a box on it, a field in a box, and changed lines.
+    pub page: tui.Color
+    pub panel: tui.Color
+    pub raised: tui.Color
+    pub added_ground: tui.Color
+    pub removed_ground: tui.Color
+    /// Behind the chosen row of a list, and the text on it.
+    pub picked: tui.Color
+    pub on_picked: tui.Color
+    /// The text of the chosen answer to a permission question, which stands on `warn`.
+    pub on_warn: tui.Color
+    // The wordmark: its two halves, each with its shaded cells, and a colour for each letter of "blood".
+    pub logo_dim: tui.Color
+    pub logo_dim_shade: tui.Color
+    pub logo_bright: tui.Color
+    pub logo_bright_shade: tui.Color
+    pub blood: [tui.Color; 5]
+}
+
+fn hex(c: u32) -> tui.Color { tui.Color.hex(c) }
+
+/// The Blood palette. Red leads, so errors lean to orange and added lines stay green: neither may be
+/// taken for the other or for plain decoration.
+pub fn Palette.blood() -> Palette {
+    Palette {
+        name: "blood",
+        base: hex(0xfff5f5), body: hex(0xefe2e3), muted: hex(0x947a7e), primary: hex(0xf0384b),
+        error: hex(0xff7a59), warn: hex(0xf5a742), accent: hex(0xff9d8a), code: hex(0xe8b08a),
+        keyword: hex(0xff5d73), ident: hex(0xf2a7b0), operator: hex(0xc98a92), number: hex(0xf5a742),
+        kind: hex(0xe5c07b), added: hex(0x8fc98a), removed: hex(0xff5d6c), link: hex(0xff8fa3),
+        page: hex(0x0a0607), panel: hex(0x170e10), raised: hex(0x24161a),
+        added_ground: hex(0x16261a), removed_ground: hex(0x3a141b),
+        picked: hex(0xf0384b), on_picked: hex(0x0a0607), on_warn: hex(0x0a0607),
+        logo_dim: hex(0xa62838), logo_dim_shade: hex(0x3d141b), logo_bright: hex(0xffffff), logo_bright_shade: hex(0x4d3a3e),
+        blood: [hex(0x7d1a27), hex(0x9c2130), hex(0xbb283a), hex(0xda2f43), hex(0xff3b51)],
+    }
+}
+
+pub fn Palette.ink(p: Palette, i: Ink) -> tui.Color {
+    match i {
+        .Base => p.base,
+        .Body => p.body,
+        .Muted => p.muted,
+        .Primary => p.primary,
+        .Error => p.error,
+        .Warn => p.warn,
+        .Accent => p.accent,
+        .Code => p.code,
+        .Keyword => p.keyword,
+        .Ident => p.ident,
+        .Operator => p.operator,
+        .Number => p.number,
+        .Type => p.kind,
+        .Added => p.added,
+        .Removed => p.removed,
+        .Link => p.link,
+        .Back => if p.page.is_default() { p.raised } else { p.page },
+    }
+}
+
+pub fn Palette.ground(p: Palette, g: Ground) -> tui.Color {
+    match g {
+        .Page => p.page,
+        .Panel => p.panel,
+        .Added => p.added_ground,
+        .Removed => p.removed_ground,
+    }
+}
+
+/// How much the screen darkens behind a menu. What is the terminal's own cannot, and then the rest must
+/// not either: dark boxes would be left on a page that stays light.
+fn Palette.veil(p: Palette) -> u8 { if p.page.is_default() { 0 } else { 150 } }
+
+// --- Other themes ---
+
+/// How many colours a theme has in `TABLE`: the 16 texts in the order of `Ink`, then the page, a box, a
+/// field in a box, added and removed lines, menus, and the text on a chosen row.
+const ROW: u64 = 23
+
+// Each is `0xRRGGBB`, with how clear it is in the byte before that: 0 is solid, 255 is not there.
+const CLEAR: u32 = 0xff000000
+fn is_clear(c: u32) -> bool { (c >> 24) == 255 }
+
+/// The least contrast between a text and what it stands on, as the W3C counts it: for what is read as
+/// sentences, and for everything that only has to be made out.
+const READS: f64 = 4.5
+const SHOWS: f64 = 3.0
+
+/// `from` with `part` of 255 parts of `to` in it.
+fn mix(from: u32, to: u32, part: u32) -> u32 {
+    let at = std.num.min(part, 255)
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] { out = (out << 8) | ((((from >> shift) & 255) * (255 - at) + ((to >> shift) & 255) * at + 127) / 255) }
+    out
+}
+
+/// What is seen of a colour that is partly clear.
+fn over(c: u32, behind: u32) -> u32 { mix(c, behind, c >> 24) }
+
+/// How much light one of the three parts of a colour gives.
+priv fn light(part: u32) -> f64 {
+    let x = part.to_f64() / 255.0
+    if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+/// How bright a colour is to the eye, from 0 to 1.
+fn brightness(c: u32) -> f64 { 0.2126 * light((c >> 16) & 255) + 0.7152 * light((c >> 8) & 255) + 0.0722 * light(c & 255) }
+
+/// How well one colour is seen on another: from 1, not at all, to 21.
+fn contrast(a: u32, b: u32) -> f64 {
+    let (x, y) = (brightness(a), brightness(b))
+    (std.num.max(x, y) + 0.05) / (std.num.min(x, y) + 0.05)
+}
+
+/// Whether white is easier to read on a colour than black.
+fn is_dark(c: u32) -> bool { contrast(c, 0xffffff) >= contrast(c, 0) }
+
+/// `c`, or the nearest to it on the way to white or black that can be told from everything in `on`.
+fn readable(c: u32, on: [u32], least: f64) -> u32 {
+    let away: u32 = if is_dark(on[0]) { 0xffffff } else { 0 }
+    for step in 0u32..33 {
+        let x = mix(c & 0xffffff, away, step * 8)
+        let seen = true
+        for g in on { if contrast(x, g) < least { seen = false } }
+        if seen { return x }
+    }
+    away
+}
+
+/// The text for a chosen row: the theme's when it can be read there.
+priv fn text_on(ground: u32, wanted: u32) -> u32 {
+    if !is_clear(wanted) && contrast(ground, wanted & 0xffffff) >= READS { wanted & 0xffffff } else if is_dark(ground) { 0xffffff } else { 0 }
+}
+
+/// The first of these colours that is there at all, made solid: a box must hide what is under it. One text
+/// colour has to do for the page and for boxes, so a dark box on a light page is no use, which comes about
+/// when the page is the terminal's own. Then it is the page with some of `text` in it.
+priv fn solid(from: [u32], page: u32, text: u32, part: u32) -> u32 {
+    for c in from { if !is_clear(c) { if is_dark(c & 0xffffff) == is_dark(page) { return c & 0xffffff }; break } }
+    let (best, other): (u32, u32) = if is_dark(page) { (0xffffff, 0) } else { (0, 0xffffff) }
+    let out = mix(page, if is_dark(page) == is_dark(text) { best } else { text }, part)
+    // On a page of middling gray text can only just be read, and not at all if a box takes any of that away.
+    if contrast(out, best) < READS { mix(page, other, part) } else { out }
+}
+
+/// The ground of changed lines. Some themes tint them so strongly that no text can be read there, and
+/// then it goes back towards the page.
+priv fn tinted(c: u32, page: u32, text: u32) -> u32 {
+    let g = over(c, page)
+    let part: u32 = 0
+    while contrast(text, mix(g, page, part)) < READS && part < 255 { part += 5 }
+    mix(g, page, part)
+}
+
+/// A colour that is drawn as the terminal's own where the theme leaves it out.
+priv fn ground(c: u32, seen: u32) -> tui.Color { if is_clear(c) { tui.Color.default() } else { hex(seen) } }
+
+priv const RED: u32 = 0xff3b51
+/// How full of colour each letter of "blood" is, of 255, and how well it must be seen.
+priv const FULL: [u32; 5] = [120, 152, 184, 217, 255]
+priv const SEEN: [f64; 5] = [3.0, 3.4, 3.9, 4.5, 5.2]
+
+/// Letter `i` of "blood" on a page: red that fills up from left to right, as it does in blood's own
+/// palette, and nowhere too faint to read.
+priv fn letter_on(page: u32, i: u64) -> tui.Color {
+    let part = FULL[i]
+    while part < 255 && contrast(mix(page, RED, part), page) < SEEN[i] { part = std.num.min(part + 5, 255) }
+    hex(readable(mix(page, RED, part), [page], SEEN[i]))
+}
+
+/// The palette of a theme with the colours `s`. `behind` is the terminal's own background, which shows
+/// where a theme leaves the page to it.
+///
+/// Many themes have colours that nobody can read somewhere: made for another place in OpenCode, or for
+/// the dark and then used on white. Those are moved as far as they must be, and no others.
+pub fn Palette.of(name: str, s: [u32], behind: u32) -> Palette {
+    let page = over(s[16], behind)
+    let panel = solid([s[17], s[21], s[18], s[16]], page, s[0], 20)
+    let raised = solid([s[18], s[21], s[17], s[16]], page, s[0], 36)
+    // A field in a box, and the row that is chosen there, have to stand out from it.
+    if raised == panel { raised = solid([], panel, s[0], 20) }
+    let boxes = [page, panel, raised]
+    let base = readable(s[0], boxes, READS)
+    let (more, less) = (tinted(s[19], page, base), tinted(s[20], page, base))
+    let code = [page, panel, more, less]
+    let muted = readable(s[2], [page, panel, raised, more, less], SHOWS)
+    let (primary, warn) = (readable(s[3], boxes, SHOWS), readable(s[5], boxes, SHOWS))
+    Palette {
+        name: name.clone(), dark: is_dark(page),
+        base: hex(base), body: hex(readable(s[1], boxes, READS)), muted: hex(muted), primary: hex(primary),
+        error: hex(readable(s[4], boxes, SHOWS)), warn: hex(warn), accent: hex(readable(s[6], code, SHOWS)), code: hex(readable(s[7], code, SHOWS)),
+        keyword: hex(readable(s[8], code, SHOWS)), ident: hex(readable(s[9], code, SHOWS)), operator: hex(readable(s[10], code, SHOWS)),
+        number: hex(readable(s[11], code, SHOWS)), kind: hex(readable(s[12], code, SHOWS)), added: hex(readable(s[13], [page, panel, more], SHOWS)),
+        removed: hex(readable(s[14], [page, panel, less], SHOWS)), link: hex(readable(s[15], boxes, SHOWS)),
+        page: ground(s[16], page), panel: hex(panel), raised: hex(raised),
+        added_ground: ground(s[19], more), removed_ground: ground(s[20], less),
+        picked: hex(primary), on_picked: hex(text_on(primary, if is_clear(s[22]) { s[16] } else { s[22] })), on_warn: hex(text_on(warn, s[16])),
+        logo_dim: hex(muted), logo_dim_shade: hex(mix(page, muted, 64)), logo_bright: hex(base), logo_bright_shade: hex(mix(page, base, 64)),
+        blood: [letter_on(page, 0), letter_on(page, 1), letter_on(page, 2), letter_on(page, 3), letter_on(page, 4)],
+    }
+}

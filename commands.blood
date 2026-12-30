@@ -1,0 +1,378 @@
+namespace ocb
+
+// Every command there is, with its keys and its slash name. The slash menu, Ctrl+P, the leader key, the
+// person's own shortcuts, /help and the hints under boxes all read this table. A part of the app says in
+// `P_ready` (`parts.blood`) which of its commands work now, and does them in `P_run`. What is not ready is in no list, and
+// its keys do nothing.
+
+/// Where the keys of a command count. `App.zones` says which are near now.
+@derive(Copy, Eq, Show)
+pub enum Zone {
+    /// Everywhere, also behind a menu.
+    Global
+    /// While no menu is open.
+    Base
+    /// In the prompt, and before `Base`: going through earlier prompts, clearing it.
+    Prompt
+    /// In the prompt, and after everything else: moving and deleting in a text.
+    Input
+    /// In a list of its own box, or any other box.
+    List
+    /// In a list above the prompt.
+    Inline
+    /// In the list of subagents.
+    Kids
+    /// In the list of commands that run.
+    Shell
+    /// Over a permission request.
+    Ask
+    /// In the diff viewer.
+    Diff
+}
+
+/// Which part of the app a command or a menu belongs to. `parts.blood` calls that part.
+@derive(Copy, Eq, Show)
+pub enum Area { App, Access, Turn, Past, Choose, Words, Compose, Read, Tabs, Looks, Mcp, Plugins, Children }
+
+pub struct Command {
+    /// OpenCode's name for it, which `keybinds` in `cli.json` uses.
+    pub id: str
+    pub title: str
+    /// What it stands under in Ctrl+P.
+    pub group: str
+    /// Its usual keys, in OpenCode's spelling: `<leader>n`, `ctrl+c,ctrl+d,<leader>q`.
+    pub keys: str = "none"
+    /// Its name behind a slash, and other names for it with blanks between them.
+    pub slash: str = ""
+    pub aliases: str = ""
+    /// Whether the rest of the line is its argument.
+    pub text: bool = false
+    pub zone: Zone = .Base
+    pub area: Area
+    /// Whether it is in Ctrl+P, and always under "Suggested" there. `App.is_first` knows more.
+    pub listed: bool = false
+    pub first: bool = false
+    /// Whether it is not one of OpenCode's names, so that `keybinds` cannot have it.
+    pub fixed: bool = false
+}
+
+/// All of them. Where two have the same key in the same zone, the first one that is ready gets it.
+pub const COMMANDS: [Command; 260] = [
+    Command { id: "prompt.submit", title: "Submit prompt", group: "Prompt", zone: .Prompt, area: .Compose },
+    Command { id: "prompt.queue", title: "Queue prompt", group: "Prompt", keys: "<leader>return", zone: .Prompt, area: .Compose, listed: true },
+    Command { id: "prompt.images.view", title: "View image attachments", group: "Prompt", keys: "<leader>i", zone: .Prompt, area: .Compose, listed: true },
+    Command { id: "prompt.clear", title: "Clear prompt", group: "Prompt", keys: "ctrl+c", zone: .Prompt, area: .Compose },
+    Command { id: "prompt.paste", title: "Paste", group: "Prompt", keys: "ctrl+v", zone: .Prompt, area: .Compose },
+    Command { id: "prompt.history.previous", title: "Previous prompt history", group: "Prompt", keys: "up", zone: .Prompt, area: .Compose },
+    Command { id: "prompt.history.next", title: "Next prompt history", group: "Prompt", keys: "down", zone: .Prompt, area: .Compose },
+    Command { id: "prompt.shell", title: "Shell mode", group: "Prompt", keys: "!", zone: .Prompt, area: .Compose, fixed: true },
+    Command { id: "prompt.shell.exit", title: "Exit shell mode", group: "Prompt", keys: "escape,ctrl+c,backspace", zone: .Prompt, area: .Compose, fixed: true },
+    Command { id: "session.sidebar.toggle", title: "Show sidebar", group: "Session", keys: "<leader>b", area: .Read, listed: true },
+    Command { id: "session.toggle.scrollbar", title: "Toggle session scrollbar", group: "Session", area: .Read },
+    Command { id: "session.export", title: "Export session transcript", group: "Session", keys: "<leader>x", slash: "export", area: .Past, listed: true },
+    Command { id: "session.copy", title: "Copy session transcript", group: "Session", area: .Past, listed: true },
+    Command { id: "session.copy.id", title: "Copy session ID", group: "Session", area: .Past, listed: true },
+    Command { id: "session.move", title: "Manage workspaces", group: "Session", slash: "worktrees", area: .Past, listed: true },
+    Command { id: "session.timeline", title: "Jump to message", group: "Session", keys: "<leader>g", slash: "timeline", area: .Read, listed: true },
+    Command { id: "session.find", title: "Find in session", group: "Session", keys: "<leader>f,super+f", area: .App },
+    Command { id: "session.media.view", title: "View media", group: "Session", keys: "<leader>i", area: .App },
+    Command { id: "session.fork", title: "Fork session", group: "Session", slash: "fork", area: .Past, listed: true },
+    Command { id: "session.rename", title: "Rename session", group: "Session", keys: "ctrl+r", slash: "rename", text: true, area: .Past, listed: true },
+    Command { id: "session.share", title: "Deprecated: session sharing was removed", group: "Session", area: .App },
+    Command { id: "session.unshare", title: "Deprecated: session sharing was removed", group: "Session", area: .App },
+    Command { id: "session.interrupt", title: "Interrupt session", group: "Session", keys: "escape", area: .Turn },
+    Command { id: "session.background", title: "Background blocking tools", group: "Session", keys: "ctrl+b", area: .Turn },
+    Command { id: "session.compact", title: "Compact session", group: "Session", keys: "<leader>c", slash: "compact", area: .Turn, listed: true },
+    Command { id: "session.aside", title: "Ask a side question", group: "Session", slash: "btw", text: true, area: .Choose, listed: true },
+    Command { id: "session.cd", title: "Change working directory", group: "Session", slash: "cd", text: true, area: .Compose },
+    Command { id: "session.queued_prompts", title: "View queued prompts", group: "Prompt", keys: "<leader>q", area: .Compose, listed: true },
+    Command { id: "session.toggle.exploration_grouping", title: "Group related tool calls", group: "Session", area: .Read },
+    Command { id: "session.verbosity.cycle", title: "Verbosity: Medium", group: "Session", area: .Read, listed: true },
+    Command { id: "session.child.first", title: "Toggle subagent picker", group: "Session", keys: "down", slash: "subagents", area: .Children, listed: true },
+    Command { id: "session.child.next", title: "Go to next child session", group: "Session", keys: "right", area: .Children },
+    Command { id: "session.child.previous", title: "Go to previous child session", group: "Session", keys: "left", area: .Children },
+    Command { id: "session.parent", title: "Go to parent session", group: "Session", keys: "up", area: .Children },
+    Command { id: "session.side.back", title: "Go to parent session", group: "Session", keys: "escape", area: .Children },
+    Command { id: "session.message.next", title: "Next message", group: "Session", area: .Read },
+    Command { id: "session.message.previous", title: "Previous message", group: "Session", area: .Read },
+    Command { id: "session.message.user.next", title: "Next user message", group: "Session", keys: "super+alt+]", area: .Read },
+    Command { id: "session.message.user.previous", title: "Previous user message", group: "Session", keys: "super+alt+[", area: .Read },
+    Command { id: "session.messages_last_user", title: "Jump to last user message", group: "Session", keys: "alt+end", area: .Read },
+    Command { id: "messages.copy", title: "Copy last assistant message", group: "Session", keys: "<leader>y", slash: "copy", area: .Read, listed: true },
+    Command { id: "session.undo", title: "Undo previous message", group: "Session", keys: "<leader>u", slash: "undo", area: .Past, listed: true },
+    Command { id: "session.redo", title: "Redo", group: "Session", keys: "<leader>r", slash: "redo", area: .Past, listed: true },
+    Command { id: "session.toggle.thinking", title: "Toggle thinking", group: "Session", area: .Read },
+    Command { id: "session.clear", title: "Clear session", group: "Session", slash: "clear", area: .Choose, listed: true, fixed: true },
+    Command { id: "session.compaction.toggle", title: "Toggle compaction summary", group: "Session", area: .Read, listed: true, fixed: true },
+    Command { id: "prompt.editor", title: "Open editor", group: "Session", keys: "<leader>e", slash: "editor", area: .Compose, listed: true },
+    Command { id: "prompt.editor_context.clear", title: "Remove editor context", group: "Prompt", area: .Compose, listed: true },
+    Command { id: "prompt.skills", title: "Skills", group: "Prompt", slash: "skills", area: .Words, listed: true },
+    Command { id: "prompt.stash", title: "Stash prompt", group: "Prompt", area: .Compose, listed: true },
+    Command { id: "prompt.stash.pop", title: "Stash pop", group: "Prompt", area: .Compose, listed: true },
+    Command { id: "prompt.stash.list", title: "Stash list", group: "Prompt", area: .Compose, listed: true },
+    Command { id: "app.exit", title: "Exit the app", group: "System", keys: "ctrl+c,ctrl+d,<leader>q", slash: "exit", aliases: "quit q", area: .Compose, listed: true },
+    Command { id: "app.clear", title: "Clear the screen in mini", group: "System", keys: "ctrl+l", area: .App },
+    Command { id: "app.debug", title: "Toggle debug panel", group: "System", area: .App },
+    Command { id: "app.console", title: "Toggle console", group: "System", area: .App },
+    Command { id: "app.scrap", title: "Open scrap screen", group: "System", area: .App },
+    Command { id: "app.toggle.animations", title: "Disable animations", group: "System", area: .Read },
+    Command { id: "app.toggle.file_context", title: "Disable file context", group: "System", area: .Compose },
+    Command { id: "app.toggle.diffwrap", title: "Disable diff wrapping", group: "System", area: .Read },
+    Command { id: "app.toggle.paste_summary", title: "Disable paste summary", group: "System", area: .Compose },
+    Command { id: "command.palette.show", title: "Show command palette", group: "System", keys: "ctrl+p,ctrl+shift+p,super+k", area: .Compose },
+    Command { id: "help.show", title: "Help", group: "System", slash: "help", area: .Words, listed: true },
+    Command { id: "docs.open", title: "Open docs", group: "System", area: .Words, listed: true },
+    Command { id: "opencode.settings", title: "Open settings", group: "System", slash: "settings", area: .Words, listed: true, first: true },
+    Command { id: "server.pair", title: "Pair device", group: "System", area: .App },
+    Command { id: "service.restart", title: "Restart service", group: "System", area: .App },
+    Command { id: "location.reload", title: "Reload configuration", group: "System", slash: "reload", area: .Words, listed: true },
+    Command { id: "diff.open", title: "Open diff viewer", group: "VCS", slash: "diff", area: .Read, listed: true },
+    Command { id: "theme.switch", title: "Switch theme", group: "System", slash: "themes", area: .Looks, listed: true },
+    Command { id: "theme.switch_mode", title: "Switch to light mode", group: "System", area: .Looks },
+    Command { id: "theme.mode.lock", title: "Lock theme mode", group: "System", area: .Looks },
+    Command { id: "pane.focus.left", title: "Focus session pane", group: "Session", keys: "<leader>left", area: .Read },
+    Command { id: "pane.focus.right", title: "Focus right pane", group: "Session", keys: "<leader>right", area: .Read },
+    Command { id: "terminal.select", title: "Select terminal", group: "Session", keys: "<leader>down", area: .App },
+    Command { id: "terminal.toggle", title: "Show terminal pane", group: "Session", keys: "<leader>t", area: .App },
+    Command { id: "terminal.close", title: "Close terminal pane", group: "Session", keys: "<leader>up", area: .App },
+    Command { id: "opencode.status", title: "View status", group: "System", keys: "<leader>s", slash: "status", area: .Words, listed: true },
+    Command { id: "opencode.debug", title: "View debug info", group: "System", slash: "debug", area: .Words, listed: true },
+    Command { id: "model.list", title: "Switch model", group: "Agent", keys: "<leader>m", slash: "models", area: .Choose, listed: true, first: true },
+    Command { id: "model.cycle_recent", title: "Model cycle", group: "Agent", keys: "f2", area: .Choose },
+    Command { id: "model.cycle_recent_reverse", title: "Model cycle reverse", group: "Agent", keys: "shift+f2", area: .Choose },
+    Command { id: "model.cycle_favorite", title: "Favorite cycle", group: "Agent", area: .Choose },
+    Command { id: "model.cycle_favorite_reverse", title: "Favorite cycle reverse", group: "Agent", area: .Choose },
+    Command { id: "mcp.list", title: "MCP servers", group: "Agent", slash: "mcps", area: .Mcp, listed: true },
+    Command { id: "usage.show", title: "View usage", group: "Agent", slash: "usage", area: .Choose, listed: true },
+    Command { id: "provider.connect", title: "Connect an integration", group: "Integration", slash: "connect", aliases: "login auth", area: .Choose, listed: true },
+    Command { id: "agent.list", title: "Switch agent", group: "Agent", keys: "<leader>a", slash: "agents", area: .Choose, listed: true },
+    Command { id: "agent.cycle", title: "Agent cycle", group: "Agent", keys: "shift+tab", area: .Choose },
+    Command { id: "agent.cycle.reverse", title: "Agent cycle reverse", group: "Agent", area: .Choose },
+    Command { id: "variant.cycle", title: "Variant cycle", group: "Agent", keys: "ctrl+t", area: .Choose, listed: true },
+    Command { id: "variant.list", title: "Switch model variant", group: "Agent", slash: "variants", aliases: "thinking effort", area: .Choose, listed: true },
+    Command { id: "terminal.title.toggle", title: "Disable terminal title", group: "System", area: .Compose },
+    Command { id: "plugins.list", title: "Plugins", group: "System", slash: "plugins", area: .Plugins, listed: true },
+    Command { id: "which-key.toggle", title: "Toggle which-key panel", group: "System", keys: "ctrl+alt+k", area: .App },
+    Command { id: "which-key.layout.toggle", title: "Switch which-key layout", group: "System", keys: "ctrl+alt+shift+k", area: .App },
+    Command { id: "which-key.pending.toggle", title: "Toggle which-key pending preview", group: "System", keys: "ctrl+alt+shift+p", area: .App },
+    Command { id: "which-key.group.previous", title: "Previous which-key group", group: "System", keys: "ctrl+alt+left,ctrl+alt+[", area: .App },
+    Command { id: "which-key.group.next", title: "Next which-key group", group: "System", keys: "ctrl+alt+right,ctrl+alt+]", area: .App },
+    Command { id: "which-key.scroll.up", title: "Scroll which-key up", group: "System", keys: "ctrl+alt+up,ctrl+alt+p", area: .App },
+    Command { id: "which-key.scroll.down", title: "Scroll which-key down", group: "System", keys: "ctrl+alt+down,ctrl+alt+n", area: .App },
+    Command { id: "which-key.page.up", title: "Page which-key up", group: "System", keys: "ctrl+alt+pageup", area: .App },
+    Command { id: "which-key.page.down", title: "Page which-key down", group: "System", keys: "ctrl+alt+pagedown", area: .App },
+    Command { id: "which-key.home", title: "Jump to first which-key binding", group: "System", keys: "ctrl+alt+home", area: .App },
+    Command { id: "which-key.end", title: "Jump to last which-key binding", group: "System", keys: "ctrl+alt+end", area: .App },
+    Command { id: "media.pip.toggle", title: "Play or pause the picture-in-picture video", group: "Media", keys: "<leader>p", area: .App },
+    Command { id: "media.pip.expand", title: "Open the picture-in-picture video in the media viewer", group: "Media", keys: "<leader>o", area: .App },
+    Command { id: "media.pip.close", title: "Close the picture-in-picture video", group: "Media", area: .App },
+    Command { id: "stats.open", title: "Usage statistics", group: "System", slash: "stats", area: .Access, listed: true, fixed: true },
+    Command { id: "project.settings", title: "Settings files, and what this project may do", group: "System", slash: "project", area: .Access, listed: true, fixed: true },
+    Command { id: "session.new", title: "New session", group: "Session", keys: "<leader>n", slash: "new", zone: .Global, area: .Choose, listed: true },
+    Command { id: "session.list", title: "Switch session", group: "Session", keys: "<leader>l", slash: "sessions", aliases: "resume continue", zone: .Global, area: .Choose, listed: true },
+    Command { id: "session.tab.next", title: "Next tab", group: "Session", keys: "ctrl+tab,alt+down", zone: .Global, area: .Tabs },
+    Command { id: "session.tab.previous", title: "Previous tab", group: "Session", keys: "ctrl+shift+tab,alt+up", zone: .Global, area: .Tabs },
+    Command { id: "session.tab.history.back", title: "Go back in session tab history", group: "Session", zone: .Global, area: .Tabs },
+    Command { id: "session.tab.history.forward", title: "Go forward in session tab history", group: "Session", keys: "ctrl+i", zone: .Global, area: .Tabs },
+    Command { id: "session.tab.next_unread", title: "Next unread tab", group: "Session", keys: "alt+shift+down", zone: .Global, area: .Tabs },
+    Command { id: "session.tab.previous_unread", title: "Previous unread tab", group: "Session", keys: "alt+shift+up", zone: .Global, area: .Tabs },
+    Command { id: "session.tab.close", title: "Close tab", group: "Session", keys: "<leader>w", zone: .Global, area: .Tabs, listed: true },
+    Command { id: "session.tab.reopen", title: "Reopen closed tab", group: "Session", keys: "ctrl+shift+t", zone: .Global, area: .Tabs, listed: true },
+    Command { id: "session.quick_switch.1", title: "Switch to session in quick slot 1", group: "Session", keys: "<leader>1", zone: .Global, area: .App },
+    Command { id: "session.quick_switch.2", title: "Switch to session in quick slot 2", group: "Session", keys: "<leader>2", zone: .Global, area: .App },
+    Command { id: "session.quick_switch.3", title: "Switch to session in quick slot 3", group: "Session", keys: "<leader>3", zone: .Global, area: .App },
+    Command { id: "session.quick_switch.4", title: "Switch to session in quick slot 4", group: "Session", keys: "<leader>4", zone: .Global, area: .App },
+    Command { id: "session.quick_switch.5", title: "Switch to session in quick slot 5", group: "Session", keys: "<leader>5", zone: .Global, area: .App },
+    Command { id: "session.quick_switch.6", title: "Switch to session in quick slot 6", group: "Session", keys: "<leader>6", zone: .Global, area: .App },
+    Command { id: "session.quick_switch.7", title: "Switch to session in quick slot 7", group: "Session", keys: "<leader>7", zone: .Global, area: .App },
+    Command { id: "session.quick_switch.8", title: "Switch to session in quick slot 8", group: "Session", keys: "<leader>8", zone: .Global, area: .App },
+    Command { id: "session.quick_switch.9", title: "Switch to session in quick slot 9", group: "Session", keys: "<leader>9", zone: .Global, area: .App },
+    Command { id: "session.tab.select.1", title: "Switch to tab 1", group: "Session", keys: "<leader>1,ctrl+1", zone: .Global, area: .Tabs },
+    Command { id: "session.tab.select.2", title: "Switch to tab 2", group: "Session", keys: "<leader>2,ctrl+2", zone: .Global, area: .Tabs },
+    Command { id: "session.tab.select.3", title: "Switch to tab 3", group: "Session", keys: "<leader>3,ctrl+3", zone: .Global, area: .Tabs },
+    Command { id: "session.tab.select.4", title: "Switch to tab 4", group: "Session", keys: "<leader>4,ctrl+4", zone: .Global, area: .Tabs },
+    Command { id: "session.tab.select.5", title: "Switch to tab 5", group: "Session", keys: "<leader>5,ctrl+5", zone: .Global, area: .Tabs },
+    Command { id: "session.tab.select.6", title: "Switch to tab 6", group: "Session", keys: "<leader>6,ctrl+6", zone: .Global, area: .Tabs },
+    Command { id: "session.tab.select.7", title: "Switch to tab 7", group: "Session", keys: "<leader>7,ctrl+7", zone: .Global, area: .Tabs },
+    Command { id: "session.tab.select.8", title: "Switch to tab 8", group: "Session", keys: "<leader>8,ctrl+8", zone: .Global, area: .Tabs },
+    Command { id: "session.tab.select.9", title: "Switch to tab 9", group: "Session", keys: "<leader>9,ctrl+9", zone: .Global, area: .Tabs },
+    Command { id: "session.tab.select.10", title: "Switch to tab 10", group: "Session", keys: "<leader>0,ctrl+0", zone: .Global, area: .Tabs },
+    Command { id: "session.page.up", title: "Page up", group: "Session", keys: "pageup,ctrl+alt+b,kppageup", zone: .Global, area: .Read },
+    Command { id: "session.page.down", title: "Page down", group: "Session", keys: "pagedown,ctrl+alt+f,kppagedown", zone: .Global, area: .Read },
+    Command { id: "session.line.up", title: "Line up", group: "Session", keys: "ctrl+alt+y", zone: .Global, area: .Read },
+    Command { id: "session.line.down", title: "Line down", group: "Session", keys: "ctrl+alt+e", zone: .Global, area: .Read },
+    Command { id: "session.half.page.up", title: "Half page up", group: "Session", keys: "ctrl+alt+u", zone: .Global, area: .Read },
+    Command { id: "session.half.page.down", title: "Half page down", group: "Session", keys: "ctrl+alt+d", zone: .Global, area: .Read },
+    Command { id: "session.first", title: "First message", group: "Session", keys: "ctrl+g,home,alt+home,kphome", zone: .Global, area: .Read },
+    Command { id: "session.last", title: "Last message", group: "Session", keys: "ctrl+alt+g,end,kpend", zone: .Global, area: .Read },
+    Command { id: "open.menu", title: "Open session or project", group: "Session", keys: "ctrl+o", slash: "open", aliases: "projects", zone: .Global, area: .Choose, listed: true },
+    Command { id: "terminal.suspend", title: "Suspend terminal", group: "System", keys: "ctrl+z", zone: .Global, area: .Compose },
+    Command { id: "input.submit", title: "Submit input", group: "Prompt", keys: "return", zone: .Input, area: .Compose },
+    Command { id: "input.newline", title: "Insert newline in input", group: "Prompt", keys: "shift+return,ctrl+return,alt+return,ctrl+j", zone: .Input, area: .Compose },
+    Command { id: "input.move.left", title: "Move cursor left in input", group: "Prompt", keys: "left,ctrl+b", zone: .Input, area: .Compose },
+    Command { id: "input.move.right", title: "Move cursor right in input", group: "Prompt", keys: "right,ctrl+f", zone: .Input, area: .Compose },
+    Command { id: "input.move.up", title: "Move cursor up in input", group: "Prompt", keys: "up", zone: .Input, area: .Compose },
+    Command { id: "input.move.down", title: "Move cursor down in input", group: "Prompt", keys: "down", zone: .Input, area: .Compose },
+    Command { id: "input.select.left", title: "Select left in input", group: "Prompt", keys: "shift+left", zone: .Input, area: .Compose },
+    Command { id: "input.select.right", title: "Select right in input", group: "Prompt", keys: "shift+right", zone: .Input, area: .Compose },
+    Command { id: "input.select.up", title: "Select up in input", group: "Prompt", keys: "shift+up", zone: .Input, area: .Compose },
+    Command { id: "input.select.down", title: "Select down in input", group: "Prompt", keys: "shift+down", zone: .Input, area: .Compose },
+    Command { id: "input.line.home", title: "Move to start of line in input", group: "Prompt", keys: "ctrl+a", zone: .Input, area: .Compose },
+    Command { id: "input.line.end", title: "Move to end of line in input", group: "Prompt", keys: "ctrl+e", zone: .Input, area: .Compose },
+    Command { id: "input.select.line.home", title: "Select to start of line in input", group: "Prompt", keys: "ctrl+shift+a", zone: .Input, area: .Compose },
+    Command { id: "input.select.line.end", title: "Select to end of line in input", group: "Prompt", keys: "ctrl+shift+e", zone: .Input, area: .Compose },
+    Command { id: "input.visual.line.home", title: "Move to start of visual line in input", group: "Prompt", keys: "alt+a", zone: .Input, area: .Compose },
+    Command { id: "input.visual.line.end", title: "Move to end of visual line in input", group: "Prompt", keys: "alt+e", zone: .Input, area: .Compose },
+    Command { id: "input.select.visual.line.home", title: "Select to start of visual line in input", group: "Prompt", keys: "alt+shift+a", zone: .Input, area: .Compose },
+    Command { id: "input.select.visual.line.end", title: "Select to end of visual line in input", group: "Prompt", keys: "alt+shift+e", zone: .Input, area: .Compose },
+    Command { id: "input.buffer.home", title: "Move to start of buffer in input", group: "Prompt", zone: .Input, area: .Compose },
+    Command { id: "input.buffer.end", title: "Move to end of buffer in input", group: "Prompt", zone: .Input, area: .Compose },
+    Command { id: "input.select.buffer.home", title: "Select to start of buffer in input", group: "Prompt", keys: "shift+home", zone: .Input, area: .Compose },
+    Command { id: "input.select.buffer.end", title: "Select to end of buffer in input", group: "Prompt", keys: "shift+end", zone: .Input, area: .Compose },
+    Command { id: "input.delete.line", title: "Delete line in input", group: "Prompt", keys: "ctrl+shift+d", zone: .Input, area: .Compose },
+    Command { id: "input.delete.to.line.end", title: "Delete to end of line in input", group: "Prompt", keys: "ctrl+k", zone: .Input, area: .Compose },
+    Command { id: "input.delete.to.line.start", title: "Delete to start of line in input", group: "Prompt", keys: "ctrl+u", zone: .Input, area: .Compose },
+    Command { id: "input.backspace", title: "Backspace in input", group: "Prompt", keys: "backspace,shift+backspace", zone: .Input, area: .Compose },
+    Command { id: "input.delete", title: "Delete character in input", group: "Prompt", keys: "ctrl+d,delete,shift+delete", zone: .Input, area: .Compose },
+    Command { id: "input.undo", title: "Undo in input", group: "Prompt", keys: "ctrl+-,super+z", zone: .Input, area: .Compose },
+    Command { id: "input.redo", title: "Redo in input", group: "Prompt", keys: "ctrl+.,super+shift+z", zone: .Input, area: .Compose },
+    Command { id: "input.word.forward", title: "Move word forward in input", group: "Prompt", keys: "alt+f,alt+right,ctrl+right", zone: .Input, area: .Compose },
+    Command { id: "input.word.backward", title: "Move word backward in input", group: "Prompt", keys: "alt+b,alt+left,ctrl+left", zone: .Input, area: .Compose },
+    Command { id: "input.select.word.forward", title: "Select word forward in input", group: "Prompt", keys: "alt+shift+f,alt+shift+right", zone: .Input, area: .Compose },
+    Command { id: "input.select.word.backward", title: "Select word backward in input", group: "Prompt", keys: "alt+shift+b,alt+shift+left", zone: .Input, area: .Compose },
+    Command { id: "input.delete.word.forward", title: "Delete word forward in input", group: "Prompt", keys: "alt+d,alt+delete,ctrl+delete", zone: .Input, area: .Compose },
+    Command { id: "input.delete.word.backward", title: "Delete word backward in input", group: "Prompt", keys: "ctrl+w,ctrl+backspace,alt+backspace", zone: .Input, area: .Compose },
+    Command { id: "input.select.all", title: "Select all in input", group: "Prompt", keys: "super+a", zone: .Input, area: .Compose },
+    Command { id: "session.delete", title: "Delete session", group: "Session", keys: "ctrl+d", zone: .List, area: .Past },
+    Command { id: "session.pin.toggle", title: "Pin or unpin session in the session list", group: "Session", keys: "ctrl+f", zone: .List, area: .App },
+    Command { id: "queued_prompt.undo", title: "Undo queued prompt", group: "Prompt", keys: "ctrl+u", zone: .List, area: .Compose },
+    Command { id: "queued_prompt.delete", title: "Delete queued prompt", group: "Prompt", keys: "ctrl+d", zone: .List, area: .Compose },
+    Command { id: "stash.delete", title: "Delete stash entry", group: "Prompt", keys: "ctrl+d", zone: .List, area: .Compose },
+    Command { id: "model.dialog.provider", title: "Open provider list from model dialog", group: "Agent", keys: "ctrl+a", zone: .List, area: .Choose },
+    Command { id: "model.dialog.favorite", title: "Toggle model favorite status", group: "Agent", keys: "ctrl+f", zone: .List, area: .Choose },
+    Command { id: "model.dialog.usage", title: "Deprecated: usage moved to /usage", group: "Agent", zone: .List, area: .App },
+    Command { id: "composer.script.up", title: "Previous script", group: "Composer", keys: "up", zone: .List, area: .App },
+    Command { id: "composer.script.down", title: "Next script", group: "Composer", keys: "down", zone: .List, area: .App },
+    Command { id: "composer.script.cancel", title: "Cancel script", group: "Composer", keys: "ctrl+d", zone: .List, area: .App },
+    Command { id: "composer.terminal.up", title: "Previous terminal", group: "Composer", keys: "up,k", zone: .List, area: .App },
+    Command { id: "composer.terminal.down", title: "Next terminal", group: "Composer", keys: "down,j", zone: .List, area: .App },
+    Command { id: "composer.terminal.select", title: "Select terminal", group: "Composer", keys: "return", zone: .List, area: .App },
+    Command { id: "dialog.integration.rename", title: "Rename integration account", group: "Dialog", keys: "ctrl+r", zone: .List, area: .Choose },
+    Command { id: "dialog.integration.delete", title: "Delete integration account", group: "Dialog", keys: "ctrl+d", zone: .List, area: .Choose },
+    Command { id: "dialog.integration.copy", title: "Copy authorization link", group: "Dialog", keys: "tab", zone: .List, area: .Choose },
+    Command { id: "dialog.worktree.generate", title: "Generate worktree name", group: "Dialog", keys: "tab", zone: .List, area: .Past },
+    Command { id: "dialog.move_session.new", title: "New worktree", group: "Dialog", keys: "ctrl+a", zone: .List, area: .Past },
+    Command { id: "dialog.move_session.move", title: "Move session to worktree", group: "Dialog", keys: "ctrl+m", zone: .List, area: .Past },
+    Command { id: "dialog.move_session.delete", title: "Delete worktree", group: "Dialog", keys: "ctrl+d", zone: .List, area: .Past },
+    Command { id: "dialog.move_session.refresh", title: "Refresh worktrees", group: "Dialog", keys: "ctrl+r", zone: .List, area: .Past },
+    Command { id: "plugins.toggle", title: "Toggle plugin", group: "System", keys: "return", zone: .List, area: .Plugins },
+    Command { id: "dialog.mcp.toggle", title: "Toggle MCP server", group: "Dialog", keys: "space", zone: .List, area: .Mcp },
+    Command { id: "dialog.plugins.error", title: "View plugin error", group: "Dialog", keys: "space", zone: .List, area: .Plugins },
+    Command { id: "dialog.plugins.update", title: "Update plugin from plugin dialog", group: "Dialog", keys: "ctrl+u", zone: .List, area: .Plugins },
+    Command { id: "dialog.plugins.check", title: "Check for plugin updates from plugin dialog", group: "Dialog", keys: "ctrl+r", zone: .List, area: .Plugins },
+    Command { id: "dialog.select.prev", title: "Move to previous dialog item", group: "Dialog", keys: "up,ctrl+p", zone: .List, area: .Compose },
+    Command { id: "dialog.select.next", title: "Move to next dialog item", group: "Dialog", keys: "down,ctrl+n", zone: .List, area: .Compose },
+    Command { id: "dialog.select.page_up", title: "Page up", group: "Dialog", keys: "pageup", zone: .List, area: .Compose },
+    Command { id: "dialog.select.page_down", title: "Page down", group: "Dialog", keys: "pagedown", zone: .List, area: .Compose },
+    Command { id: "dialog.select.home", title: "First item", group: "Dialog", keys: "home", zone: .List, area: .Compose },
+    Command { id: "dialog.select.end", title: "Last item", group: "Dialog", keys: "end", zone: .List, area: .Compose },
+    Command { id: "dialog.select.submit", title: "Submit selected dialog item", group: "Dialog", keys: "return", zone: .List, area: .Compose },
+    Command { id: "dialog.prompt.submit", title: "Submit dialog prompt", group: "Dialog", keys: "return", zone: .List, area: .Compose },
+    Command { id: "prompt.autocomplete.prev", title: "Previous autocomplete item", group: "Autocomplete", keys: "up,ctrl+p", zone: .Inline, area: .Compose },
+    Command { id: "prompt.autocomplete.next", title: "Next autocomplete item", group: "Autocomplete", keys: "down,ctrl+n", zone: .Inline, area: .Compose },
+    Command { id: "prompt.autocomplete.hide", title: "Hide autocomplete", group: "Autocomplete", keys: "escape", zone: .Inline, area: .Compose },
+    Command { id: "prompt.autocomplete.select", title: "Select autocomplete item", group: "Autocomplete", keys: "return", zone: .Inline, area: .Compose },
+    Command { id: "prompt.autocomplete.complete", title: "Complete autocomplete item", group: "Autocomplete", keys: "tab", zone: .Inline, area: .Compose },
+    Command { id: "composer.subagent.up", title: "Previous subagent", group: "Composer", keys: "up", zone: .Kids, area: .Children },
+    Command { id: "composer.subagent.down", title: "Next subagent", group: "Composer", keys: "down", zone: .Kids, area: .Children },
+    Command { id: "composer.subagent.select", title: "Navigate to subagent", group: "Composer", keys: "return", zone: .Kids, area: .Children },
+    Command { id: "composer.subagent.interrupt", title: "Interrupt subagent", group: "Composer", keys: "ctrl+d", zone: .Kids, area: .Children },
+    Command { id: "composer.subagent.toggle-activity", title: "Toggle active subagents", group: "Composer", keys: "ctrl+a", zone: .Kids, area: .Children, fixed: true },
+    Command { id: "composer.shell.up", title: "Previous shell", group: "Composer", keys: "up", zone: .Shell, area: .Turn },
+    Command { id: "composer.shell.down", title: "Next shell", group: "Composer", keys: "down", zone: .Shell, area: .Turn },
+    Command { id: "composer.shell.select", title: "View shell output", group: "Composer", keys: "return", zone: .Shell, area: .Turn },
+    Command { id: "composer.shell.kill", title: "Kill shell command", group: "Composer", keys: "ctrl+d", zone: .Shell, area: .Turn },
+    Command { id: "permission.prompt.fullscreen", title: "Toggle permission fullscreen", group: "Permission", keys: "ctrl+f", zone: .Ask, area: .Access },
+    Command { id: "diff.close", title: "Close diff viewer", group: "VCS", keys: "escape,q", zone: .Diff, area: .Read },
+    Command { id: "diff.down", title: "Move diff viewer down", group: "VCS", keys: "j,down", zone: .Diff, area: .Read },
+    Command { id: "diff.up", title: "Move diff viewer up", group: "VCS", keys: "k,up", zone: .Diff, area: .Read },
+    Command { id: "diff.page.down", title: "Page diff viewer down", group: "VCS", keys: "pagedown,ctrl+f", zone: .Diff, area: .Read },
+    Command { id: "diff.page.up", title: "Page diff viewer up", group: "VCS", keys: "pageup,ctrl+b", zone: .Diff, area: .Read },
+    Command { id: "diff.half_page.down", title: "Scroll down half a page", group: "VCS", keys: "ctrl+d", zone: .Diff, area: .Read },
+    Command { id: "diff.half_page.up", title: "Scroll up half a page", group: "VCS", keys: "ctrl+u", zone: .Diff, area: .Read },
+    Command { id: "diff.first", title: "Go to the start of the diff", group: "VCS", keys: "gg,home", zone: .Diff, area: .Read },
+    Command { id: "diff.last", title: "Go to the end of the diff", group: "VCS", keys: "shift+g,end", zone: .Diff, area: .Read },
+    Command { id: "diff.toggle", title: "Deprecated: file tree is mouse-controlled", group: "VCS", zone: .Diff, area: .App },
+    Command { id: "diff.expand", title: "Deprecated: file tree is mouse-controlled", group: "VCS", zone: .Diff, area: .App },
+    Command { id: "diff.expand_all", title: "Deprecated: file tree is mouse-controlled", group: "VCS", zone: .Diff, area: .App },
+    Command { id: "diff.collapse", title: "Deprecated: file tree is mouse-controlled", group: "VCS", zone: .Diff, area: .App },
+    Command { id: "diff.switch_focus", title: "Deprecated: keyboard navigation always controls the diff", group: "VCS", zone: .Diff, area: .App },
+    Command { id: "diff.next_hunk", title: "Jump to next diff hunk", group: "VCS", keys: "]", zone: .Diff, area: .Read },
+    Command { id: "diff.previous_hunk", title: "Jump to previous diff hunk", group: "VCS", keys: "[", zone: .Diff, area: .Read },
+    Command { id: "diff.next_file", title: "Jump to next diff file", group: "VCS", keys: "n,alt+down", zone: .Diff, area: .Read },
+    Command { id: "diff.previous_file", title: "Jump to previous diff file", group: "VCS", keys: "p,alt+up", zone: .Diff, area: .Read },
+    Command { id: "diff.toggle_file_tree", title: "Toggle diff viewer file tree", group: "VCS", keys: "b", zone: .Diff, area: .Read },
+    Command { id: "diff.single_patch", title: "Toggle single patch view", group: "VCS", keys: "s", zone: .Diff, area: .Read },
+    Command { id: "diff.switch_source", title: "Switch diff viewer source", group: "VCS", keys: "d", zone: .Diff, area: .Read },
+    Command { id: "diff.toggle_view", title: "Toggle diff viewer split or unified view", group: "VCS", keys: "v", zone: .Diff, area: .Read },
+    Command { id: "diff.toggle_fullscreen", title: "Toggle diff viewer full screen", group: "VCS", keys: "f", zone: .Diff, area: .Read },
+    Command { id: "diff.mark_reviewed", title: "Toggle selected diff file reviewed", group: "VCS", keys: "m", zone: .Diff, area: .Read },
+    Command { id: "diff.help", title: "Show more diff viewer shortcuts", group: "VCS", keys: "?,shift+?,shift+/", zone: .Diff, area: .Read },
+]
+
+/// The place of a command in the table.
+pub fn command_at(id: str) -> Option<u64> {
+    for i in 0..COMMANDS.len() { if COMMANDS[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The command with this name behind a slash.
+pub fn slash_command(name: str) -> Option<u64> {
+    if name.is_empty() { return .None }
+    for i in 0..COMMANDS.len() { if COMMANDS[i].slash == name { return .Some(i) } }
+    for i in 0..COMMANDS.len() { for other in COMMANDS[i].aliases.split(" ") { if other == name { return .Some(i) } } }
+    .None
+}
+
+/// Whether a command can be used now.
+pub fn App.ready(a: App, id: str) -> bool {
+    let .Some(i) = command_at(id) else { return false }
+    a.part_ready(COMMANDS[i].area, id)
+}
+
+/// Runs a command, with `text` as its argument when it takes one. Nothing happens when it is not ready.
+pub fn App.run_command(mut a: App, id: str, text: str = "") -> tui.Action {
+    let .Some(i) = command_at(id) else { return .None }
+    let area = COMMANDS[i].area
+    if !a.part_ready(area, id) { return .None }
+    a.part_run(area, id, text) ?? .Redraw
+}
+
+/// The first of its keys, as a person reads them: `ctrl+x n`. Empty when it has none.
+pub fn App.shown_keys(a: App, id: str) -> str {
+    let all = a.keys.shown(id)
+    if all.is_empty() { "" } else { all[0].clone() }
+}
+
+/// Whether it stands under "Suggested" in Ctrl+P now.
+pub fn App.is_first(a: App, id: str) -> bool {
+    match id {
+        "session.new" => !a.chat.sid.is_empty(),
+        "session.list" => !a.sessions.is_empty() || !a.book.list.is_empty() || !a.chat.sid.is_empty(),
+        "provider.connect" => a.models.is_empty(),
+        _ => if command_at(id) is .Some(i) { COMMANDS[i].first } else { false },
+    }
+}
+
+/// Runs what stands behind a slash when it is one of the app's own commands. False when it is something for
+/// the server, or not ready.
+pub fn App.run_slash(mut a: App, line: str) -> Option<tui.Action> {
+    let end = line.skip_bytes(0, { b => b != ' ' && b != '\n' && b != '\t' })
+    let rest = line[end..line.len()].trim().clone()
+    let .Some(i) = slash_command(if end > 0 { line[1..end].clone() } else { "" }) else { return .None }
+    let id = COMMANDS[i].id.clone()
+    if (!rest.is_empty() && !COMMANDS[i].text) || !a.ready(id) { return .None }
+    // Without a title a model finds one, while the key opens a box to type it.
+    if id == "session.rename" && rest.is_empty() { rest = " " }
+    .Some(a.run_command(id, rest))
+}

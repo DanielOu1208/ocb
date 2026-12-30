@@ -1,0 +1,27 @@
+namespace engine
+
+priv fn told_as(id: str, family: str, tools: Vec<str>) -> str {
+    let at = Surroundings { root: "/p", date: "2026-12-29", platform: "darwin", git: true, top: "/p" }
+    system_prompt([ToolSpec { name: t.clone(), about: "", schema: "{}" } for t in tools], "", at, ModelInfo { id: id.clone(), provider: "chat", name: id.clone(), family: family.clone() }, "").whole()
+}
+
+test "each family of models is told what OpenCode tells it" {
+    provide { std.sys.Host } {
+        // Made from requests of OpenCode 2.6.6, up to where its Code Mode begins.
+        let all = std.json.Value.parse(std.sys.Fs.read_text("testdata/prompts.json")?)?
+        assert all.len() == 11
+        for i in 0..all.len() {
+            let x = all.at(i)?
+            let id = ocb.text_at(x, "model")
+            let tools: Vec<str> = if uses_patch(id) { ["shell", "patch"] } else { ["shell", "write", "edit"] }
+            let got = told_as(id, "", tools)
+            assert got.replace(" in Blood, an unofficial rewrite of OpenCode", "").replace("\n\n\n", "\n\n").starts_with("${ocb.text_at(x, "system")}\n\nToday's date: ")
+        }
+    }
+}
+
+test "a model's text goes by its version, and Kimi's by its family" {
+    for (id, text) in [("gpt-5.5", FOR_GPT), ("gpt-6.2-sol", FOR_GPT_6_2), ("gpt-latest", FOR_GPT_6_2), ("gpt-6-astra", FOR_ASTRA), ("gpt-6.3-astra", FOR_ASTRA_6_3), ("gpt-7-astra-x", FOR_ASTRA_6_3), ("gpt-6-10-astra", FOR_ASTRA_6_3), ("gpt-astra-latest", FOR_ASTRA_6_3), ("gpt-astra", FOR_ASTRA), ("glm-5", "")] { assert gpt_words(id) == text }
+    assert told_as("k3", "kimi-pro", []).contains(FOR_KIMI) && !told_as("kimiko", "other", []).contains(FOR_KIMI) && told_as("kimi-k3", "", []).contains(FOR_KIMI)
+    assert !told_as("x", "", ["read"]).contains("{tools}")
+}

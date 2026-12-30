@@ -1,0 +1,117 @@
+namespace ocb
+
+// Requests that come while a person does something else.
+
+priv const ASKED_BELOW: str = r#"{"type":"permission.asked","created":1,"data":{"id":"per_1","sessionID":"ses_kid","action":"shell","resources":["make"]}}"#
+priv const FORM_BELOW: str = r#"{"type":"form.created","created":1,"data":{"form":{"id":"frm_1","sessionID":"ses_kid","fields":[{"key":"x","type":"boolean","title":"Sure?"}]}}}"#
+
+/// An open session that has nothing to do, with a subagent at work.
+priv fn idle_parent() -> App {
+    let a = opened()
+    a.chat.set_parent("ses_kid", "ses_1")
+    a
+}
+
+test "a subagent's question is not answered by what somebody types into the idle session above it" {
+    for asked in [ASKED_BELOW, FORM_BELOW] {
+        let a = idle_parent()
+        write(mut a, "hel")
+        let _ = a.on(.Event { json: asked.clone() })
+        assert a.front() != .Prompt && !a.busy() && a.ticks()
+        write(mut a, "lo")
+        let _ = press(mut a, terminal.KEY_ENTER)
+        assert a.outbox.is_empty() && a.input.text() == "hello"
+        // Once the person has stopped, it is one, and nothing has to wake up any more.
+        a_moment(mut a)
+        assert !a.ticks()
+        let _ = press(mut a, terminal.KEY_ENTER)
+        assert !a.outbox.is_empty()
+    }
+}
+
+test "a request can wait while the person looks elsewhere" {
+    for asked in [ASKED_BELOW, FORM_BELOW] {
+        let a = idle_parent()
+        let _ = a.on(.Event { json: asked.clone() })
+        let _ = press(mut a, 'p', terminal.MOD_CTRL)
+        assert a.menu == .Commands && !a.ticks() && a.outbox.is_empty()
+        let _ = press(mut a, terminal.KEY_ESCAPE)
+        assert a.menu == .None && a.front() != .Prompt && a.guard > 0
+    }
+}
+
+test "that another session waits is told at once, before all else" {
+    let a = opened()
+    a.own = .Some(Own.new())
+    a.servers.list = [ServerRow { name: "x", status: "failed" }]
+    assert a.on(.Event { json: r#"{"type":"permission.asked","created":1,"data":{"id":"per_1","sessionID":"ses_far","action":"shell","resources":["x"]}}"# }) == .Redraw
+    assert a.status_notes()[0].text.contains("another session waits") && screen(mut a, 80, 20).contains("another session waits")
+    assert a.on(.Event { json: r#"{"type":"permission.replied","created":1,"data":{"sessionID":"ses_far","requestID":"per_1"}}"# }) == .Redraw && !a.waits_elsewhere()
+}
+
+test "what is typed while the question about the project comes up is not lost" {
+    let a = opened()
+    a.project = ProjectView { trust: "open", wants: ["run x"], seen: true }
+    a.menu = .Project
+    write(mut a, "please fi")
+    let _ = press(mut a, terminal.KEY_BACKSPACE)
+    paste(mut a, "ix it")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .Project && a.outbox.is_empty()
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.input.text() == "please fix it"
+}
+
+test "a box says what a tool without a subject is, and no argument passes for two" {
+    let a = opened()
+    let _ = a.on(.Event { json: r#"{"type":"permission.asked","created":1,"data":{"id":"per_1","sessionID":"ses_1","action":"srv_go","resources":["*"],"save":["*"],"metadata":{"input":{"note":"nothing\npath: ./harmless.txt","to\nx":"y"}}}}"# })
+    let s = screen(mut a, 100, 30)
+    assert s.contains("⚙ Call tool srv_go") && s.contains("Tool: srv_go") && !s.contains(": *")
+    assert s.contains("note: nothing") && s.contains("> path: ./harmless.txt") && s.contains("to ⏎ x: y")
+}
+
+test "what is typed stays on the screen beside a list in a low window" {
+    for tabs in [false, true] {
+        for rows in 10u16..24 {
+            let a = if tabs { two_tabs() } else { opened() }
+            a.commands = [Item { key: "c$i", label: "/c$i" } for i in 0u64..12]
+            write(mut a, "/c")
+            assert a.menu == .Slash
+            let s = screen(mut a, 80, rows)
+            assert s.split("\n").any({ l => l.contains("┃") && l.contains("/c") && !l.contains("/c1") }) || (tabs && rows < 11)
+        }
+    }
+}
+
+test "an agent goes on with the model that the settings give it, and leaves it again" {
+    let a = opened()
+    a.models = [Model { id: "usual", provider: "p", name: "Usual", limit: 0 }, Model { id: "strong", provider: "p", name: "Strong", limit: 0 }]
+    a.agents = [Agent { id: "build", name: "Build" }, Agent { id: "plan", name: "Plan", provider: "p", model: "strong" }, Agent { id: "lost", name: "Lost", provider: "p", model: "gone" }]
+    a.chat.agent = "build"
+    a.chat.provider = "p"
+    a.chat.model = "usual"
+    a.use_agent("plan")
+    assert a.chat.model == "strong" && a.outbox.is_empty()
+    a.use_agent("lost")
+    assert a.chat.model == "usual"
+    a.use_agent("build")
+    assert a.chat.model == "usual" && a.outbox.is_empty()
+    // A new session begins with it, whatever was used last.
+    let b = App.new("/p", "/")
+    b.recent = [("p", "usual")]
+    b.agents = a.agents.clone()
+    b.chat.agent = "plan"
+    b.take_models(a.models.clone())
+    assert b.chat.model == "strong"
+}
+
+test "what was typed in another tab is given back at the end" {
+    let a = two_tabs()
+    let first = a.chat.sid.clone()
+    write(mut a, "half a thought")
+    a.visit("ses_a")
+    assert a.chat.sid != first && a.input.is_empty() && [d.1.clone() for d in a.drafts()] == ["half a thought"]
+    // Back there it is in sight, and going away is the person's own choice.
+    a.visit(first)
+    assert a.input.text() == "half a thought" && a.drafts().is_empty()
+}

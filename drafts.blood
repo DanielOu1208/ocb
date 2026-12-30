@@ -1,0 +1,348 @@
+namespace ocb
+
+// Prompts that are not in the box: those from before, which Up brings back, and those that were put away. Both
+// are files in ocb's data folder with a line for each, in the form that OpenCode has for a prompt (`PromptInfo`),
+// so a restart still has them, and other windows see them too.
+
+/// A prompt with all that goes with it.
+@derive(Eq, Show)
+pub struct Draft {
+    pub text: str = ""
+    pub chips: Vec<Chip> = []
+    /// Whether it is a command for the shell.
+    pub shell: bool = false
+}
+
+/// The prompt as it is sent: pasted texts stand where their chips were, and nothing blank is around it.
+fn Draft.whole(d: Draft) -> Draft {
+    let out = std.bytes.Bytes.with_capacity(d.text.len())
+    let (chips, at): (Vec<Chip>, u64) = ([], 0)
+    let order = [i for i in 0..d.chips.len()]
+    order.sort_by { x, y => d.chips[x].at.cmp(d.chips[y].at) }
+    for i in order {
+        let m = d.chips[i]
+        if m.at < at || m.end() > d.text.len() { continue }
+        out.push_str(d.text[at..m.at])
+        if m.what is .Text { text } { out.push_str(text) } else {
+            chips.push(Chip { at: out.len(), ..m.clone() })
+            out.push_str(m.text)
+        }
+        at = m.end()
+    }
+    out.push_str(d.text[at..])
+    let text = out.into_str_lossy()
+    let lead = text.len() - text.trim_start().len()
+    for m in mut chips { m.at -= std.num.min(lead, m.at) }
+    Draft { text: text.trim().clone(), chips, shell: d.shell }
+}
+
+/// Two prompts as one, with an empty line between them.
+fn joined(one: Draft, two: Draft) -> Draft {
+    if one.text.trim().is_empty() { return two.clone() }
+    if two.text.trim().is_empty() { return one.clone() }
+    let by = one.text.len() + 2
+    let chips = one.chips.clone()
+    for m in two.chips { chips.push(Chip { at: m.at + by, ..m.clone() }) }
+    Draft { text: "${one.text}\n\n${two.text}", chips, shell: false }
+}
+
+/// What is in the box now.
+fn App.draft_now(a: App) -> Draft { Draft { text: a.input.text(), chips: a.mentions.chips.list.clone(), shell: a.compose.shell } }
+
+/// Puts a prompt into the box, in the place of what is there.
+fn App.set_draft(mut a: App, move d: Draft) {
+    let Draft { text, chips, shell } = move d
+    if a.menu.is_inline() { a.menu = .None }
+    a.mentions.chips.gone.clear()
+    a.mentions.chips.list = move chips
+    a.compose.typed_in = a.chat.sid.clone()
+    a.forget_looks()
+    a.box_text(move text)
+    a.compose.shell = shell
+}
+
+// --- As OpenCode writes them ---
+
+/// How far a text goes as OpenCode counts places in its box: by columns, with one for a line end and two for a tab.
+priv fn columns_of(text: str) -> u64 {
+    let (n, at) = (0u64, 0u64)
+    while at < text.len() {
+        let to = std.text.next_grapheme(text, at)
+        n += match text.byte(at) { '\n' => 1, '\t' => 2, _ => ui.tokens.cluster_width_with(text, at, to, .Unicode) }
+        at = to
+    }
+    n
+}
+
+/// Where words stand in a text: at the place that OpenCode noted, or else where they come first from `from` on.
+priv fn place_of(text: str, words: str, cells: u64, from: u64) -> Option<u64> {
+    if words.is_empty() { return .None }
+    let (n, at) = (0u64, 0u64)
+    while at < text.len() && n < cells {
+        let to = std.text.next_grapheme(text, at)
+        n += match text.byte(at) { '\n' => 1, '\t' => 2, _ => ui.tokens.cluster_width_with(text, at, to, .Unicode) }
+        at = to
+    }
+    if at < from || !text[at..].starts_with(words) { at = text.find_from(words, from) ?? return .None }
+    .Some(at)
+}
+
+pub fn draft_json(d: Draft) -> str {
+    let (files, agents, skills, pasted): (Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [])
+    for m in d.chips {
+        let start = columns_of(d.text[..m.at])
+        let place = "{\"start\":$start,\"end\":${start + columns_of(m.text)},\"text\":${quote(m.text)}}"
+        match m.what {
+            .File { uri, name } => files.push("{\"uri\":${quote(uri)},\"name\":${quote(name)},\"mention\":$place}"),
+            .Pasted { hash, mime, name, path } => files.push("{\"uri\":\"media:$hash\",\"mime\":${quote(mime)},\"name\":${quote(name)}${if path.is_empty() { "" } else { ",\"path\":${quote(path)}" }},\"mention\":$place}"),
+            .Agent { name } => agents.push("{\"name\":${quote(name)},\"mention\":$place}"),
+            .Skill { id } => skills.push("{\"id\":${quote(id)},\"mention\":$place}"),
+            .Text { text } => pasted.push("{\"text\":${quote(text)},\"source\":$place}"),
+        }
+    }
+    "{\"text\":${quote(d.text)},\"files\":[${std.text.join(files, ",")}],\"agents\":[${std.text.join(agents, ",")}],\"skills\":[${std.text.join(skills, ",")}],\"pasted\":[${std.text.join(pasted, ",")}],\"mode\":\"${if d.shell { "shell" } else { "normal" }}\"}"
+}
+
+/// Reads one of them. `None` when it is none.
+pub fn draft_of(v: std.json.Value) -> Option<Draft> {
+    let text = v.get_view("text")?.as_str()?
+    if !(v.get_view("pasted")?.is_array()) { return .None }
+    let chips: Vec<Chip> = []
+    for name in ["files", "agents", "skills", "pasted"] {
+        let .Some(list) = v.get_view(name) else { continue }
+        let from: u64 = 0
+        for i in 0..(if list.is_array() { list.len() } else { 0 }) {
+            let .Some(x) = list.at_view(i) else { continue }
+            let .Some(place) = x.get_view(if name == "pasted" { "source" } else { "mention" }) else { continue }
+            let words = text_at(place, "text")
+            let uri = text_at(x, "uri")
+            let what: Thing = match name {
+                "agents" => .Agent { name: text_at(x, "name") },
+                "skills" => .Skill { id: text_at(x, "id") },
+                "pasted" => .Text { text: text_at(x, "text") },
+                _ => if uri.starts_with("media:") { .Pasted { hash: uri[6..].clone(), mime: text_at(x, "mime"), name: text_at(x, "name"), path: text_at(x, "path") } }
+                    else if uri.starts_with("file:") { .File { uri, name: text_at(x, "name") } } else { continue },
+            }
+            let .Some(at) = place_of(text, words, num_at(place, "start"), from) else { continue }
+            from = at + words.len()
+            if !chips.any({ m => m.at < from && at < m.end() }) { chips.push(Chip { at, text: words, what }) }
+        }
+    }
+    chips.sort_by { x, y => x.at.cmp(y.at) }
+    .Some(Draft { text, chips, shell: text_at(v, "mode") == "shell" })
+}
+
+// --- Prompts from before ---
+
+/// As many as OpenCode keeps, of each kind.
+const MOST_KEPT: u64 = 50
+/// From this many letters on a prompt that is cleared can be brought back.
+priv const WORTH_KEEPING: u64 = 20
+
+/// Notes a prompt that was sent or cleared, for Up.
+fn App.remember(mut a: App, d: Draft) {
+    a.compose.back = 0
+    a.compose.begun = .None
+    if d.text.trim().is_empty() || (a.compose.past.len() > 0 && a.compose.past[a.compose.past.len() - 1] == d) { return }
+    let size = d.text.len()
+    for m in d.chips { if m.what is .Text { text } { size += text.len() } }
+    if size > MAX_PAST { return }
+    a.compose.past.push(d.clone())
+    if a.compose.past.len() > MOST_KEPT { let _ = std.Vec.remove(mut a.compose.past, 0) ?? return }
+    a.compose.chores.push(.Remember { draft: d.clone() })
+}
+
+/// Empties the box. A longer prompt can be brought back with Up, and undo knows it, too.
+fn App.clear_prompt(mut a: App) {
+    let d = a.draft_now()
+    if utf16_len(d.text.trim()) >= WORTH_KEEPING || !d.chips.is_empty() { a.remember(d) }
+    a.compose.back = 0
+    a.compose.begun = .None
+    a.forget_looks()
+    a.compose.marked = .None
+    if d.text.len() > BULK { let shell = a.compose.shell; a.fill_input(""); a.compose.shell = shell } else if a.input.replace_range(0, d.text.len(), "") { a.after_edit() }
+}
+
+/// Whether Up or Down has another prompt to go to. One that was brought back and changed stays.
+fn App.can_recall(a: App, back: bool) -> bool {
+    let c = a.compose
+    if c.back == 0 { return back && (!c.past.is_empty() || !c.past_read) }
+    let n = c.past.len()
+    if c.back > n || (back && c.back == n) { return false }
+    a.input.is_empty() || a.input.text() == c.past[n - c.back].text
+}
+
+/// Goes to the prompt before the one in the box, or to the one after it, and at last to what was being typed.
+fn App.recall(mut a: App, back: bool) {
+    if back && a.compose.back == 0 && !a.compose.past_read && !a.mentions.data.is_empty() { a.compose.chores.push(.Recall); return }
+    if !a.can_recall(back) || (back && a.compose.past.is_empty()) { return }
+    if a.compose.back == 0 { a.compose.begun = .Some(a.draft_now()) }
+    a.compose.back = if back { a.compose.back + 1 } else { a.compose.back - 1 }
+    let n = a.compose.past.len()
+    let d = if a.compose.back == 0 { std.mem.replace(mut a.compose.begun, .None) ?? Draft {} } else { a.compose.past[n - a.compose.back].clone() }
+    a.set_draft(move d)
+    if back { go_to(mut a.input, 0) }
+}
+
+// --- The files ---
+
+priv fn past_file(data: str) -> str { "$data/prompt-history.jsonl" }
+priv fn stash_file(data: str) -> str { "$data/prompt-stash.jsonl" }
+/// Pictures that a prompt in one of the two files names.
+priv fn media_dir(data: str) -> str { "$data/prompt-media" }
+
+/// Where the pictures of a prompt are kept: as long as this program runs, or as long as one of the files names them.
+@derive(Copy, Eq)
+priv enum Shelf { Pasted, Media }
+
+priv fn Shelf.dir(s: Shelf, data: str) -> str needs { std.sys.Process } { if s == .Pasted { engine.pasted_dir(data) } else { media_dir(data) } }
+
+/// More than this is not read. Two pastes of the largest size are far below it.
+priv const MOST_READ: u64 = 1_000_000_000
+/// How long to wait for another window that writes the same file.
+priv const LOCK_MS: i64 = 500
+
+priv fn lines_in(path: str) -> Vec<str> needs { std.sys.Fs } { read_lines(path) ?? [] }
+
+/// The same, or why the file cannot be read. One that is not there yet has no lines.
+priv fn read_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return [] }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MOST_READ)?
+    [l.clone() for l in std.text.from_utf8_lossy(bytes.view_of()).split("\n") if !l.is_empty()]
+}
+
+/// Changes one of the two files while no other window does. `change` gets its lines, and at most the last 50 of
+/// them stay. Returns what went wrong.
+priv fn change_lines(path: str, change: (mut Vec<str>) -> ()) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let dir = std.path.parent(path) ?? ""
+    if engine.make_private_dir(dir) is .Err(e) { return .Some(engine.io_text(e)) }
+    let done: Result<(), std.sys.IoError> = try {
+        let lock = std.sys.Fs.lock_path_within(path, std.time.millis(LOCK_MS))?
+        defer std.sys.Fs.Lock.release(move lock)
+        // What cannot be read is not replaced.
+        let lines = read_lines(path)?
+        let old = lines.clone()
+        change(mut lines)
+        if lines.len() > MOST_KEPT { lines = lines.slice(lines.len() - MOST_KEPT, lines.len()) }
+        if lines != old { engine.write_private(path, std.bytes.of_str(std.text.join(["$l\n" for l in lines], "")))? }
+    }
+    if done is .Err(e) { .Some(engine.io_text(e)) } else { .None }
+}
+
+/// Keeps the pictures of a prompt for when it comes back, after a restart too.
+priv fn keep_media(d: Draft, data: str) needs { std.sys.Fs, std.sys.Process } {
+    for m in d.chips { if m.what is .Pasted { hash, .. } { let _ = link_media(hash, data, .Media) } }
+}
+
+/// Has the pictures of a message that comes back outlive it.
+fn keep_for_box(d: Draft, data: str) needs { std.sys.Fs, std.sys.Process } {
+    for m in d.chips { if m.what is .Pasted { hash, .. } { let _ = link_media(hash, data, .Pasted) } }
+}
+
+/// Has the pictures of a prompt that came back where the engine looks for what was pasted. One that is gone
+/// leaves its chip as words.
+priv fn bring_media(mut d: Draft, data: str) needs { std.sys.Fs, std.sys.Process } {
+    d.chips.retain { m => if m.what is .Pasted { hash, .. } { link_media(hash, data, .Pasted) } else { true } }
+}
+
+/// Has a picture on a shelf, from the other one or from the files of sessions. False when it is nowhere.
+priv fn link_media(hash: str, data: str, shelf: Shelf) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let to = shelf.dir(data)
+    if engine.blob_path(to, hash).is_some() { return true }
+    let other: Shelf = if shelf == .Pasted { .Media } else { .Pasted }
+    let there = engine.blob_path(other.dir(data), hash) ?? engine.blob_path(data, hash) ?? return false
+    let bytes = std.sys.Fs.read_regular_bounded(there, engine.ATTACHED_MAX) ?? return false
+    (try engine.keep_blob(to, bytes.view_of())).is_ok()
+}
+
+/// Removes pictures that neither file names any more, unless they are from today: another window may have just
+/// put one there.
+priv fn drop_media(data: str, now: u64) needs { std.sys.Fs } {
+    let dir = "${media_dir(data)}/files"
+    let there = std.sys.Fs.list(dir) ?? return
+    if there.is_empty() { return }
+    // Without knowing what they name nothing goes.
+    let (past, stash) = (read_lines(past_file(data)) ?? return, read_lines(stash_file(data)) ?? return)
+    let named = std.text.join([std.text.join(past, "\n"), std.text.join(stash, "\n")], "\n")
+    for e in there {
+        let st = std.sys.Fs.stat("$dir/${e.name}") ?? continue
+        if !named.contains(e.name) && now > (st.modified.ns / 1_000_000).to_u64() + 86_400_000 { std.sys.Fs.remove("$dir/${e.name}") ?? () }
+    }
+}
+
+/// Reads the prompts from before. What was sent since the start is among them.
+fn App.read_past(mut a: App) needs { std.sys.Fs } {
+    if a.compose.past_read || a.mentions.data.is_empty() { return }
+    a.compose.past_read = true
+    let there: Vec<Draft> = []
+    for l in lines_in(past_file(a.mentions.data)) { let v = std.json.Value.parse(l) ?? continue; if draft_of(v) is .Some(d) { there.push(d.clone()) } }
+    // Those of a window that cannot write are only here.
+    let own = std.mem.take(mut a.compose.past)
+    if !own.is_empty() && (there.is_empty() || there[there.len() - 1] != own[own.len() - 1]) { there.append_move(own) }
+    if there.len() > MOST_KEPT { there = there.slice(there.len() - MOST_KEPT, there.len()) }
+    a.compose.past = there
+}
+
+/// Saves a prompt for Up. Only a convenience, so nobody needs to hear when it cannot be saved.
+fn App.save_past(a: App, d: Draft) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let data = a.mentions.data
+    if data.is_empty() { return }
+    keep_media(d, data)
+    let line = draft_json(d)
+    let full = false
+    let _ = change_lines(past_file(data)) { mut lines =>
+        full = lines.len() >= MOST_KEPT
+        if lines.is_empty() || lines[lines.len() - 1] != line { lines.push(line.clone()) }
+    }
+    if full { drop_media(data, a.compose.now) }
+}
+
+// --- Prompts that were put away ---
+
+/// A prompt that was put away, and when, in milliseconds.
+@derive(Eq, Show)
+pub struct Stashed { pub draft: Draft, pub at: u64 }
+
+priv fn stashed_of(line: str) -> Option<Stashed> {
+    let v = std.json.Value.parse(line) ?? return .None
+    let at = v.get_view("timestamp")?.as_f64()?
+    .Some(Stashed { draft: draft_of(v.get_view("prompt")?)?, at: at.to_u64() })
+}
+
+fn App.read_stash(mut a: App) needs { std.sys.Fs } {
+    if a.mentions.data.is_empty() { return }
+    a.compose.stash = []
+    for l in lines_in(stash_file(a.mentions.data)) { if stashed_of(l) is .Some(s) { a.compose.stash.push(s.clone()) } }
+}
+
+/// Puts a prompt away. The box is only emptied once it is safe.
+fn App.stash_away(mut a: App, d: Draft) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let data = a.mentions.data.clone()
+    keep_media(d, data)
+    let line = "{\"prompt\":${draft_json(d)},\"timestamp\":${a.compose.now}}"
+    if change_lines(stash_file(data), { mut lines => lines.push(line.clone()) }) is .Some(why) { a.tell(.Error, "This cannot be put away: ${tidy(why)}"); return }
+    if a.draft_now() == d { a.fill_input("") }
+    a.compose.back = 0
+    a.read_stash()
+}
+
+/// Takes one of those out: the one given, or the last one. Another window may have been faster.
+fn App.stash_take(mut a: App, which: Option<Stashed>) -> Option<Draft> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let data = a.mentions.data.clone()
+    let got: Option<Stashed> = .None
+    let failed = change_lines(stash_file(data)) { mut lines =>
+        let i = lines.len()
+        while i > 0 && got.is_none() {
+            i -= 1
+            let .Some(s) = stashed_of(lines[i]) else { continue }
+            if which is .Some(w) && w != s { continue }
+            got = .Some(s.clone())
+            let _ = std.Vec.remove(mut lines, i) ?? ""
+        }
+    }
+    if failed is .Some(why) { a.tell(.Error, tidy(why)); return .None }
+    a.read_stash()
+    let d = (got?).draft.clone()
+    bring_media(mut d, data)
+    .Some(d)
+}

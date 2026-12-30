@@ -1,0 +1,191 @@
+namespace ocb
+
+/// The lists of 2.6.6 as they were recorded.
+priv fn recorded() -> std.json.Value needs { std.sys.Fs } { std.json.Value.parse(std.sys.Fs.read_text("testdata/menus.json") ?? "") ?? std.json.Value.Null }
+
+test "Ctrl+P has the commands in OpenCode's order, with their groups and keys" {
+    provide { std.sys.Host } {
+        let v = recorded()
+        let wrong: Vec<str> = []
+        for (name, sid) in [("home", ""), ("session", "ses_1")] {
+            let a = opened()
+            a.chat.sid = sid.clone()
+            // Whether they are ready or not.
+            let (first, all): (Vec<Item>, Vec<Item>) = ([], [])
+            for i in a.commands_in_order() {
+                let c = COMMANDS[i]
+                let item = Item { key: c.id.clone(), label: c.title.clone(), group: c.group.clone(), end: std.text.join(a.keys.shown(c.id), ", ") }
+                if c.listed && a.is_first(c.id) && (c.id != "provider.connect") { first.push(Item { group: "Suggested", ..item.clone() }) }
+                if c.listed { all.push(item) }
+            }
+            if sid.is_empty() { first.retain { i => i.key != "session.list" } }
+            first.append_move(in_groups(all))
+            let ours: Vec<(str, str)> = []
+            for r in list_rows(first, true) {
+                match r { .Heading { of } => ours.push((first[of].group.clone(), "")), .Entry { at } => ours.push((first[at].label.clone(), first[at].end.clone())), .Gap => {} }
+            }
+            let list = v.get(name)?
+            let at: u64 = 0
+            // What ocb does not have, by decision, and what is called by the state it is in.
+            let without: Vec<str> = ["Show release highlights", "Update OpenCode", "Pair device", "Restart service", "Toggle console", "Show terminal pane", "Select terminal", "New terminal", "Verbosity: Low", "Hide sidebar"]
+            for k in 0..list.len() {
+                let row = list.at(k)?
+                let label = row.at(0)?.as_str() ?? ""
+                if without.contains(label) { continue }
+                let i = at
+                while i < ours.len() && !label.starts_with(ours[i].0) { i += 1 }
+                if i == ours.len() { wrong.push("$name: $label"); continue }
+                if row.len() > 1 && i < ours.len() { assert ours[i].1 == (row.at(1)?.as_str() ?? "") }
+                at = i + 1
+            }
+        }
+        assert std.text.join(wrong, ", ") == ""
+    }
+}
+
+test "the slash menu is in OpenCode's order, and finds what it finds" {
+    provide { std.sys.Host } {
+        let v = recorded()
+        let list = v.get("slash_session")?
+        let all: Vec<Item> = []
+        for i in 0..list.len() {
+            let (label, note) = (list.at(i)?.at(0)?.as_str() ?? "", list.at(i)?.at(1)?.as_str() ?? "")
+            let key = label[1..].clone(); let search = if slash_command(key) is .Some(k) { COMMANDS[k].aliases.clone() } else { "" }; all.push(Item { key, label, note, search })
+        }
+        let sorted = all.clone()
+        sorted.sort_by { x, y => name_order(x.label, y.label) }
+        assert sorted == all
+        let home = texts_at(v, "slash_home")
+        assert [i.label.clone() for i in fit_slash([i.clone() for i in all if home.contains(i.label)], "/se")] == texts_at(v, "slash_se")
+        // Every one of ocb's that OpenCode has says the same.
+        let a = opened()
+        for i in all { if slash_command(i.key) is .Some(k) { assert COMMANDS[k].title == i.note || i.key == "btw" } }
+        write(mut a, "/")
+        let ours = [i.label.clone() for i in a.items]
+        assert ours == { let s = ours.clone(); s.sort_by { x, y => name_order(x, y) }; s } && ours.contains("/exit") && !ours.contains("/quit")
+    }
+}
+
+test "what is typed in Ctrl+P finds commands in OpenCode's order, and a session by its ID" {
+    provide { std.sys.Host } {
+        let a = opened()
+        a.chat.sid = ""
+        let all: Vec<Item> = []
+        // The recording is from the home screen, and shows the beginning of the list.
+        let home = recorded().get("home")?
+        let there: Vec<str> = [home.at(k)?.at(0)?.as_str() ?? "" for k in 0..home.len()]
+        for i in a.commands_in_order() { let c = COMMANDS[i]; if c.listed && there.any({ t => t.starts_with(c.title) }) { all.push(Item { key: c.id.clone(), label: c.title.clone(), group: c.group.clone(), search: "${c.id} ${about_command(c.id)}".trim().clone() }) } }
+        assert std.text.join([i.label.clone() for i in fit_list(all, "ses", true, LEAST_FIT)], ", ").starts_with(std.text.join(texts_at(recorded(), "typed_ses"), ", "))
+        a.show(.Commands)
+        write(mut a, "ses_other1")
+        assert a.outbox[a.outbox.len() - 1].path == "/api/session/ses_other1"
+        let about = a.outbox[a.outbox.len() - 1].about.clone()
+        let _ = a.on(.Reply { tag: .Area, status: 200, about, body: r#"{"data":{"id":"ses_other1","title":"The other one","location":{"directory":"/p/shop"}}}"# })
+        assert a.items[0].label == "The other one" && a.items[0].end == "Session · shop"
+        let _ = press(mut a, terminal.KEY_ENTER)
+        assert a.chat.sid == "ses_other1" && a.menu == .None
+    }
+}
+
+test "the shell mode begins with an exclamation mark, and the ways out leave what is typed" {
+    let a = opened()
+    a.chat.sid = ""
+    write(mut a, "!")
+    let s = screen(mut a, 100, 30)
+    assert a.compose.shell && a.input.is_empty() && s.contains("Shell") && s.contains("Run a command…") && s.contains("esc exit shell mode") && !s.contains("ctrl+p")
+    // No list opens for a path or an address there.
+    write(mut a, "/bin/ls @x")
+    assert a.menu == .None && a.input.text() == "/bin/ls @x"
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert !a.compose.shell && a.input.text() == "/bin/ls @x"
+    let _ = press(mut a, 'c', terminal.MOD_CTRL)
+    for leave in [(terminal.KEY_BACKSPACE, 0u8), ('c', terminal.MOD_CTRL), (terminal.KEY_ESCAPE, 0)] {
+        write(mut a, "!")
+        write(mut a, "x")
+        let _ = press(mut a, terminal.KEY_BACKSPACE)
+        assert a.compose.shell && press(mut a, leave.0, leave.1) == .Redraw && !a.compose.shell && a.input.is_empty()
+    }
+    // Terminals that say more tell that Shift was held for it.
+    let _ = press(mut a, '!', terminal.MOD_SHIFT)
+    assert a.compose.shell && a.input.is_empty()
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    // Later in a prompt it is a letter like any other.
+    write(mut a, "a!")
+    assert !a.compose.shell && a.input.text() == "a!"
+}
+
+test "a shell command goes to the shell, and Up brings it back as one" {
+    let a = opened()
+    write(mut a, "!ls -la")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.outbox[a.outbox.len() - 1].path == "/api/session/ses_1/shell" && a.outbox[a.outbox.len() - 1].body == "{\"command\":\"ls -la\"}" && !a.compose.shell
+    let _ = press(mut a, terminal.KEY_UP)
+    assert a.compose.shell && a.input.text() == "ls -la"
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    // Refused, it is back as what it was.
+    let _ = press(mut a, 'c', terminal.MOD_CTRL)
+    let _ = a.on(.Reply { tag: .Sent, status: 500, body: "{\"message\":\"no shell\"}", about: "ls -la" })
+    assert a.compose.shell && a.input.text() == "ls -la" && a.told_last() == "no shell"
+    // The first thing in a new session can be one, too.
+    let b = opened()
+    b.new_session()
+    b.outbox.clear()
+    write(mut b, "!pwd")
+    let _ = press(mut b, terminal.KEY_ENTER)
+    let _ = b.on(.Reply { tag: .Created, status: 200, body: "{\"data\":{\"id\":\"ses_9\"}}" })
+    assert b.outbox.any({ r => r.path == "/api/session/ses_9/shell" && r.body == "{\"command\":\"pwd\"}" }) && !b.busy()
+}
+
+test "exit, quit and :q quit, and the first Escape is forgotten" {
+    for word in ["exit", "quit", ":q", " exit "] {
+        let a = opened()
+        write(mut a, word)
+        assert press(mut a, terminal.KEY_ENTER) == .Quit
+    }
+    provide { std.sys.Host } {
+        let a = opened()
+        a.chat.running = true
+        let _ = press(mut a, terminal.KEY_ESCAPE)
+        a.compose_tend()
+        assert a.armed && a.alarms.list.any({ x => x.0 == .Escape })
+        for x in mut a.alarms.list { x.1 = 1 }
+        let _ = a.on(.Rang)
+        assert !a.armed
+        let _ = press(mut a, terminal.KEY_ESCAPE)
+        assert a.armed && a.outbox.is_empty()
+    }
+}
+
+test "a slash menu gives way to what is typed on, and Ctrl+C takes the name with it" {
+    let a = opened()
+    write(mut a, "hello")
+    let _ = press(mut a, 'a', terminal.MOD_CTRL)
+    write(mut a, "/")
+    assert a.menu == .Slash && a.input.text() == "/hello"
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.menu == .None && a.input.text() == "/hello"
+    write(mut a, "comp")
+    assert a.menu == .Slash && a.items[0].key == "session.compact"
+    // What stood behind it stays.
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .None && a.input.text() == "hello"
+    let _ = press(mut a, 'c', terminal.MOD_CTRL)
+    write(mut a, "/nosuch")
+    assert screen(mut a, 80, 24).contains("No matching commands")
+    let _ = press(mut a, 'c', terminal.MOD_CTRL)
+    assert a.menu == .None && a.input.is_empty()
+    // A command that takes a text waits for it.
+    write(mut a, "/cd")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.input.text() == "/cd "
+}
+
+test "a second Enter and keys of a list do not go astray while a box opens" {
+    let a = opened()
+    // As fast as the terminal can send them.
+    feed(mut a, "/themes\rday", [])
+    assert a.menu == .Themes && a.filter.text() == "day" && a.input.is_empty()
+    let b = opened()
+    feed(mut b, "one\rtwo\rthree", [])
+    assert [r.about.clone() for r in b.outbox if r.tag == .Sent] == ["one", "two"] && b.input.text() == "three"
+}

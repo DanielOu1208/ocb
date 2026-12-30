@@ -1,0 +1,346 @@
+namespace ocb
+
+// The conversation as rows: what is laid out already, and what has to be laid out again.
+
+/// A user message and all that answers it, up to the next one.
+@derive(Copy)
+pub struct Turn {
+    /// Its first message, and the row after its last one.
+    pub at: u64
+    pub end: u64
+}
+
+/// Where someone who scrolled up is reading.
+pub struct Hold {
+    /// The message, by its ID because its number changes when earlier ones are read. Empty when the
+    /// screen shows the newest row and follows the chat.
+    pub id: str = ""
+    pub place: Place = Place { msg: 0, part: 0 }
+    /// Rows of the screen above it, and how many there were in all.
+    pub down: u64 = 0
+    pub room: u64 = 0
+    /// The row of the chat that shows it now.
+    pub at: u64 = 0
+}
+
+/// Rows already laid out, from top to bottom: the settled turns, the running one, the part being
+/// written at its end, and the prompts still waiting. A long chat has thousands of rows, so only the
+/// settled turns on screen keep theirs.
+pub struct Rows {
+    pub settled: Vec<Turn> = []
+    /// The message the settled turns end before.
+    pub settled_to: u64 = 0
+    pub settled_sid: str = ""
+    /// The rows of the settled turns `near_from..near_to`, and which row of the chat they start at.
+    pub near: Page
+    pub near_from: u64 = 0
+    pub near_to: u64 = 0
+    pub near_at: u64 = 0
+    pub tail: Page
+    /// Where laying out the tail can go on from.
+    pub mark: Mark = Mark { turn: 0, at: 0 }
+    /// The part being written, which the tail leaves out.
+    pub end: Flow
+    pub queue: Page
+    pub rev: u64 = std.u64.MAX
+    pub grown: u64 = 0
+    pub width: u64 = 0
+    pub opened: u64 = 0
+    /// Only scrolling changes what is held, so it survives any number of new sizes.
+    pub hold: Hold = Hold {}
+    /// How far `App.up` was when the screen was last drawn. Someone has scrolled when it differs.
+    pub up: u64 = 0
+    /// How many rows the screen had room for then.
+    pub room: u64 = std.u64.MAX
+    /// Whether the screen shows the very first row.
+    pub at_top: bool = false
+    /// Whether what is held was put there by a click: when that shows the newest row, the screen follows it again.
+    pub pinned: bool = false
+    /// Goes up whenever rows may have moved, and when the settled ones were counted anew.
+    pub stamp: u64 = 0
+    pub counted: u64 = 0
+    /// The title of the thought that is being written.
+    pub title: str = ""
+    /// Whether more than the part being written was laid out since this was unset.
+    pub anew: bool = true
+}
+
+pub fn Rows.new() -> Rows { Rows { near: Page.new(), tail: Page.new(), queue: Page.new(), end: Flow.new(answer_frame(1)) } }
+
+/// How the conversation is drawn, with the names of the models in it.
+fn App.look(a: App, width: u64) -> Look {
+    let names: Map<str, str> = Map.new()
+    for m in a.chat.messages {
+        if !m.model.is_empty() && !names.contains(m.model) { names.insert(m.model.clone(), a.model_name(m.model)) }
+    }
+    let o = a.options
+    Look {
+        width, open: a.open.clone(), names, own: a.own.is_some(), dir: a.work_dir(), home: a.home.clone(), costs: a.costs_of_kids(),
+        detail: match o.verbosity { "medium" => .Medium, "high" => .High, _ => .Low },
+        grouped: o.grouping != "none", folded: o.thinking != "show", source: o.markdown == "source", speed: o.tps,
+        split: is_split(o.diff_view, width), wrap: o.diff_wrap != "none",
+        shells: [s.id.clone() for s in a.turn.shells],
+        waits: [k.call.clone() for k in a.chat.asks if k.sid == a.chat.sid && !k.call.is_empty()],
+        now: a.chat.now_ms,
+    }
+}
+
+priv fn App.costs_of_kids(a: App) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    if a.choose.kids_of == a.chat.sid { for k in a.choose.each_kid { out.insert(k.0.clone(), k.1) } }
+    out
+}
+
+/// Whether changes stand side by side in so many columns.
+fn is_split(view: str, cols: u64) -> bool { view == "split" || (view != "unified" && cols > 120) }
+
+/// Everything besides the messages and the width that decides how rows look.
+fn App.look_number(a: App) -> u64 { a.opened + a.read.looks }
+
+/// How many rows the settled turns have.
+fn Rows.old(r: Rows) -> u64 { if r.settled.is_empty() { 0 } else { r.settled[r.settled.len() - 1].end } }
+
+pub fn Rows.len(r: Rows) -> u64 { r.old() + r.tail.len() + r.end.shown + r.queue.len() }
+
+/// Lays the conversation out again only where it changed. Returns how many rows it has.
+pub fn App.lay_out(mut a: App, width: u64) -> u64 {
+    a.notice_looks()
+    let same = a.rows.rev == a.chat.rev && a.rows.width == width && a.rows.opened == a.look_number() && a.rows.settled_sid == a.chat.sid && !a.new_title()
+    if !same { a.rows.anew = true; a.lay_out_messages(width) }
+    let longer = !same || a.rows.grown != a.chat.grown
+    if longer { a.rows.stamp += 1 }
+    if longer { a.lay_out_end() }
+    let after = a.rows.old() + a.rows.tail.len() + a.rows.end.shown > 0
+    if !same || a.rows.queue.after != after { a.lay_out_queue(after) }
+    if longer { a.find_hold() }
+    a.rows.len()
+}
+
+fn App.lay_out_messages(mut a: App, width: u64) {
+    let look = Look { hold: true, ..a.look(width) }
+    let stop = a.chat.shown_to()
+    // Rows before the last user message rarely change. One still waiting comes after the running reply.
+    let split: u64 = 0
+    for i in 0..stop { if a.chat.messages[i].role == .User { split = i } }
+    let kept = a.rows.settled_to
+    let redrawn = a.rows.width != width || a.rows.opened != a.look_number() || a.rows.settled_sid != a.chat.sid || a.rows.rev > a.chat.rev
+    // Without the user message they ended before, the settled turns run on into the next one.
+    let stale = redrawn || a.chat.touched < kept || split < kept || (kept > 0 && a.chat.messages[kept].role != .User)
+    if stale || split != kept { a.measure(if stale { 0 } else { kept }, split, look) }
+    if stale || split != kept || a.chat.touched <= a.rows.mark.at { a.rows.mark = Mark { turn: split, at: split } }
+    a.rows.tail.after = a.rows.old() > 0
+    a.rows.mark = transcript_from(a.chat, a.rows.mark, stop, look, mut a.rows.tail)
+    if stop == a.chat.queue_at() { put_compacting(a.chat, look, mut a.rows.tail); a.put_hint(width) }
+    a.rows.end = Flow.new(if a.chat.growing() is .Some((m, p)) && a.chat.messages[m].parts[p].kind == .Thought { thought_frame(width) } else { answer_frame(width) })
+    a.chat.touched = std.u64.MAX
+    a.rows.rev = a.chat.rev
+    a.rows.width = width
+    a.rows.opened = a.look_number()
+    a.rows.settled_sid = a.chat.sid.clone()
+}
+
+/// Lays out the part still being written, for which only the new text needs work.
+fn App.lay_out_end(mut a: App) {
+    a.rows.grown = a.chat.grown
+    // Most thoughts are only counted.
+    if !a.rows.tail.held { return }
+    let .Some((m, p)) = a.chat.growing() else { return }
+    let part = a.chat.messages[m].parts[p]
+    if a.options.markdown == "source" { a.rows.end.show_source(part.text) } else { a.rows.end.grow(part.text) }
+}
+
+/// Whether the thought that is being written has just got a title, which stands in a row that is laid out already.
+priv fn App.new_title(mut a: App) -> bool {
+    if a.options.verbosity == "low" && a.opened == 0 { return false }
+    let title = if a.chat.growing() is .Some((m, p)) && a.chat.messages[m].parts[p].kind == .Thought { title_of_thought(a.chat.messages[m].parts[p].text) } else { "" }
+    if title == a.rows.title { return false }
+    a.rows.title = title
+    true
+}
+
+/// Lays out the prompts still waiting, below everything else.
+fn App.lay_out_queue(mut a: App, after: bool) {
+    a.rows.queue.clear()
+    a.rows.queue.after = after
+    if a.chat.revert is .Some(r) { put_undone(a.chat, r, a.shown_keys("session.redo"), a.rows.width, mut a.rows.queue); return }
+    transcript(a.chat, a.chat.queue_at(), a.chat.messages.len(), a.look(a.rows.width), mut a.rows.queue)
+}
+
+/// Lays out the turns from message `from` up to `to`, one at a time, just to count their rows. Turns
+/// before `from` were counted already.
+fn App.measure(mut a: App, from: u64, to: u64, look: Look) {
+    if from == 0 { a.rows.settled.clear() }
+    a.rows.settled_to = to
+    a.rows.counted += 1
+    // The page to count on held the rows on screen.
+    a.rows.near_from = 0
+    a.rows.near_to = 0
+    let held = a.held_message()
+    let at = from
+    let end = a.rows.old()
+    for i in from + 1..to + 1 {
+        if i < to && a.chat.messages[i].role != .User { continue }
+        a.rows.near.clear()
+        a.rows.near.after = end > 0
+        transcript(a.chat, at, i, look, mut a.rows.near)
+        // The turn being read is laid out here anyway, so there is no need to do it again to find the place.
+        if held is .Some(m) && m >= at && m < i { a.hold_at(m, end, 0) }
+        end += a.rows.near.len()
+        a.rows.settled.push(Turn { at, end })
+        at = i
+    }
+}
+
+/// Counts the rows of the settled turn with message `m` again, when only what is open in it changed. The turns
+/// after it move along.
+fn App.count_turn(mut a: App, m: u64) {
+    let t: u64 = 0
+    while t + 1 < a.rows.settled.len() && a.rows.settled[t + 1].at <= m { t += 1 }
+    let from = if t == 0 { 0 } else { a.rows.settled[t - 1].end }
+    let stop = if t + 1 < a.rows.settled.len() { a.rows.settled[t + 1].at } else { a.rows.settled_to }
+    a.rows.near_from = 0
+    a.rows.near_to = 0
+    a.rows.near.clear()
+    a.rows.near.after = from > 0
+    transcript(a.chat, a.rows.settled[t].at, stop, a.look(a.rows.width), mut a.rows.near)
+    let (old, new) = (a.rows.settled[t].end, from + a.rows.near.len())
+    for i in t..a.rows.settled.len() { a.rows.settled[i].end = a.rows.settled[i].end + new - old }
+    a.rows.counted += 1
+    a.rows.stamp += 1
+    a.rows.anew = true
+}
+
+/// Makes sure the settled rows of `from..to` are there to draw.
+fn App.bring(mut a: App, from: u64, to: u64) {
+    let turns = a.rows.settled.len()
+    let first: u64 = 0
+    while first < turns && a.rows.settled[first].end <= from { first += 1 }
+    let last = first
+    while last < turns && (last == 0 || a.rows.settled[last - 1].end < to) { last += 1 }
+    if first == last || (first >= a.rows.near_from && last <= a.rows.near_to) { return }
+    let look = a.look(a.rows.width)
+    a.rows.near_at = if first == 0 { 0 } else { a.rows.settled[first - 1].end }
+    a.rows.near.clear()
+    a.rows.near.after = a.rows.near_at > 0
+    for k in first..last {
+        let stop = if k + 1 < turns { a.rows.settled[k + 1].at } else { a.rows.settled_to }
+        transcript(a.chat, a.rows.settled[k].at, stop, look, mut a.rows.near)
+        let want = a.rows.settled[k].end - a.rows.near_at
+        if a.rows.near.len() != want {
+            // The turn changed after it was counted, so the next frame counts again.
+            a.rows.rev = std.u64.MAX
+            while a.rows.near.len() < want { a.rows.near.blank(PLAIN) }
+            a.rows.near.truncate(want)
+        }
+    }
+    a.rows.near_from = first
+    a.rows.near_to = last
+}
+
+/// Where row `i` of the chat is: a page, counted from the top, and the row on it. Settled rows must
+/// have been brought in first.
+fn Rows.find(r: Rows, i: u64) -> (u8, u64) {
+    let tail = r.old()
+    let end = tail + r.tail.len()
+    let queue = end + r.end.shown
+    if i < tail { (0, i - r.near_at) } else if i < end { (1, i - tail) } else if i < queue { (2, i - end) } else { (3, i - queue) }
+}
+
+fn Rows.page(r: Rows, which: u8) -> view Page {
+    if which == 0 { r.near } else if which == 1 { r.tail } else if which == 2 { r.end.rows } else { r.queue }
+}
+
+/// What a click on row `i` opens, or nothing.
+fn Rows.key_at(r: Rows, i: u64) -> str { let (which, at) = r.find(i); r.page(which).key_at(at) }
+
+/// Link number `n` on row `i`.
+fn Rows.link_at(r: Rows, i: u64, n: u64) -> str { let (which, _) = r.find(i); r.page(which).link(n) }
+
+/// Unpacks row `i` of the chat into `l`.
+pub fn Rows.read(r: Rows, i: u64, mut l: Line) {
+    let (which, at) = r.find(i)
+    r.page(which).read(at, mut l)
+}
+
+/// How many rows from `i` on are only text on the page, with nothing to tint or click.
+fn Rows.plain(r: Rows, i: u64, end: u64) -> u64 {
+    let n = i
+    while n < end {
+        let (which, at) = r.find(n)
+        if !r.page(which).is_plain(at) { break }
+        n += 1
+    }
+    n - i
+}
+
+/// Whether something turns on row `i`.
+fn Rows.spins(r: Rows, i: u64) -> bool { let (which, at) = r.find(i); r.page(which).is_spinning(at) }
+
+/// The message being read by someone who scrolled up.
+fn App.held_message(a: App) -> Option<u64> { if a.rows.hold.id.is_empty() { .None } else { a.chat.find(a.rows.hold.id) } }
+
+/// Notes which row shows the place being read, now in message `m`. Page `which` starts at row `from`.
+fn App.hold_at(mut a: App, m: u64, from: u64, which: u8) {
+    let want = Place { msg: m, ..a.rows.hold.place }
+    // The part being written has a page of its own, that does not say what it shows.
+    let at = if which == 2 { a.rows.end.rows.row_from(0, a.rows.end.shown, want) } else { a.rows.page(which).row_of(want) }
+    a.rows.hold.at = from + at
+}
+
+/// Finds the place being read again. In the settled turns `measure` does so, whenever they changed.
+fn App.find_hold(mut a: App) {
+    if a.rows.hold.id.is_empty() { return }
+    let .Some(m) = a.held_message() else {
+        a.rows.hold.id = ""
+        return
+    }
+    if m < a.rows.settled_to { return }
+    let end = a.rows.old() + a.rows.tail.len()
+    if m >= a.chat.shown_to() { a.hold_at(m, end + a.rows.end.shown, 3); return }
+    if a.rows.tail.held && a.chat.growing() == .Some((m, a.rows.hold.place.part)) { a.hold_at(m, end, 2) } else { a.hold_at(m, a.rows.old(), 1) }
+}
+
+/// The first row to show of `total` when there is room for `room`: what was at the top stays there,
+/// and then comes what was scrolled since the last frame.
+fn App.top_row(mut a: App, total: u64, room: u64) -> u64 {
+    let most = total - std.num.min(room, total)
+    let below = std.num.min(a.rows.up, most)
+    if !a.rows.hold.id.is_empty() {
+        let h = a.rows.hold
+        let down = if room < h.room { std.num.min(h.down, room - 1) } else { h.down }
+        below = most - std.num.min(h.at - std.num.min(h.at, down), most)
+    }
+    let moved = a.up != a.rows.up
+    if a.up > a.rows.up { below += a.up - a.rows.up } else { below -= std.num.min(below, a.rows.up - a.up) }
+    a.up = if a.up == 0 && moved { 0 } else { std.num.min(below, most) }
+    a.rows.up = a.up
+    a.rows.room = room
+    if std.mem.replace(mut a.rows.pinned, false) && a.up == 0 { a.rows.hold.id = "" }
+    let from = most - a.up
+    if moved || a.rows.hold.id.is_empty() { a.take_hold(from, room, total) } else { a.bring(from, std.num.min(from + room, total)) }
+    from
+}
+
+/// Holds what stands at the top of a screen that starts at row `from`. A blank row, or one that is in
+/// no message, is held by the first one after it that is.
+fn App.take_hold(mut a: App, from: u64, room: u64, total: u64) {
+    a.rows.hold.id = ""
+    a.bring(from, std.num.min(from + room, total))
+    if a.up == 0 { return }
+    for i in from..total {
+        if i >= from + room { a.bring(from, i + 1) }
+        let (which, at) = a.rows.find(i)
+        if a.rows.page(which).solid(at) == 0 { continue }
+        let place = if which == 2 { a.growing_place(at) } else { a.rows.page(which).place(at) }
+        if place is .Some(p) {
+            a.rows.hold = Hold { id: a.chat.messages[p.msg].id.clone(), place: p, down: i - from, room, at: i }
+            return
+        }
+    }
+}
+
+/// What row `at` of the part being written shows.
+fn App.growing_place(a: App, at: u64) -> Option<Place> {
+    let .Some((m, p)) = a.chat.growing() else { return .None }
+    .Some(Place { msg: m, part: p, ..a.rows.end.rows.place_from(0, at) })
+}

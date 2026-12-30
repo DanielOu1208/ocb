@@ -1,0 +1,299 @@
+namespace ocb
+
+/// A session with files and agents to name, by itself or with an OpenCode server.
+priv fn naming(own: bool = true) -> App {
+    let a = opened()
+    if own { a.own = .Some(Own.new()) }
+    a.helpers = [Agent { id: "general", name: "general" }, Agent { id: "explore", name: "explore" }]
+    a.mentions.data = "/data dir"
+    a.ask_named()
+    for what in ["skills", "references"] { a.words_replied(what, true, "{\"data\":[]}", a.words.of.clone()) }
+    a.outbox.clear()
+    a
+}
+
+/// What the only question for files asks, as query. Answers it with these paths.
+priv fn finds(mut a: App, paths: [str], more: str = "") -> str {
+    let asked = ""
+    let about = "find "
+    for r in a.outbox { if r.tag == .Files { about = r.about.clone(); asked = r.path[(r.path.find("query=") ?? 0) + 6..r.path.find("&limit") ?? 0].clone() } }
+    a.outbox.clear()
+    let list = ["{\"path\":${quote(p)},\"type\":\"${if p.ends_with("/") { "directory" } else { "file" }}\"}" for p in paths]
+    let _ = a.on(.Reply { tag: .Files, status: 200, body: "{\"location\":{\"directory\":\"/p x\"},\"data\":[${std.text.join(list, ",")}]$more}", about })
+    asked
+}
+
+priv fn names_shown(a: App) -> str { std.text.join([i.label.clone() for i in a.items], "|") }
+
+/// Types a word, answers with these paths and picks the first.
+priv fn names(mut a: App, word: str, paths: [str]) {
+    write(mut a, word)
+    while !a.outbox.is_empty() { let _ = finds(mut a, paths) }
+    let _ = press(mut a, terminal.KEY_ENTER)
+}
+
+/// The body of the prompt that waits to be sent.
+priv fn body_of(a: App) -> std.json.Value {
+    for r in a.outbox { if r.tag == .Sent { return json_text(r.body) } }
+    .Null
+}
+
+priv fn mention_of(v: std.json.Value, list: str, i: u64) -> str {
+    let all = v.get(list) ?? return "none"
+    let f = all.at(i) ?? return "none"
+    let m = f.get("mention") ?? return "no mention"
+    "${text_at(f, "uri")} ${text_at(f, "name")} ${num_at(m, "start")}-${num_at(m, "end")} ${text_at(m, "text")}"
+}
+
+test "an @ opens a list of agents and files, and picking one makes one piece of it" {
+    let a = naming()
+    write(mut a, "me@home ")
+    assert a.menu == .None
+    write(mut a, "see @")
+    assert a.menu == .Files && names_shown(a) == "@general|@explore"
+    assert finds(mut a, ["a.txt", "src/"]) == "" && names_shown(a) == "@general|@explore|a.txt|src/"
+    assert screen(mut a, 100, 30).contains("@explore") && screen(mut a, 100, 30).contains("a.txt")
+    write(mut a, "a.")
+    assert names_shown(a) == "a.txt"
+    assert finds(mut a, ["a.txt"]) == "a" && finds(mut a, ["a.txt", "b/a.ts"]) == "a." && names_shown(a) == "a.txt|b/a.ts"
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .None && a.input.text() == "me@home see @b/a.ts "
+    assert a.mentions.chips.list == [Chip { at: 12, text: "@b/a.ts", what: .File { uri: "file:///p%20x/b/a.ts", name: "b/a.ts" } }]
+    write(mut a, "and @expl")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    a.outbox.clear()
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let v = body_of(a)
+    assert text_at(v, "text") == "me@home see @b/a.ts and @explore"
+    assert mention_of(v, "files", 0) == "file:///p%20x/b/a.ts b/a.ts 12-19 @b/a.ts" && v.get("files")?.len() == 1
+    assert mention_of(v, "agents", 0) == " explore 24-32 @explore" && v.get("agents")?.len() == 1
+    // The next prompt starts without them.
+    assert a.mentions.chips.list.is_empty() && a.input.is_empty()
+    write(mut a, "see @b/a.ts there")
+    a.outbox.clear()
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert body_of(a).get_view("files").is_none()
+}
+
+test "fast typing asks one question at a time, and the list says what it is waiting for" {
+    let a = naming()
+    a.helpers = []
+    write(mut a, "@abc")
+    assert a.outbox.len() == 1 && a.menu == .Files && names_shown(a) == "Searching…"
+    assert finds(mut a, [], ",\"scanning\":true") == "" && a.outbox.len() == 1 && names_shown(a) == "Searching…"
+    assert finds(mut a, [], ",\"scanning\":true") == "abc" && names_shown(a) == "Searching…" && a.outbox.is_empty()
+    // The engine has listed more.
+    let _ = a.on(.Event { json: "{\"type\":\"fs.indexed\",\"data\":{}}" })
+    assert finds(mut a, ["abc.txt"]) == "abc" && names_shown(a) == "abc.txt"
+    write(mut a, "d")
+    // Until the answer is here the old one does, as far as it fits. Enter waits when nothing does.
+    assert names_shown(a) == "Searching…"
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .Files && finds(mut a, []) == "abcd" && names_shown(a) == "No matching files, agents, or references"
+    write(mut a, "e")
+    a.outbox.clear()
+    let _ = a.on(.Reply { tag: .Files, status: 0, body: "{}", about: "find abcde" })
+    assert names_shown(a) == "Could not search files. Keep typing to try again." && a.told_last().is_empty()
+    // Nothing is picked from an empty list, and the next Enter sends.
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .None && a.input.text() == "@abcde"
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert text_at(body_of(a), "text") == "@abcde"
+    // Without the list there is nobody to tell.
+    let _ = a.on(.Event { json: "{\"type\":\"fs.indexed\",\"data\":{}}" })
+    assert sent(a, .Files) == ""
+}
+
+test "Escape and a blank close the list, and going back into the word opens it" {
+    let a = naming()
+    write(mut a, "@sr")
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.menu == .None && a.input.text() == "@sr"
+    write(mut a, "c")
+    assert a.menu == .Files
+    write(mut a, " ")
+    assert a.menu == .None
+    let _ = press(mut a, terminal.KEY_BACKSPACE)
+    assert a.menu == .Files
+    let _ = press(mut a, 'a', terminal.MOD_CTRL)
+    assert a.menu == .None
+    // A Japanese keyboard types wide blanks.
+    a.fill_input("")
+    write(mut a, "\u{898b}\u{3000}@a")
+    assert a.menu == .Files
+}
+
+test "lines are asked for behind a path, and a name can end like them" {
+    assert Lines { first: 7, last: 7 }.show() == "#7" && Lines { first: 7, last: 20 }.show() == "#7-20" && Lines { first: 7, last: 0 }.show() == "#7-"
+    for c in [("a.ts", "a.ts", ""), ("a.ts#", "a.ts", ""), ("a.ts#7", "a.ts", "#7"), ("a.ts#7-", "a.ts", "#7-"), ("a.ts#7-20", "a.ts", "#7-20"), ("a.ts#20-7", "a.ts", "#20-"), ("a#b", "a#b", ""), ("a#7x", "a#7x", ""), ("a#b#7", "a#b", "#7"), ("#7", "#7", ""), ("#", "#", ""), ("a#0", "a#0", "")] {
+        let (base, lines) = split_lines(c.0)
+        assert base == c.1 && (if lines is .Some(l) { l.show() } else { "" }) == c.2
+    }
+    let a = naming()
+    write(mut a, "@a.ts#7-20")
+    let _ = finds(mut a, [])
+    assert finds(mut a, ["a.ts", "a.ts.d/"]) == "a.ts" && names_shown(a) == "a.ts#7-20|a.ts.d/"
+    let _ = press(mut a, terminal.KEY_ENTER)
+    names(mut a, "@no#3", ["no#3", "no"])
+    a.outbox.clear()
+    let _ = press(mut a, terminal.KEY_ENTER)
+    let v = body_of(a)
+    assert mention_of(v, "files", 0) == "file:///p%20x/a.ts?start=7&end=20 a.ts#7-20 0-10 @a.ts#7-20"
+    assert mention_of(v, "files", 1) == "file:///p%20x/no%233 no#3 11-16 @no#3"
+}
+
+test "Tab goes into a folder, and Enter takes all of it" {
+    let a = naming()
+    write(mut a, "@sr")
+    let _ = finds(mut a, [])
+    let _ = finds(mut a, ["src/", "my src/"])
+    let _ = press(mut a, terminal.KEY_TAB)
+    assert a.input.text() == "@src/" && a.menu == .Files && finds(mut a, ["src/", "src/a.ts"]) == "src/"
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.input.text() == "@src/ " && a.mentions.chips.list[0].what == .File { uri: "file:///p%20x/src/", name: "src/" }
+    // A folder with a blank in its name cannot be typed any further, so it is taken.
+    names(mut a, "@my", ["my src/"])
+    write(mut a, "@m")
+    let _ = finds(mut a, ["my src/"])
+    let _ = press(mut a, terminal.KEY_TAB)
+    assert a.input.text() == "@src/ @my src/ @my src/ " && a.menu == .None
+}
+
+test "Backspace takes out all of a mention, and undo brings it back" {
+    let a = naming()
+    write(mut a, "x ")
+    names(mut a, "@odd", ["odd 'q\" #1 @\u{6f22}.txt"])
+    write(mut a, "y")
+    let whole = "x @odd 'q\" #1 @\u{6f22}.txt y"
+    assert a.input.text() == whole && a.mentions.chips.list.len() == 1
+    for _ in 0..2 { let _ = press(mut a, terminal.KEY_BACKSPACE) }
+    // The list does not come back for what is picked already.
+    assert a.menu == .None && a.input.text() == "x @odd 'q\" #1 @\u{6f22}.txt"
+    let _ = press(mut a, terminal.KEY_BACKSPACE)
+    assert a.input.text() == "x " && a.mentions.chips.list.is_empty()
+    let _ = press(mut a, '-', terminal.MOD_CTRL)
+    assert a.input.text() == "x @odd 'q\" #1 @\u{6f22}.txt" && a.mentions.chips.list.len() == 1
+    let _ = press(mut a, '.', terminal.MOD_CTRL)
+    assert a.mentions.chips.list.is_empty()
+    let _ = press(mut a, '-', terminal.MOD_CTRL)
+    // The caret goes past it in one step, and Delete takes it out from the front.
+    let _ = press(mut a, terminal.KEY_LEFT)
+    assert a.input.caret() == 2
+    let _ = press(mut a, terminal.KEY_RIGHT)
+    assert a.input.caret() == a.input.text().len()
+    let _ = press(mut a, terminal.KEY_LEFT)
+    write(mut a, "zz")
+    assert a.mentions.chips.list[0].at == 4 && a.input.text() == "x zz@odd 'q\" #1 @\u{6f22}.txt"
+    let _ = press(mut a, terminal.KEY_DELETE)
+    assert a.input.text() == "x zz"
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert body_of(a).get_view("files").is_none()
+}
+
+test "a mention that is typed into is only words, and so it looks" {
+    let a = naming()
+    names(mut a, "@ab", ["ab/cd.txt"])
+    let _ = press(mut a, terminal.KEY_HOME)
+    write(mut a, "1\n")
+    assert a.mentions.chips.list[0].at == 2 || a.mentions.chips.list.len() == 1
+    go_to(mut a.input, a.mentions.chips.list[0].at + 3)
+    write(mut a, "!")
+    assert a.mentions.chips.list.is_empty() && a.input.text().contains("@ab!/cd.txt")
+}
+
+/// The parts of the prompt that have the colour of a mention, as they are on the screen.
+priv fn coloured(a: App, room: u64) -> Vec<str> {
+    let t = wrapped(a.input, room, 8)
+    [t.text[c.0..c.0 + c.1].clone() for c in a.shown_chips(room, t)]
+}
+
+test "mentions have their colour on every row they are on" {
+    let a = naming()
+    write(mut a, "\tsee ")
+    names(mut a, "@one", ["one.txt"])
+    let _ = a.input.insert("and\t")
+    a.after_edit()
+    names(mut a, "@two", ["two words.txt"])
+    assert coloured(a, 60) == ["@one.txt", "@two words.txt"]
+    assert coloured(a, 12) == ["@one.txt", "@two", "words.txt"]
+    // Far down a long prompt only what is on the screen counts.
+    a.fill_input("")
+    names(mut a, "@one", ["one.txt"])
+    let _ = a.input.insert(std.text.repeat("word \u{6f22}\u{5b57}\n", 9_000))
+    a.after_edit()
+    names(mut a, "@two", ["two.txt"])
+    assert coloured(a, 40) == ["@two.txt"]
+    assert screen(mut a, 80, 24).contains("@two.txt")
+}
+
+test "what goes with a prompt comes back with it" {
+    let a = naming()
+    a.compose.past_read = true
+    names(mut a, "@one", ["one.txt"])
+    write(mut a, "first")
+    a.outbox.clear()
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert mention_of(body_of(a), "files", 0).starts_with("file:///p%20x/one.txt")
+    // The server refuses it while the next one is being written.
+    names(mut a, "@two", ["two.txt"])
+    let _ = a.on(.Reply { tag: .Sent, status: 400, body: "{\"message\":\"one.txt is not there any more\"}", about: "@one.txt first" })
+    assert a.input.text() == "@one.txt first\n\n@two.txt " && a.told_last() == "one.txt is not there any more"
+    assert [c.text.clone() for c in a.mentions.chips.list] == ["@one.txt", "@two.txt"] && a.mentions.chips.list[1].at == 16
+    a.outbox.clear()
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert body_of(a).get("files")?.len() == 2
+    // Up brings back the prompt with its files, and Ctrl-C leaves none.
+    let _ = press(mut a, terminal.KEY_UP)
+    assert a.mentions.chips.list.len() == 2
+    // Through its three rows first.
+    for _ in 0..3 { let _ = press(mut a, terminal.KEY_UP) }
+    assert a.input.text() == "@one.txt first" && a.mentions.chips.list.len() == 1
+    let _ = press(mut a, 'c', terminal.MOD_CTRL)
+    assert a.input.is_empty() && a.mentions.chips.list.is_empty()
+}
+
+test "a draft in another session keeps its files, and a session that is still made gets them" {
+    let a = naming()
+    names(mut a, "  @one", ["one.txt"])
+    a.visit("ses_2")
+    assert a.input.is_empty() && a.mentions.chips.list.is_empty()
+    a.visit("ses_1")
+    assert a.input.text() == "  @one.txt " && a.mentions.chips.list[0].at == 2
+    let b = naming()
+    b.new_session()
+    b.outbox.clear()
+    names(mut b, "@one", ["one.txt"])
+    let _ = press(mut b, terminal.KEY_ENTER)
+    // Another prompt is begun before the session is there.
+    names(mut b, "@two", ["two.txt"])
+    b.outbox.clear()
+    let _ = b.on(.Reply { tag: .Created, status: 200, body: "{\"data\":{\"id\":\"ses_9\"}}" })
+    assert mention_of(body_of(b), "files", 0) == "file:///p%20x/one.txt one.txt 0-8 @one.txt" && b.mentions.chips.list[0].text == "@two.txt"
+}
+
+test "a name with signs for the terminal is safe to show, and is still the same file" {
+    let a = naming()
+    names(mut a, "@od", ["od\nd\u{1b}[31m.txt"])
+    let label = a.mentions.chips.list[0].text.clone()
+    assert !terminal.has_term_hazard(label) && !label.contains("\n") && a.input.text() == "$label "
+    assert a.mentions.chips.list[0].what is .File { uri, .. } && uri == "file:///p%20x/od%0Ad%1B%5B31m.txt"
+}
+
+test "a file that no model takes says so in the message" {
+    let a = naming()
+    let _ = a.on(.Event { json: "{\"type\":\"session.inbox.enqueued\",\"data\":{\"sessionID\":\"ses_1\",\"inboxID\":\"m1\",\"item\":{\"type\":\"user\",\"payload\":{\"text\":\"see @a.zip @b/\",\"files\":[{\"uri\":\"media:00\",\"mime\":\"application/octet-stream\",\"name\":\"a.zip\"},{\"uri\":\"media:01\",\"mime\":\"application/x-directory\",\"name\":\"b/\"}]}}}}" })
+    let s = screen(mut a, 100, 30)
+    assert s.contains(" file  a.zip · only its name is sent") && s.contains(" dir  b/")
+}
+
+test "a command gets its files too, and a server counts as JavaScript does" {
+    let a = naming(false)
+    write(mut a, "/review \u{1f469}\u{6f22} ")
+    names(mut a, "@one", ["one.txt"])
+    a.outbox.clear()
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.outbox[0].path == "/api/session/ses_1/command"
+    let v = body_of(a)
+    assert text_at(v, "text") == "\u{1f469}\u{6f22} @one.txt" && mention_of(v, "files", 0) == "file:///p%20x/one.txt one.txt 12-20 @one.txt"
+}

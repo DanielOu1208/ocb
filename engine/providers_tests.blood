@@ -1,0 +1,313 @@
+namespace engine
+
+// As in model_tests.blood, only the fake provider on this machine is asked.
+
+priv fn provider_by_id(all: Vec<Provider>, id: str) -> Provider {
+    for p in all { if p.id == id { return p.clone() } }
+    Provider { id: "", name: "", base: "", wire: .OpenAi, env: [] }
+}
+
+priv fn model_ids(models: Vec<ModelInfo>) -> str {
+    let out: Vec<str> = []
+    for m in models { out.push(m.id.clone()) }
+    std.text.join(out, " ")
+}
+
+priv fn never_stop() -> std.sync.Atomic<bool> { std.sync.Atomic.new<bool>(false) }
+
+/// The permission bits of a file or directory.
+priv fn mode_bits(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777 }
+
+test "every provider is known by OpenCode's ID, address and variables" {
+    provide { std.sys.MemFs } {
+        let all = all_providers(std.sys.EnvMap.empty(), "/none.json")
+        assert all.len() == 15
+        assert provider_by_id(all, "anthropic").wire is .Anthropic
+        assert provider_by_id(all, "anthropic").env == ["ANTHROPIC_API_KEY"]
+        assert provider_by_id(all, "zai").base == "https://api.z.ai/api/paas/v4"
+        assert provider_by_id(all, "zai-coding-plan").base == "https://api.z.ai/api/coding/paas/v4"
+        for p in all {
+            assert http_refusal(HttpAsk { url: p.base.clone() }) == ""
+            assert p.key == (if is_local_server(p.id) { LOCAL_KEY } else { "" })
+        }
+    }
+}
+
+test "the stand-in for tests replaces the real providers, and must be on this machine" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/auth.json", r#"{"openai":{"key":"saved-1"}}"#)?
+        for (url, count) in [("http://127.0.0.1:9/v1", 2u64), ("http://localhost:9/v1", 2), ("http://example.com/v1", 0), ("https://127.0.0.1:9/v1", 0), ("x", 0)] {
+            let env = std.sys.EnvMap.from([(STAND_IN_URL, url.clone()), ("OPENAI_API_KEY", "env-1")])?
+            let all = all_providers(env, "/auth.json")
+            assert all.len() == count
+            for p in all { assert p.base == url && p.key == "test-key" }
+        }
+        let env = std.sys.EnvMap.from([(STAND_IN_URL, "http://127.0.0.1:9/v1"), (STAND_IN_KEY, "made-up")])?
+        let all = all_providers(env, "/auth.json")
+        assert provider_by_id(all, "test").wire is .OpenAi && provider_by_id(all, "test-anthropic").wire is .Anthropic
+        for p in all { assert p.key == "made-up" }
+    }
+}
+
+test "a key comes from the environment first, then from the saved file" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/auth.json", r#"{"openai":{"key":"saved-1"},"groq":{"key":"saved-2\n"},"xai":"odd"}"#)?
+        let env = std.sys.EnvMap.from([("OPENAI_API_KEY", " env-1\n"), ("GEMINI_API_KEY", "env-2"), ("GROQ_API_KEY", " ")])?
+        let all = all_providers(env, "/auth.json")
+        assert provider_by_id(all, "openai").key == "env-1"
+        assert provider_by_id(all, "google").key == "env-2"
+        assert provider_by_id(all, "groq").key == "saved-2"
+        assert provider_by_id(all, "xai").key == ""
+    }
+}
+
+test "a saved key is for this user only, and other keys stay" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("keys")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("deep/data")?
+        let file = std.path.join(dir, "auth.json")
+        save_key(file, "openai", " made-up-1\n")?
+        assert mode_bits(file)? == 0o600
+        assert mode_bits(dir)? == 0o700
+        assert std.sys.Fs.read_text(file)? == "{\"openai\":{\"key\":\"made-up-1\"}}\n"
+        save_key(file, "groq", "made-up-2")?
+        save_key(file, "openai", "made-up-3")?
+        let none = std.sys.EnvMap.empty()
+        assert provider_by_id(all_providers(none, file), "groq").key == "made-up-2"
+        assert provider_by_id(all_providers(none, file), "openai").key == "made-up-3"
+        save_key(file, "groq", "")?
+        assert std.sys.Fs.read_text(file)? == "{\"openai\":{\"key\":\"made-up-3\"}}\n"
+        assert std.sys.Fs.list(dir)?.len() == 1
+    }
+}
+
+test "saving a key tightens a file and directory that were open to others" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("keys")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("data")?
+        let file = std.path.join(dir, "auth.json")
+        std.sys.Fs.create_dir_mode(dir, 0o755)?
+        std.sys.write_text(file, r#"{"xai":{"key":"made-up","note":[1]}}"#)?
+        let fd = std.sys.Fs.open(file, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o644)?
+        assert mode_bits(file)? == 0o644
+        save_key(file, "groq", "made-up-2")?
+        assert mode_bits(file)? == 0o600
+        assert mode_bits(dir)? == 0o700
+        assert std.sys.Fs.read_text(file)? == "{\"xai\":{\"key\":\"made-up\",\"note\":[1]},\"groq\":{\"key\":\"made-up-2\"}}\n"
+    }
+}
+
+/// How saving a key fails, or nothing.
+priv fn save_fault(file: str, key: str) -> str needs { std.sys.Fs } {
+    try { save_key(file, "groq", key)?; "" } catch { std.sys.IoError { path, .. } => path.clone() }
+}
+
+test "a broken file and a key with odd characters are refused" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("keys")?
+        defer std.test.TempDir.close_quiet(move t)
+        let file = t.join("auth.json")?
+        std.sys.write_text(file, "{\"openai\":{\"key\":\"made-")?
+        assert save_fault(file, "x") == file
+        assert std.sys.Fs.read_text(file)? == "{\"openai\":{\"key\":\"made-"
+        for key in ["a\"b", "a\nb", "a\\b"] { assert save_fault(t.join("new.json")?, key) == "the API key" }
+        assert !std.sys.Fs.exists(t.join("new.json")?)?
+    }
+}
+
+priv fn listing(url: str, id: str) -> Provider {
+    Provider { id: id.clone(), name: "Fake", base: "$url/v1", wire: if id == "anthropic" { .Anthropic } else { .OpenAi }, env: [], key: "made-up" }
+}
+
+test "models get names and sizes from the catalogue, and other kinds are left out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("models")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_fake([]) { url =>
+            let got = list_models_from("$url/api.json", listing(url, "openai"), t.path(), never_stop())
+            assert [m.released for m in got] == [day_ms("2026-05-01"), day_ms("2026-03-01"), day_ms("2026-01-01"), 0]
+            for m in mut got { m.released = 0 }
+            // Newest first; one the catalogue does not know comes last, with what the provider says of it. One that only the
+            // catalogue knows is there too, as in OpenCode.
+            assert got == [
+                ModelInfo { id: "small-2", provider: "openai", name: "Small Two", context: 200_000, output: 64_000 },
+                ModelInfo { id: "quiet-4", provider: "openai", name: "Quiet Four", context: 128_000, output: 96_000 },
+                ModelInfo { id: "big-1", provider: "openai", name: "Big One", context: 400_000, output: 128_000 },
+                ModelInfo { id: "unlisted-3", provider: "openai", name: "unlisted-3", context: 32_000 },
+            ]
+            // Listed under the day it was made: that is the same one, and does not come twice.
+            let claude = list_models_from("$url/api.json", listing(url, "anthropic"), t.path(), never_stop())
+            assert claude == [ModelInfo { id: "claude-big-1-20260101", provider: "anthropic", name: "Claude Big 1", context: 1_000_000, output: 64_000, released: day_ms("2026-01-01") }]
+        }?
+    }
+}
+
+test "a fresh list is not asked for again, but another key's is" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("models")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_fake([]) { url =>
+            let p = listing(url, "openai")
+            let first = list_models_from("$url/api.json", p, t.path(), never_stop())
+            assert first.len() == 4
+            assert requests(url)?.len() == 2
+            assert list_models_from("$url/api.json", p, t.path(), never_stop()) == first
+            assert requests(url)?.len() == 2
+            p.key = "another"
+            assert list_models_from("$url/api.json", p, t.path(), never_stop()) == first
+            assert requests(url)?.len() == 4
+            assert !std.sys.Fs.read_text(t.join("models/openai.json")?)?.contains("another")
+        }?
+    }
+}
+
+test "an old list serves when the network fails, and names outlive the catalogue" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("models")?
+        defer std.test.TempDir.close_quiet(move t)
+        let file = t.join("models/openai.json")?
+        let gone = listing("http://127.0.0.1:1", "openai")
+        assert list_models_from("http://127.0.0.1:1/api.json", gone, t.path(), never_stop()).is_empty()
+        let old = ModelInfo { id: "big-1", provider: "openai", name: "Big \"One\"", context: 5, output: 6 }
+        let quiet = ModelInfo { id: "quiet-4", provider: "openai", name: "Quiet Four", context: 7, output: 8 }
+        write_list(file, gone, SavedList { until: 1, models: [old.clone()] })
+        assert list_models_from("http://127.0.0.1:1/api.json", gone, t.path(), never_stop()) == [old.clone()]
+        with_fake([]) { url =>
+            let p = listing(url, "openai")
+            write_list(file, p, SavedList { until: 1, models: [old.clone(), quiet.clone()] })
+            let got = list_models_from("$url/nothing", p, t.path(), never_stop())
+            assert model_ids(got) == "big-1 painter responses-only small-2 unlisted-3 quiet-4"
+            assert got[0] == old && got[5] == quiet
+            // Tried again within the hour, not the day.
+            let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+            let until = read_list(file, p).until
+            assert until > now + HOUR_S - 60 && until <= now + HOUR_S
+        }?
+    }
+}
+
+test "a provider without a list gets the catalogue's, one that refuses the key gets none" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("models")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_fake(["--key", "the-right-one"]) { url =>
+            let p = listing(url, "openai")
+            assert list_models_from("$url/api.json", p, t.path(), never_stop()).is_empty()
+            p.base = "$url/missing"
+            assert model_ids(list_models_from("$url/api.json", p, t.path(), never_stop())) == "small-2 quiet-4 big-1"
+        }?
+    }
+}
+
+priv fn is_alone(id: str, base: str, like: str, from: str) -> bool {
+    Provider { id: id.clone(), name: "", base: base.clone(), wire: .OpenAi, env: [], more: Extras { like: like.clone() } }.is_only_here(from)
+}
+
+test "the catalogue is asked about a known provider at an address on this computer, and not about a server that nobody knows" {
+    let far = "https://models.example/api.json"
+    let near = "http://127.0.0.1:9/api.json"
+    // One that is built in, one of the catalogue, and one that the settings say is like such a one.
+    for (id, like) in [("zai", ""), ("cerebras", ""), ("mine", "zai")] { for base in ["http://127.0.0.1:8/v4", "https://a.example/v4"] { assert !is_alone(id, base, like, far) } }
+    assert is_alone("mine", "http://127.0.0.1:8/v4", "", far) && is_alone("mine", "http://localhost:8/v4", "other", far)
+    assert !is_alone("mine", "https://a.example/v4", "", far) && !is_alone("mine", "http://127.0.0.1:8/v4", "", near)
+}
+
+test "servers on this computer say which models they have, and nothing when they do not run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("models")?
+        defer std.test.TempDir.close_quiet(move t)
+        for id in ["lmstudio", "vllm", "ollama"] { assert list_models(listing("http://127.0.0.1:1", id), t.path(), never_stop()).is_empty() }
+        with_fake([]) { url =>
+            assert list_models(listing("$url/lmstudio", "lmstudio"), t.path(), never_stop()) == [
+                ModelInfo { id: "asleep", provider: "lmstudio", name: "asleep", context: 32_768 }, ModelInfo { id: "qwen/studio-one", provider: "lmstudio", name: "Studio One", context: 4_096, sees: true, family: "qwen3" },
+            ]
+            assert list_models(listing("$url/vllm", "vllm"), t.path(), never_stop()) == [ModelInfo { id: "served-one", provider: "vllm", name: "served-one", context: 16_384 }]
+            assert list_models(listing("$url/ollama", "ollama"), t.path(), never_stop()) == [ModelInfo { id: "small:latest", provider: "ollama", name: "small:latest", context: 40_960, sees: true, family: "llama" }]
+        }?
+        assert std.sys.Fs.list(t.path())?.is_empty()
+    }
+    assert server_root("http://a/v1") == "http://a" && server_root("http://a/x/api/v1") == "http://a/x" && server_root("http://a/api") == "http://a" && server_root("http://a") == "http://a"
+}
+
+test "a provider of the catalogue is there once it has a key, and only its own" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/auth.json", r#"{"cerebras":{"key":"made-up-c"},"togetherai":{"key":"made-up-t"},"unheard-of":{"key":"made-up-u"}}"#)?
+        let all = all_providers(std.sys.EnvMap.from([("NVIDIA_API_KEY", "made-up-n")])?, "/auth.json")
+        let got = ["${p.id} ${p.name} ${p.key} ${p.base}" for p in all if in_catalogue(p.id)]
+        got.sort()
+        assert got == ["cerebras Cerebras made-up-c ", "nvidia Nvidia made-up-n ", "togetherai Together AI made-up-t "]
+        assert all.any({ p => p.id == "unheard-of" && p.name.is_empty() })
+        // None stands there twice, and none has a variable that belongs to one of another name.
+        for (id, _, names) in catalogue_rows() {
+            let times: u64 = 0
+            for row in catalogue_rows() { if row.0 == id { times += 1 } }
+            assert times == 1 && !PROVIDERS.any({ row => row.0 == id }) && !names.is_empty()
+            for row in PROVIDERS { for v in row.3.split(" ") { if names.split(" ").any({ n => n == v }) { assert v is "ZHIPU_API_KEY" | "MOONSHOT_API_KEY" | "OPENCODE_API_KEY" } } }
+        }
+    }
+}
+
+test "a key goes to other addresses of its provider's site only" {
+    assert same_site("api.a.com", "b.a.com") && same_site("x.co", "x.co") && !same_site("api.a.com", "api.b.com") && !same_site("a.com.cn", "b.com.cn") && same_site("x.b.com.cn", "y.b.com.cn")
+    assert !same_site("10.0.0.1", "11.0.0.1") && !same_site("com", "a.com") && !same_site("127.0.0.1:1", "127.0.0.1:2")
+    let zen = Provider { id: "opencode", name: "", base: "https://opencode.ai/inference/openai/v1", wire: .OpenAi, env: [], key: "made-up" }
+    let placed = [placed_as(zen, x) for x in [r#"{"provider":{"npm":"@ai-sdk/anthropic","api":"https://opencode.ai/zen/v1/"}}"#, r#"{"provider":{"npm":"@ai-sdk/openai","api":"https://elsewhere.example/v1"}}"#, r#"{"provider":{"npm":"@ai-sdk/google"}}"#, r#"{"provider":{"shape":"responses"}}"#, "{}"]]
+    assert placed == ["messages https://opencode.ai/zen/v1", "", "", "responses https://opencode.ai/inference/openai/v1", "chat https://opencode.ai/inference/openai/v1"]
+    let info = ModelInfo { id: "m", provider: "opencode", name: "", request: r#"{"wire":"messages","base":"https://opencode.ai/zen/v1"}"# }
+    assert zen.fitted(info, "").base == "https://opencode.ai/zen/v1" && zen.fitted(info, "").wire is .Anthropic
+    assert Provider { base: "https://own.example/v1", ..zen.clone() }.fitted(info, "").base == "https://own.example/v1"
+}
+
+priv fn placed_as(p: Provider, json: str) -> str {
+    let doc = std.json.Doc.parse(json) ?? return "?"
+    if model_place("m", doc.root(), p, doc.root()) is .Some(q) { "${q.wire.name()} ${q.base}" } else { "" }
+}
+
+test "one provider is cut out of the catalogue wherever the pieces end" {
+    let all = std.bytes.of_str(r#" {"a":{"b":{"id":"no"},"x":"\"}{"}, "b" : {"id":"b","models":{"m\\":["{",{}]}},"c":{"b":1}}"#)
+    for at in 0..all.len() + 1 {
+        let c = PartCutter { want: "b" }
+        c.take(all.view_of()[0..at])
+        if !c.done { c.take(all.view_of()[at..all.len()]) }
+        assert c.done
+        assert c.out.to_str()? == r#"{"id":"b","models":{"m\\":["{",{}]}}"#
+    }
+    let none = PartCutter { want: "id" }
+    none.take(all)
+    assert !none.done
+}
+
+test "both forms of the catalogue say which API a model answers to" {
+    let speaks = "{\"type\":\"chat\",\"api\":{\"chat-completions\":{}}}"
+    assert is_entry(speaks, "openai")
+    assert !is_entry(speaks, "anthropic")
+    assert !is_entry("{\"type\":\"chat\",\"api\":{\"responses\":{}}}", "openai")
+    assert !is_entry("{\"type\":\"image\",\"api\":{\"chat-completions\":{}}}", "openai")
+    assert is_entry("{\"modalities\":{\"output\":[\"text\"]}}", "openai")
+    assert !is_entry("{\"modalities\":{\"output\":[\"audio\"]}}", "openai")
+    assert !is_entry("{\"provider\":{\"npm\":\"@ai-sdk/google\"}}", "opencode")
+    assert is_entry("{\"provider\":{\"npm\":\"@ai-sdk/anthropic\"}}", "anthropic")
+}
+
+priv fn is_entry(json: str, provider: str) -> bool {
+    let doc = std.json.Doc.parse(json) ?? return false
+    model_place("m", doc.root(), listing("", provider), doc.root()).is_some()
+}
+
+test "names tell other work, other APIs and dates apart" {
+    for id in ["gpt-6", "qwen3-instruct", "gemini-3-pro", "claude-opus-5"] { assert named_like_chat(id) }
+    for id in ["text-embedding-3", "Whisper-1", "gpt-image-2", "gpt-3.5-turbo-instruct"] { assert !named_like_chat(id) }
+    assert needs_other_api(listing("", "openai"), "gpt-5.5-pro")
+    assert needs_other_api(listing("", "openai"), "gpt-5.3-codex")
+    assert !needs_other_api(listing("", "openrouter"), "openai/gpt-5.3-codex")
+    assert !needs_other_api(listing("", "google"), "gemini-3-pro")
+    assert undated("claude-haiku-4-5-20251001") == "claude-haiku-4-5"
+    assert undated("gpt-5-2025-08-07") == "gpt-5"
+    assert undated("deepseek-v4") == "deepseek-v4"
+    assert undated("20251001") == "20251001"
+    assert undated("mistral-large-2512") == "mistral-large-2512"
+}

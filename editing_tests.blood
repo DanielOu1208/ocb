@@ -1,0 +1,173 @@
+namespace ocb
+
+/// The rows of the prompt as they are drawn, without the blanks at their ends, and where the caret is.
+priv fn rows_typed(mut a: App) -> (str, u64, u64) {
+    a.wrap_prompt(70, 20)
+    (std.text.join([r.trim_end().replace("\u{200d}", "").clone() for r in a.typed.text.split("\n")], "\n"), a.typed.row, a.typed.col)
+}
+
+test "the keys of the prompt do what they did in a recording of OpenCode" {
+    provide { std.sys.Host } {
+        // Not in it is where this is meant to be different: a chip is one piece for every key, what is selected ends
+        // right before the caret, and undo brings back all of a prompt that was cleared.
+        let v = std.json.Value.parse(std.sys.Fs.read_text("testdata/typing.json")?)?
+        let wrong: Vec<str> = []
+        assert v.len() > 55
+        for i in 0..v.len() {
+            let c = v.at_view(i) ?? continue
+            let a = opened()
+            a.chat = Chat {}
+            let steps = c.get_view("steps") ?? continue
+            for k in 0..steps.len() {
+                let s = steps.at_view(k) ?? continue
+                let sent = text_at(s, "send")
+                // The library waits a moment whether more follows an Escape.
+                if sent == "\u{1b}" { let _ = press(mut a, terminal.KEY_ESCAPE) } else { feed(mut a, sent, []) }
+                let at = s.get_view("at") ?? continue
+                let want = "${std.text.join(texts_at(s, "rows"), "\n")} at ${(at.at_view(0) ?? continue).as_u64() ?? 0},${(at.at_view(1) ?? continue).as_u64() ?? 0}${if flag_at(s, "shell") { " shell" } else { "" }}"
+                let (rows, row, col) = rows_typed(mut a)
+                let got = "$rows at $row,$col${if a.compose.shell { " shell" } else { "" }}"
+                if got != want { wrong.push("${text_at(c, "name")}, step $k: $got, not $want"); break }
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+/// The prompt with `|` for the caret, or `[` and `]` around what is selected.
+priv fn caret_in(a: App) -> str {
+    let (t, at) = (a.input.text(), a.input.caret())
+    if a.selected() is .Some((from, to)) { "${t[..from]}[${t[from..to]}]${t[to..]}" } else { "${t[..at]}|${t[at..]}" }
+}
+
+priv fn does(mut a: App, keys: str) -> str {
+    for k in keys.split(" ") { let s = stroke_named(k) ?? Stroke {}; let _ = press(mut a, s.code, s.mods) }
+    caret_in(a)
+}
+
+test "selecting is by letters, words, lines and all of it, and what is typed takes its place" {
+    let a = opened()
+    write(mut a, "one two")
+    let _ = does(mut a, "ctrl+j")
+    write(mut a, "three four")
+    assert does(mut a, "shift+left shift+left") == "one two\nthree fo[ur]"
+    assert does(mut a, "shift+right shift+right shift+left") == "one two\nthree fou[r]"
+    assert does(mut a, "alt+shift+left") == "one two\nthree [four]"
+    assert does(mut a, "ctrl+shift+a") == "one two\n[three four]"
+    assert does(mut a, "escape ctrl+e shift+up") == "one two[\nthree four]"
+    assert does(mut a, "shift+home") == "[one two\nthree four]"
+    assert does(mut a, "escape") == "|one two\nthree four"
+    assert does(mut a, "super+a") == "[one two\nthree four]"
+    write(mut a, "x")
+    assert caret_in(a) == "x|"
+    // First the letter goes, then what was there is back, and the caret is where it was.
+    assert does(mut a, "ctrl+-") == "|" && does(mut a, "ctrl+-") == "one two\nthree four|"
+    // A paste takes the place, too, and so does a chip.
+    let _ = does(mut a, "alt+shift+b")
+    paste(mut a, "5")
+    assert caret_in(a) == "one two\nthree 5|"
+    let _ = does(mut a, "shift+left")
+    paste(mut a, "l1\nl2\nl3")
+    assert caret_in(a) == "one two\nthree [Pasted ~3 lines] |" && a.draft_now().whole().text == "one two\nthree l1\nl2\nl3"
+}
+
+test "a chip is one piece for every key, and undo brings back what it stands for" {
+    let a = opened()
+    write(mut a, "see ")
+    paste(mut a, "l1\nl2\nl3")
+    write(mut a, "and")
+    assert does(mut a, "ctrl+left ctrl+left ctrl+left") == "see |[Pasted ~3 lines] and"
+    assert does(mut a, "right") == "see [Pasted ~3 lines]| and" && does(mut a, "left") == "see |[Pasted ~3 lines] and"
+    assert does(mut a, "shift+right shift+right") == "see [[Pasted ~3 lines] ]and" && a.selected_text() == "l1\nl2\nl3"
+    assert does(mut a, "shift+left shift+left shift+left") == "see[ ][Pasted ~3 lines] and"
+    for (moves, key) in [("ctrl+e ctrl+left left", "backspace"), ("ctrl+a alt+f", "delete"), ("ctrl+e alt+b left", "ctrl+w"), ("ctrl+a alt+f", "alt+d"), ("ctrl+a alt+f shift+right", "backspace"), ("ctrl+a alt+f shift+right", "ctrl+d")] {
+        let _ = does(mut a, "escape $moves")
+        assert does(mut a, key) == "see | and" && a.mentions.chips.list.is_empty()
+        let _ = does(mut a, "ctrl+-")
+        assert a.input.text() == "see [Pasted ~3 lines] and" && a.draft_now().whole().text == "see l1\nl2\nl3 and"
+    }
+    // Rows above and below lead beside it, not into it.
+    let b = opened()
+    write(mut b, "0123456789")
+    let _ = does(mut b, "ctrl+j")
+    paste(mut b, "l1\nl2\nl3")
+    assert does(mut b, "up") == "0123456789|\n[Pasted ~3 lines] "
+    let _ = does(mut b, "left left left down")
+    assert !caret_in(b).contains("P|") && (caret_in(b).contains("\n|[") || caret_in(b).contains("]|"))
+}
+
+test "words end where OpenCode ends them, in every script" {
+    let text = "a+b\\s;t 漢字 ab日本c、y。\n\nx"
+    let (at, stops): (u64, Vec<str>) = (0, [])
+    while at < text.len() { let to = word_after(text, at); stops.push(text[at..to].clone()); at = to }
+    assert std.text.join(stops, "|") == "a+b\\|s;|t |漢字 |ab|日本|c、|y。|\n|\n|x"
+    // Any text can be gone through both ways, letter by letter whole.
+    for seed in 0u64..20 {
+        let t = jumble(seed, 30)
+        let i: u64 = 0
+        while i < t.len() { let to = word_after(t, i); assert to > i && t.is_char_boundary(to); i = to }
+        while i > 0 { let to = word_before(t, i); assert to < i && t.is_char_boundary(to); i = to }
+    }
+}
+
+test "any keys in any order lose no letter that undo cannot bring back" {
+    let keys = ["left", "right", "up", "down", "shift+left", "shift+right", "shift+up", "shift+down", "alt+b", "alt+f", "alt+shift+b", "alt+shift+f", "ctrl+a", "ctrl+e", "ctrl+shift+a", "ctrl+shift+e", "alt+a", "alt+e", "shift+home", "shift+end", "super+a",
+        "ctrl+w", "alt+d", "ctrl+k", "ctrl+u", "ctrl+shift+d", "backspace", "delete", "ctrl+j", "ctrl+-", "ctrl+.", "a", "漢", " "]
+    for seed in 0u64..25 {
+        let r = std.rand.seeded(seed)
+        let a = opened()
+        a.room = 12
+        a.input.set_text(jumble(seed, 14))
+        let first = a.input.text()
+        for _ in 0..60 {
+            if r.below(12) == 0 { paste(mut a, "l1\nl2\nl3 $seed"); continue }
+            let s = stroke_named(keys[r.below(keys.len())]) ?? Stroke {}
+            if a.compose.back == 0 { let _ = press(mut a, s.code, s.mods) }
+            // The caret is never inside a letter or a chip, and every chip is where its words are.
+            assert a.input.text().is_char_boundary(a.input.caret())
+            for m in a.mentions.chips.list {
+                assert a.input.text()[m.at..m.end()] == m.text
+                assert a.input.caret() <= m.at || a.input.caret() >= m.end()
+            }
+        }
+        if a.menu != .None { a.close_menu() }
+        for _ in 0..80 { let _ = a.edit_run("input.undo") }
+        assert a.input.text() == first
+    }
+}
+
+priv fn mouse(mut a: App, kind: u8, col: u64, row: u64) -> tui.Action { a.on_input(.Mouse { kind, button: 0, col: col.to_u32(), row: row.to_u32(), mods: 0 }, b"") }
+
+test "the mouse sets the caret, selects, copies and opens a pasted text" {
+    let a = opened()
+    a.fill_input("hello big world\nsecond")
+    let _ = screen(mut a, 80, 24)
+    let (left, top) = a.compose.lies ?? (0, 0)
+    assert mouse(mut a, terminal.MOUSE_PRESS, left + 3, top) == .Redraw && caret_in(a) == "hel|lo big world\nsecond"
+    let _ = mouse(mut a, terminal.MOUSE_RELEASE, left + 3, top)
+    assert a.clips.is_empty()
+    let _ = mouse(mut a, terminal.MOUSE_PRESS, left + 6, top)
+    let _ = mouse(mut a, terminal.MOUSE_DRAG, left + 3, top + 1)
+    assert caret_in(a) == "hello [big world\nsec]ond"
+    let _ = mouse(mut a, terminal.MOUSE_RELEASE, left + 3, top + 1)
+    assert a.clips == [("big world\nsec", "Copied to clipboard")] && caret_in(a) == "hello [big world\nsec]ond"
+    // Behind the end of a row is its end, and beside the prompt is nothing.
+    let _ = mouse(mut a, terminal.MOUSE_PRESS, left + 30, top)
+    assert caret_in(a) == "hello big world|\nsecond"
+    let _ = mouse(mut a, terminal.MOUSE_RELEASE, left + 30, top)
+    let _ = mouse(mut a, terminal.MOUSE_PRESS, left + 3, top - 4)
+    let _ = mouse(mut a, terminal.MOUSE_RELEASE, left + 3, top - 4)
+    assert caret_in(a) == "hello big world|\nsecond"
+    // A word at the second press, and the line at the third.
+    for _ in 0u64..2 { let _ = mouse(mut a, terminal.MOUSE_PRESS, left + 7, top); let _ = mouse(mut a, terminal.MOUSE_RELEASE, left + 7, top) }
+    assert caret_in(a) == "hello [big] world\nsecond" && a.clips[a.clips.len() - 1].0 == "big"
+    let _ = mouse(mut a, terminal.MOUSE_PRESS, left + 7, top)
+    assert caret_in(a) == "[hello big world]\nsecond"
+    let _ = mouse(mut a, terminal.MOUSE_RELEASE, left + 7, top)
+    a.fill_input("")
+    paste(mut a, "l1\nl2\nl3")
+    let _ = screen(mut a, 80, 24)
+    let (x, y) = a.compose.lies ?? (0, 0)
+    let _ = mouse(mut a, terminal.MOUSE_PRESS, x + 4, y)
+    assert a.input.text() == "l1\nl2\nl3 " && a.mentions.chips.list.is_empty()
+}

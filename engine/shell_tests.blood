@@ -1,0 +1,76 @@
+namespace engine
+
+/// Whether a process that named itself `mark…` is alive. When that cannot be told, it counts as alive.
+priv fn is_alive(mark: str) -> bool needs { std.sys.Process } {
+    let c = command_of("/usr/bin/pgrep", ["-f", "^$mark"])
+    let out: Option<std.sys.Output> = try std.sys.Process.run_status(c)
+    if out is .Some(o) { o.status is .Code { code: 0 } } else { true }
+}
+
+/// Waits a moment for killed processes to be collected by the system.
+priv fn all_gone(mark: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..20 {
+        if !is_alive(mark) { return true }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+test "kept outputs go after a week" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("shell")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        let dir = "${place.data}/tool-output"
+        for f in ["sh_old.out", "sh_new.out", "other"] { std.sys.write_text("$dir/$f", "x")? }
+        let _ = std.sys.Process.run(command_of("touch", ["-t", "202001010000", "$dir/sh_old.out", "$dir/other"]))?
+        sweep_outputs(place.data)
+        assert !std.sys.Fs.exists("$dir/sh_old.out")?
+        assert std.sys.Fs.exists("$dir/sh_new.out")? && std.sys.Fs.exists("$dir/other")?
+    }
+}
+
+/// A file that has a size without taking any room.
+priv fn make_sparse(path: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, size)?
+}
+
+test "kept outputs have a limit together, and the oldest go first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("shell")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = "${t.path()}/$KEPT_OUTPUTS"
+        std.sys.Fs.make_dir_all(dir)?
+        let lock = hold_lock(t.path(), "$dir/sh_run.out")
+        defer { if move lock is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
+        for (name, minute) in [("sh_a.out", "01"), ("sh_b.out", "02"), ("sh_c.out", "03"), ("sh_run.out", "09")] {
+            make_sparse("$dir/$name", 400_000_000)?
+            let _ = std.sys.Process.run(command_of("touch", ["-A", "-${minute}0000", "$dir/$name"]))?
+        }
+        sweep_outputs(t.path())
+        // The newest two fit. One that a command still writes to is left alone.
+        assert [e.name.clone() for e in std.sys.Fs.list(dir)?] == ["sh_a.out", "sh_b.out", "sh_run.out"]
+    }
+}
+
+
+test "commands run in the shell of the settings or the person's own, but not in one with a language of its own" {
+    provide { std.sys.Host } {
+        let env = std.sys.EnvMap.from([("SHELL", "/bin/bash"), ("PATH", "/usr/bin:/bin")])?
+        assert choose_shell("", env, false) == "/bin/bash"
+        assert choose_shell("zsh", env, false) == "/bin/zsh" && choose_shell("/bin/sh", env, false) == "/bin/sh"
+        assert choose_shell("/none/zsh", env, false) == "/bin/zsh" && choose_shell("/opt/fish", env, false) == "/bin/zsh"
+        assert choose_shell("", std.sys.EnvMap.from([("SHELL", "/usr/local/bin/fish")])?, false) == "/bin/zsh"
+        assert shell_about("bash").contains("Commands run on ${if std.os.target() is .MacOs { "macOS" } else { "Linux" }} using bash. Quote")
+    }
+}
+
+test "a command gets the person's environment, and what keeps programs quiet" {
+    let env = std.sys.EnvMap.from([("OPENAI_API_KEY", "made-up"), ("PAGER", "less"), ("AI_AGENT", "mine")])?
+    let all = command_env(env, model_env(env, "ses_1"))
+    for one in ["OPENAI_API_KEY=made-up", "PAGER=cat", "AI_AGENT=mine", "AGENT=1", "OPENCODE=1", "OPENCODE_SESSION_ID=ses_1", "OPENCODE_TERMINAL=1", "TERM=dumb", "COLORTERM="] { assert all.contains(one) }
+    assert !all.contains("PAGER=less")
+    assert !command_env(env, []).any({ e => e.starts_with("AGENT=") })
+}

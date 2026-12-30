@@ -1,0 +1,58 @@
+namespace engine
+
+priv fn no_env() -> std.sys.EnvMap { std.sys.EnvMap.empty() }
+
+test "settings may hold comments and last commas" {
+    let v = read_jsonc("// top\n{\n  /* a\n b */ \"a\": \"x // no comment /* none */ ,}\", // end\n  \"list\": [1, 2, /* c */ ],\n  \"q\": \"a\\\"//b\",\n}\n")
+    let .Some(x) = v else { assert false; return }
+    assert ocb.text_at(x, "a") == "x // no comment /* none */ ,}" && ocb.text_at(x, "q") == "a\"//b"
+    assert x.get("list")?.len() == 2
+    assert read_jsonc("\u{feff}{}").is_some() && read_jsonc("{\"a\":1,,}").is_none() && read_jsonc("{\"a\":1 /* open").is_none() && read_jsonc("").is_none()
+    assert read_jsonc("[,]").is_none() && read_jsonc("{,}").is_none()
+}
+
+test "a fault is told by its line and by nothing that stands there" {
+    assert fault_line("{\n // note\n \"a\": 1\n \"key\": \"sk-1\"\n}") == 4
+    assert fault_line("{\n\"a\": tru\n}") == 2 && fault_line("{}") == 0
+}
+
+test "values come from the environment and from files, and are not looked through again" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("jsonc")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.write_text("${t.path()}/key", " s\"ecret\n{env:A}\n")?
+        std.sys.Fs.make_dir_all("${t.path()}/home")?
+        std.sys.write_text("${t.path()}/home/k", "from home")?
+        let env = std.sys.EnvMap.from([("A", "{env:B}"), ("B", "quote\" and \\"), ("NAME", "key")])?
+        let s = Sources { env, dir: t.path().clone(), home: "${t.path()}/home", fill: .All }
+        let taken = Taken {}
+        let v = json_of("{\"a\":\"x{env:A}y\",\"b\":{\"{env:A}\":[\"{env:B}\",7]},\"f\":\"{file:key}\",\"g\":\"{file:./{env:NAME}}\",\"h\":\"{file:~/k}\",\"none\":\"[{env:NONE}{file:none}]\",\"odd\":\"{env:}{x}{file:\"}")
+        let f = fill_values(v, s, mut taken)
+        assert ocb.text_at(f, "a") == "x{env:B}y"
+        assert f.get("b")?.get("{env:A}")?.at(0)?.as_str() == .Some("quote\" and \\")
+        assert ocb.text_at(f, "f") == "s\"ecret\n{env:A}" && ocb.text_at(f, "g") == ocb.text_at(f, "f") && ocb.text_at(f, "h") == "from home"
+        assert ocb.text_at(f, "none") == "[]" && ocb.text_at(f, "odd").ends_with("{x}{file:")
+        assert taken.names.contains("A") && taken.names.contains("NAME") && taken.marks.contains("{file:./{env:NAME}}")
+    }
+}
+
+test "a project that was not allowed gets nothing from outside" {
+    provide { std.sys.Host } {
+        let s = Sources { env: std.sys.EnvMap.from([("KEY", "sk-1")])?, dir: "/", home: "/" }
+        let taken = Taken {}
+        let f = fill_values(json_of("{\"url\":\"https://x.example/{env:KEY}/{file:/etc/hosts}\"}"), s, mut taken)
+        assert ocb.text_at(f, "url") == "https://x.example//" && taken.marks == ["{env:KEY}", "{file:/etc/hosts}"] && taken.names.is_empty() && taken.texts.is_empty()
+    }
+}
+
+test "only a file of a sensible size is read" {
+    provide { std.sys.Host } {
+        assert read_small("/dev/zero").is_none() && read_small("/tmp").is_none() && read_small("/nowhere/x").is_none()
+    }
+}
+
+test "later settings go over earlier ones field by field" {
+    let m = merged(json_of("{\"a\":{\"x\":1,\"y\":[1]},\"b\":1}"), json_of("{\"a\":{\"y\":[2],\"z\":3},\"c\":4}"))
+    assert m.encode() == "{\"a\":{\"x\":1,\"y\":[2],\"z\":3},\"b\":1,\"c\":4}"
+    assert fields_of(json_of("{\"a\":1,\"b\":2,\"a\":3}")) == ["a", "b"]
+}

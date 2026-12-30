@@ -1,0 +1,37 @@
+namespace ocb
+
+// The clipboard.
+
+/// Puts a text on the clipboard. `said` is told when that worked.
+pub fn App.copy_text(mut a: App, text: str, said: str) { if !text.is_empty() { a.clips.push((text.clone(), said.clone())) } }
+
+/// Copies what `App.copy_text` was given.
+fn App.tend_clips(mut a: App) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    for c in std.mem.take(mut a.clips) {
+        if put_on_clipboard(c.0) { a.tell(.Success, c.1) } else { a.tell(.Error, "That is too long to copy") }
+    }
+}
+
+/// Puts text on the clipboard: with macOS's own tool, or through the terminal when that is missing or this
+/// runs on another machine. The app captures the mouse, so selecting is no way out.
+pub fn put_on_clipboard(text: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let program = std.sys.Env.var_non_empty(TEST_CLIPBOARD) ?? ""
+    if !program.is_empty() { return give_to(program, text) ?? false }
+    // In a test without a stand-in for the clipboard, the real one stays as it is.
+    let far = std.sys.Env.var_non_empty("SSH_CONNECTION").is_some() || std.sys.Env.var_non_empty(engine.STAND_IN_URL).is_some()
+    if !far && (give_to("pbcopy", text) ?? false) { return true }
+    let seq = terminal.clip_seq_for(text, terminal.caps_from_env().mux)
+    if seq.is_empty() { return false }
+    std.sys.Stdio.write_out(seq) ?? return false
+    true
+}
+
+/// Starts a program with a text as its input. True when it ended well.
+fn give_to(program: str, text: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.timeout_ns = 3_000_000_000
+    let child = std.sys.spawn_stdin(cmd)?
+    let sent: Option<()> = try child.write_all(text)
+    let done = std.sys.PipeChild.close(move child)?
+    sent.is_some() && done.status == .Code { code: 0 }
+}

@@ -1,0 +1,107 @@
+namespace engine
+
+test "a pattern finds files as OpenCode finds them" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("like")?
+        defer std.test.TempDir.close_quiet(move t)
+        let d = std.sys.Fs.resolve(t.path())?
+        for sub in ["docs/x/y", "br"] { std.sys.Fs.make_dir_all("$d/$sub")? }
+        for f in ["docs/a.md", "docs/B.md", "docs/.h.md", "docs/t.txt", "docs/x/c.md", "docs/x/y/d.md", "br/one.md", "br/two.md", "br/3.md", "up.md"] { std.sys.write_text("$d/$f", "x")? }
+        std.sys.Fs.symlink("docs", "$d/link")?
+        for (pattern, found) in [
+            ("docs/**/*.md", "docs/.h.md docs/B.md docs/a.md docs/x/c.md docs/x/y/d.md"), ("docs/*", "docs/.h.md docs/B.md docs/a.md docs/t.txt"), ("br/{one,3}.md", "br/3.md br/one.md"), ("br/[ot]*.md", "br/one.md br/two.md"),
+            ("br/?.md", "br/3.md"), ("./up.md", "up.md"), ("docs", ""), ("docs/", ""), ("nothing.md", ""), ("link/*.md", "link/.h.md link/B.md link/a.md"), ("**/c.md", "docs/x/c.md"), ("br/[!0-9]*", "br/one.md br/two.md"), ("$d/br/3.md", "br/3.md"),
+        ] {
+            let all = files_like(d, pattern)
+            all.sort()
+            assert std.text.join([std.path.normalize(f)[d.len() + 1..].clone() for f in all], " ") == found
+        }
+        assert fits_part("a*b*c", "a-b-b-c") && !fits_part("a*b", "a-b-c") && fits_part("[", "[") && fits_part("*", "") && fits_part("[]x]", "]")
+    }
+}
+
+priv fn told_with(rules: Vec<(str, str)>, skills: Vec<(str, str)>, date: str) -> Told {
+    Told { rules: [Rules { path: r.0.clone(), text: r.1.clone() } for r in rules], skills: [ToldItem { id: s.0.clone(), lines: s.1.clone() } for s in skills], date: date.clone() }
+}
+
+test "what changes is told as OpenCode tells it" {
+    let long = "One.\nTwo.\nThree.\nFour.\nFive.\nSix.\nSeven, which is a longer line than the others are, so that all of it again takes more room than what is different.\n"
+    let old = told_with([("/p/AGENTS.md", "One.\n"), ("/p/x.md", "x\n")], [("a", "  A"), ("b", "  B"), ("c", "  C")], "Mon Dec 28 2026")
+    assert old.news(old) == ("", [])
+    let (text, names) = told_with([("/p/AGENTS.md", "Two.\n"), ("/q/y.md", "y\n")], [("a", "  A"), ("b", "  Bb"), ("d", "  D"), ("e", "  E")], "Tue Dec 29 2026").news(old)
+    assert text == "New skills are available in addition to those previously listed:\n  D\n  E\nThe following skills have changed. Each entry replaces the previously listed skill with the same ID:\n  Bb\nThe following skill IDs are no longer available and must not be used: c.\n\nThe instructions from /p/x.md no longer apply.\n\nNew instructions apply from:\nInstructions from: /q/y.md\ny\n\n\nThe instructions changed:\nInstructions from: /p/AGENTS.md\nTwo.\n\n\nToday's date is now: Tue Dec 29 2026"
+    assert names == ["core/skill-guidance", "core/instructions", "core/date"]
+    // Only what is different, when that is shorter.
+    let (less, _) = told_with([("/p/AGENTS.md", long.replace("Three.", "THREE."))], [], "").news(told_with([("/p/AGENTS.md", long)], [], ""))
+    assert less == "The instructions from /p/AGENTS.md changed. Here's the diff:\n```diff\n@@ -1,6 +1,6 @@\n One.\n Two.\n-Three.\n+THREE.\n Four.\n Five.\n Six.\n```"
+    assert told_with([], [], "x").news(old).0 == "Skill guidance is no longer available. Do not use any previously listed skill.\n\nPreviously loaded instructions no longer apply.\n\nToday's date is now: x"
+    assert told_with([], [("a", "  A")], "").news(Told {}).0.starts_with("Skills provide specialized instructions") && inside_tags("<a> & b") == "&lt;a&gt; &amp; b"
+    for (day, said) in [(20_816i64, "Tue Dec 29 2026"), (0, "Thu Jan 01 1970"), (19_782, "Thu Feb 29 2024"), (20_454, "Thu Jan 01 2026")] { assert day_text(std.time.at_offset(std.time.Timestamp { ns: day * 86_400_000_000_000 }, 0).date) == said }
+}
+
+test "where a page leads that has moved" {
+    for (url, to, at) in [("https://a.example/x/y", "/z", "https://a.example/z"), ("https://a.example/x/y", "z", "https://a.example/x/z"), ("https://a.example", "z", "https://a.example/z"), ("https://a.example/x", "http://b.example/", "http://b.example/"), ("https://a.example/x", "//b.example/q", "https://b.example/q")] { assert page_from(url, to) == at }
+}
+
+test "a session keeps the words it began with, and hears of changes while it works" {
+    let first = Stage {
+        tools: [StageTool { name: "read" }],
+        replies: [calling([("read", "{\"path\":\"sub/deep/a.txt\"}")]), [.Until { what: "go" }, .Say { delta: .CallStart { id: "c", name: "read" } }, .Say { delta: .CallArgs { id: "c", json: "{\"path\":\"sub/b.txt\"}" } }, done(.ToolCalls)], answers("Done."), answers("More."), answers("Again."), answers(SUM), answers("After.")],
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("told")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.sys.Fs.resolve(t.path())?
+        for sub in [".git", "sub/deep", "out"] { std.sys.Fs.make_dir_all("$base/$sub")? }
+        for (f, text) in [(".git/HEAD", "ref: refs/heads/main"), ("AGENTS.md", "Be kind."), ("sub/CLAUDE.md", "Sub rules."), ("sub/deep/AGENTS.md", "Deep rules."), ("sub/deep/a.txt", "a"), ("sub/b.txt", "b")] { std.sys.write_text("$base/$f", text)? }
+        perform(stage_setup(base, false)) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "go")
+            while asked_of("m1").len() < 2 { if p.read().is_none() { break } }
+            std.sys.write_text("$base/AGENTS.md", "Be brief.") ?? ()
+            lets_go("go")
+            assert p.ends(sid, 1)
+            let kinds = [m.kind for m in saved(sid)]
+            assert kinds == [.User, .Assistant, .Report, .Assistant, .Report, .Assistant]
+            // Both folders that were looked into, the nearest first, and each only once.
+            assert reports_in(sid) == ["Instructions from: $base/sub/deep/AGENTS.md\nDeep rules.\n\nInstructions from: $base/sub/CLAUDE.md\nSub rules.", "<system-update>\nThe instructions changed:\nInstructions from: $base/AGENTS.md\nBe brief.\n</system-update>"]
+            assert saved(sid)[2].about == "Loaded sub/deep/AGENTS.md, sub/CLAUDE.md" && saved(sid)[4].about == "Instructions updated: core/instructions"
+            p.says(sid, "again")
+            assert p.ends(sid, 2)
+            let asked = asked_of("m1")
+            assert asked.len() == 4 && asked.all({ c => c.system == asked[0].system }) && asked[0].system.contains("Instructions from: $base/AGENTS.md\nBe kind.")
+            // What was undone together with its message has to be told again.
+            Curtain.open { mut s => for x in mut s.sessions { if x.info.id == sid { x.messages.truncate(4) } } }
+            p.says(sid, "once more")
+            assert p.ends(sid, 3) && reports_in(sid).len() == 2 && reports_in(sid)[1].contains("Be brief.")
+            // A summary starts anew.
+            let _ = p.post("/api/session/$sid/compact", "{}")
+            assert p.ends(sid, 4)
+            p.says(sid, "and now")
+            assert p.ends(sid, 5)
+            let last = asked_of("m1")
+            assert last[last.len() - 1].system.contains("Instructions from: $base/AGENTS.md\nBe brief.") && reports_in(sid).len() == 2
+            // What is kept goes with the session.
+            assert std.sys.Fs.exists(told_file("$base/data", sid)) ?? false
+        }
+    }
+}
+
+test "a link in a project is followed out of it only after a yes to that file" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("links")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.sys.Fs.resolve(t.path())?
+        std.sys.Fs.make_dir_all("$base/p")?
+        std.sys.write_text("$base/private.md", "secret")?
+        std.sys.write_text("$base/p/plain.md", "plain")?
+        std.sys.Fs.symlink("$base/private.md", "$base/p/notes.md")?
+        let own: Vec<Named> = [Named { text: "notes.md", dir: "$base/p", voice: .Project }, Named { text: "plain.md", dir: "$base/p", voice: .Project }]
+        let s = Settings { small: Small { instructions: own }, trust: .Off }
+        assert named_files(s, "$base/p", "$base/home") == ["$base/private.md", "$base/p/plain.md"]
+        assert named_links(s, Place { root: "$base/p", home: "$base/home", data: "$base/data" }, std.sys.EnvMap.empty()) == ["$base/private.md"]
+        for trust in [Trust.Open, .No, .Yes] { assert named_files(Settings { trust, ..s.clone() }, "$base/p", "$base/home") == ["$base/p/plain.md"] }
+        let yes = Settings { trust: .Yes, wants: [Claim { words: "read $base/private.md", print: "" }], ..s.clone() }
+        assert named_files(yes, "$base/p", "$base/home") == ["$base/private.md", "$base/p/plain.md"]
+    }
+}

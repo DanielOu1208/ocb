@@ -1,0 +1,53 @@
+namespace ocb
+
+/// This program's own start.
+extern service Itself {
+    @target(os: "macos")
+    fn set_env(name: std.ffi.CStr, value: std.ffi.CStr, over: i32) -> i32 = "setenv";
+    @target(os: "macos")
+    fn unset_env(name: std.ffi.CStr) -> i32 = "unsetenv";
+    @target(os: "macos")
+    fn path(@ptr mut into: [u8], mut size: u32) -> i32 = "_NSGetExecutablePath";
+    @target(os: "macos")
+    fn args() -> std.ffi.Ptr<u64> = "_NSGetArgv";
+    @target(os: "macos")
+    fn start(@ptr path: [u8], args: u64) -> i32 = "execv";
+    @target(os: "macos")
+    fn send_signal(pid: i32, signal: i32) -> i32 = "kill";
+}
+
+/// The names of the settings that `start_small` made for itself.
+priv const OWN_START: str = "OCB_STARTED_WITH"
+
+/// Starts the program anew with settings that one on macOS can only be given from outside, and forgets them there,
+/// because the commands it runs must not see them. That takes a millisecond. What somebody has set already stays.
+///
+/// - The system's stores for memory are made for programs with much of it on many processors. For small ones there is
+///   another way, which its own services use: 250 KB less on the home screen, and 500 KB after a long reply.
+/// - The system takes back big blocks of memory when they are freed. macOS 27 keeps every one of them for good
+///   otherwise, and ignores the usual request to let go: 100 MB after one prompt of 5 MB.
+/// - Threads end that had nothing to do for 5 seconds. There is room for one idle thread per processor otherwise, for
+///   good, and each keeps some 100 KB. It also means that two tasks may compute at once and a third waits until one of
+///   them pauses. Nearly all of them only wait for something, and those do not count.
+fn start_small() needs { std.sys.Env, std.Unsafe, Itself } {
+    if !(std.os.target() is .MacOs) { return }
+    if std.sys.Env.var(OWN_START) is .Some(mine) { forget_start(mine); return }
+    let path: [u8; 4096] = [0; 4096]
+    let size: u32 = 4096
+    if Itself.path(mut path, mut size) != 0 { return }
+    let mine = ""
+    if std.sys.Env.var("MallocSpaceEfficient").is_none() && Itself.set_env(c"MallocSpaceEfficient", c"1", 1) == 0 { mine.push("s") }
+    if std.sys.Env.var("MallocLargeCache").is_none() && Itself.set_env(c"MallocLargeCache", c"0", 1) == 0 { mine.push("l") }
+    if std.sys.Env.var("BLOOD_THREADS").is_none() && Itself.set_env(c"BLOOD_THREADS", c"2", 1) == 0 { mine.push("t") }
+    let noted = provide { std.mem.Arena } { Itself.set_env(c"OCB_STARTED_WITH", std.ffi.CStr.from_str(mine) ?? c"", 1) }
+    if noted == 0 { let _ = Itself.start(path, Itself.args().read()) }
+    // Only here when that failed. Then things stay as they were.
+    forget_start(mine)
+}
+
+priv fn forget_start(mine: str) needs { std.Unsafe, Itself } {
+    if mine.contains("s") { let _ = Itself.unset_env(c"MallocSpaceEfficient") }
+    if mine.contains("l") { let _ = Itself.unset_env(c"MallocLargeCache") }
+    if mine.contains("t") { let _ = Itself.unset_env(c"BLOOD_THREADS") }
+    let _ = Itself.unset_env(c"OCB_STARTED_WITH")
+}

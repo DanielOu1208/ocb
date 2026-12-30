@@ -1,0 +1,115 @@
+namespace engine
+
+// Sessions as files, and those that the person has in OpenCode.
+
+/// Lays out OpenCode's database for a home folder.
+priv fn lay_foreign(y: Try, more: str = "") -> str needs { Io } {
+    std.sys.Fs.make_dir_all("${y.place.home}/.local/share/opencode") ?? ()
+    let sql = std.sys.Fs.read_text("testdata/opencode.sql") ?? ""
+    let _ = std.sys.write_text("${y.place.home}/made.sql", "${sql.replace("FOLDER", y.place.root)}\n$more") ?? ()
+    sh("${y.place.home}/.local/share/opencode", "/usr/bin/sqlite3 opencode.db < ${y.place.home}/made.sql")
+}
+
+priv const OLD: str = "ses_d3f3d0305ffezjCGV809szKKD9"
+
+priv fn listed_in(mut p: Person, query: str) -> str {
+    let v = p.tries("GET", "/api/session?$query").1
+    std.text.join([ocb.text_at(v.at(i) ?? std.json.Value.Null, "title") for i in 0..v.len()], ", ")
+}
+
+test "OpenCode's sessions are listed, and one that is opened is copied" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Live } {
+        assert trying(PLAIN, "") { y =>
+            assert lay_foreign(y) == ""
+            keep_session(y, "ses_a", [prompted("msg_1", "one")]) ?? ()
+            let theirs = "${y.place.home}/.local/share/opencode"
+            let before = sh(theirs, "shasum *; ls -laT | awk '{print $$5,$$8,$$10}'")
+            let here = ocb.encoded(y.place.root)
+            perform(try_setup(y)) { mut p =>
+                assert listed_in(mut p, "directory=$here&parentID=null&archived=false") == "It's an old one, Tidy up"
+                assert listed_in(mut p, "parentID=null") == "It's an old one, Put away, 100% elsewhere, Tidy up"
+                assert listed_in(mut p, "archived=true") == "Put away" && listed_in(mut p, "search=%27S%20AN") == "It's an old one" && listed_in(mut p, "limit=1") == "It's an old one"
+                assert ocb.text_at(p.tries("GET", "/api/session?limit=1").1.at(0) ?? std.json.Value.Null, "origin") == "opencode"
+                // Nothing is copied for a list.
+                assert !(std.sys.Fs.exists("${y.place.data}/sessions/$OLD.jsonl") ?? true)
+                // Several ask at once when a session opens.
+                for n in 501..504 { let _ = p.calls.send(Call { number: n, method: "GET", path: "/api/session/$OLD${if n == 501 { "/message?limit=0" } else { "" }}", body: "" }) }
+                let (_, info) = p.tries("GET", "/api/session/$OLD")
+                assert ocb.text_at(info, "title") == "It's an old one" && ocb.text_at(info, "origin") == "opencode" && ocb.money_at(info, "cost") == ocb.money_of("0.0369") && under(info, "tokens", "input") == ""
+                assert kept_ids(mut p, OLD) == "msg_a1 msg_a2 msg_a4 msg_a5 msg_a6 msg_a7"
+                assert listed_in(mut p, "directory=$here&parentID=$OLD") == "Look around"
+                assert p.tries("GET", "/api/session/ses_nowhere").0 == 404 && p.tries("GET", "/api/session/ses_x'; drop table session_v2").0 == 404
+                assert under(p.tries("GET", "/api/session/ses_d3f3d0305ffeelsewhereelsew").1, "revert", "messageID") == "msg_e2"
+                assert p.tries("PATCH", "/api/session/$OLD", "{\"title\":\"Mine now\"}").0 == 204
+                assert listed_in(mut p, "directory=$here&parentID=null&archived=false").contains("Mine now")
+            }
+            assert sh(theirs, "shasum *; ls -laT | awk '{print $$5,$$8,$$10}'") == before
+            let s = load_session(y.place.data, OLD) ?? Session { info: SessionInfo { id: "", directory: "" }, messages: [] }
+            assert s.info.origin == "opencode" && s.info.project == y.place.root && s.messages.len() == 6
+            // A picture is a file here, and the words that stand for it are there.
+            assert s.messages[0].files.len() == 1 && s.messages[0].files[0].mention == "[Image 1]" && s.messages[0].files[0].mime == "image/png" && read_blob(y.place.data, s.messages[0].files[0].hash).is_some()
+            assert s.messages[0].text == "a question from before, with 'quotes' and [Image 1]\nand a line"
+            let reply = s.messages[1]
+            assert reply.variant == "high" && reply.finish == .ToolCalls && reply.pieces.len() == 4 && reply.tree_before.is_empty()
+            assert reply.pieces[2] is .Tool { name, args, state, text, files, .. } && name == "read" && args == "{\"path\":\"a.txt\"}" && state == .Done && text == "hello\nworld" && files.len() == 1
+            assert reply.pieces[3] is .Tool { state: other, error, .. } && other == .Failed && error == "It failed"
+            assert s.messages[3].ran is .Some(r) && r.command == "echo hi" && r.exit == .Some(0) && s.messages[3].text == "hi\n"
+            assert to_turns(s.messages).len() > 2
+        }
+    }
+}
+
+test "a database that somebody writes to, one that is not understood, and none" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Live } {
+        assert trying(PLAIN, "") { y =>
+            assert lay_foreign(y) == ""
+            let theirs = "${y.place.home}/.local/share/opencode"
+            // What was written last is not in the file itself yet: whoever wrote it had no time to put it there.
+            let _ = sh(theirs, "/usr/bin/sqlite3 opencode.db \"pragma journal_mode=wal\" \"pragma wal_autocheckpoint=0\" \"update session_v2 set title='Written just now' where id='$OLD'\" '.shell kill -9 $$PPID' > /dev/null 2>&1 || true; test -s opencode.db-wal")
+            let before = sh(theirs, "shasum opencode.db opencode.db-wal")
+            perform(try_setup(y)) { mut p => assert listed_in(mut p, "limit=1") == "Written just now" }
+            assert sh(theirs, "shasum opencode.db opencode.db-wal") == before
+        }
+        assert trying(PLAIN, "") { y =>
+            assert lay_foreign(y, "alter table session_v2 rename column directory to folder;") == ""
+            keep_session(y, "ses_a", [prompted("msg_1", "one")]) ?? ()
+            perform(try_setup(y)) { mut p =>
+                assert listed_in(mut p, "limit=5") == "Tidy up"
+                assert ocb.text_at(p.sees("session.foreign.failed"), "message") == "Your OpenCode sessions are not listed: its database has a form that ocb does not know"
+                assert p.tries("GET", "/api/session/$OLD").0 == 503
+            }
+            sh("${y.place.home}/.local/share/opencode", "echo nonsense > opencode.db")
+            perform(try_setup(y)) { mut p =>
+                assert listed_in(mut p, "limit=5") == "Tidy up" && ocb.text_at(p.sees("session.foreign.failed"), "message").starts_with("Your OpenCode sessions are not listed: ")
+            }
+        }
+    }
+}
+
+test "a session goes into a file and comes back the same" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Live } {
+        assert trying(PLAIN, "") { y =>
+            assert lay_foreign(y) == ""
+            perform(try_setup(y)) { mut p =>
+                let (code, whole) = p.tries("GET", "/api/experimental/session/$OLD/export")
+                assert code == 200
+                assert !whole.encode().contains("media:")
+                assert p.tries("POST", "/api/experimental/session/import", whole.encode()).0 == 409
+                let copy = whole.encode().replace(OLD, "ses_new")
+                let (made, info) = p.tries("POST", "/api/experimental/session/import", copy)
+                assert made == 200 && ocb.text_at(info, "id") == "ses_new" && under(info, "location", "directory") == y.place.root
+                let again = p.tries("GET", "/api/session/ses_new/export").1
+                // The time of its last use is that of coming in.
+                assert (again.get("messages") ?? std.json.Value.Null) == (whole.get("messages") ?? std.json.Value.Null)
+                assert ocb.money_at(again.get("info") ?? std.json.Value.Null, "cost") == ocb.money_of("0.0369")
+                assert p.tries("POST", "/api/session/import", "{\"info\":{\"id\":\"../x\"},\"messages\":[]}").0 == 400 && p.tries("POST", "/api/session/import", "{}").0 == 400
+                assert p.tries("POST", "/api/session/import", "{\"info\":{\"id\":\"ses_kid\",\"parentID\":\"ses_none\"},\"messages\":[]}").0 == 404
+                // Without what anybody said.
+                let (_, clean) = p.tries("GET", "/api/session/ses_new/export?sanitize=true")
+                let text = clean.encode()
+                for word in ["quotes", "I will look", "hello", "a.txt", "It failed", "echo hi", "Found it", "old one", y.place.root] { assert !text.contains(word) }
+                assert text.contains("[redacted:text:msg_a1]") && text.contains("[redacted:session-title:ses_new]") && text.contains("tool-input:msg_a2")
+            }
+        }
+    }
+}

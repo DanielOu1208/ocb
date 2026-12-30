@@ -1,0 +1,27 @@
+namespace engine
+
+test "a plugin goes into the list of the settings, and all else stays as it was written" {
+    for (text, want) in [
+        ("", "{\n  \"plugins\": [\"new\"]\n}\n"), ("{\"a\": 1}", "{\"a\": 1,\n  \"plugins\": [\"new\"]\n}"), ("{\"plugins\": []}", "{\"plugins\": [\"new\"]}"),
+        ("{\"plugins\": [\"x\", {\"package\": \"y\"}]}", "{\"plugins\": [\"x\", {\"package\": \"y\"}, \"new\"]}"),
+        ("{\n  \"plugins\": [\n    \"x\", // mine\n    /* , */ \"y\", // last\n  ],\n}\n", "{\n  \"plugins\": [\n    \"x\", // mine\n    /* , */ \"y\", \"new\", // last\n  ],\n}\n"),
+        ("{\n  \"plugins\": [\n    \"x\" // mine\n  ]\n}\n", "{\n  \"plugins\": [\n    \"x\",\n    \"new\" // mine\n  ]\n}\n"),
+        ("\u{feff}{\"é\": \"plugins\", \"plugins\": [\"é\"]}", "\u{feff}{\"é\": \"plugins\", \"plugins\": [\"é\", \"new\"]}"),
+    ] {
+        let new = with_entry(text, "plugins", .None, "new") ?? "nothing"
+        assert new == want
+        let list = listed_plugins(new, "plugins")
+        assert list[list.len() - 1] == "new" && list.len() == listed_plugins(text, "plugins").len() + 1
+    }
+    for bad in ["[1]", "nonsense", "{\"plugins\": 5}", "{\"plugins\": {}}"] { assert with_entry(bad, "plugins", .None, "new").is_none() }
+}
+
+test "another version of a plugin takes the place of the one before, and keeps its options" {
+    let text = "{\"plugins\": [\"x@1\", {\"options\": {\"package\": 1}, \"package\": \"y@1\"}, [\"z@1\", {\"a\": 2}]] /* all */}"
+    assert listed_plugins(text, "plugins") == ["x@1", "y@1", "z@1"]
+    let new = text.clone()
+    for (i, to) in [(0u64, "x@2"), (1, "y@2"), (2, "z@2")] { new = with_entry(new, "plugins", .Some(i), to) ?? "nothing" }
+    assert new == text.replace("@1", "@2")
+    assert with_entry(text, "plugins", .Some(3), "x").is_none()
+    for (target, name) in [("a", "a"), ("a@1.2", "a"), ("@s/a@latest", "@s/a"), ("@s/a", "@s/a"), ("github:me/a", "")] { assert package_name(target) == name }
+}

@@ -1,0 +1,414 @@
+namespace ocb
+
+// Where the parts of the app meet the rest of it. Seven parts have the same functions, each in a file of its
+// own: `access` in modes.blood, `turn` in shells.blood, and `past`, `choose`, `words`, `compose` and `read` in
+// files of their name. What a command or a menu needs is asked of the part it belongs to. Tabs, themes, MCP
+// servers, plugins and subagents have only the functions they need.
+
+/// Something short under the prompt, such as a server that needs a sign-in.
+@derive(Eq, Show)
+pub struct Note {
+    pub text: str
+    pub ink: Ink = .Muted
+    /// The menu that a click on it opens.
+    pub opens: Menu = .None
+}
+
+/// Everything that can be open over the chat.
+@derive(Copy, Eq, Show)
+pub enum Menu {
+    None
+    Slash, Commands, Models, Sessions, Agents, Connect, Key, Project, Themes, Mcp, Plugins, Children, Login, Files
+    // turn
+    Shells
+    // past
+    Rename, Fork, Export, Exported, Worktrees, WorktreeName, Sure
+    // choose
+    Variants, Open, Accounts, SideAsk, Answer, Goal
+    // words
+    Skills, Settings, Status, Help, Debug
+    // compose
+    Stash, Queued, Folders
+    // read
+    Timeline, Message, Output, DiffSource, DiffBase, DiffHelp
+    // access
+    Stats
+}
+
+/// One entry of a menu.
+@derive(Eq, Show)
+pub struct Item {
+    pub key: str
+    pub label: str
+    /// What stands behind the name.
+    pub note: str = ""
+    /// The heading it stands under.
+    pub group: str = ""
+    /// A sign before the name.
+    pub mark: str = ""
+    /// What stands at the right edge.
+    pub end: str = ""
+    /// Other words that find it.
+    pub search: str = ""
+    /// More about it, below the list while it is highlighted.
+    pub more: str = ""
+    /// Whether choosing it does harm, so that it is red.
+    pub danger: bool = false
+}
+
+/// How a list looks.
+@derive(Eq, Show)
+pub struct ListLook {
+    pub title: str
+    /// What stands in the empty search box, and in place of an empty list.
+    pub hint: str = "Search"
+    /// Whether the search box stands in the place of the title.
+    pub in_title: bool = false
+    /// Whether there is nothing to search for, and no search box.
+    pub short: bool = false
+    pub empty: str = "No results"
+    /// The line below the list: what the keys do.
+    pub foot: str = ""
+    /// Columns: 60, 88 or 116.
+    pub wide: u64 = 60
+    /// Whether entries stand under their headings while nothing is typed. Entries of a heading have to follow each other.
+    pub groups: bool = false
+    /// Whether the entries that fit best come first. Otherwise they keep their order.
+    pub ranked: bool = true
+    /// The key of the entry that is in use. It has a dot, and is highlighted when the list opens.
+    pub current: str = ""
+}
+
+/// The part that has a menu.
+fn Menu.area(m: Menu) -> Area {
+    match m {
+        .None => .App,
+        .Slash | .Commands | .Files | .Stash | .Queued | .Folders => .Compose,
+        .Models | .Sessions | .Agents | .Connect | .Key | .Login | .Variants | .Open | .Accounts | .SideAsk | .Answer | .Goal => .Choose,
+        .Project | .Stats => .Access,
+        .Themes => .Looks,
+        .Mcp => .Mcp,
+        .Plugins => .Plugins,
+        .Children => .Children,
+        .Shells => .Turn,
+        .Rename | .Fork | .Export | .Exported | .Worktrees | .WorktreeName | .Sure => .Past,
+        .Skills | .Settings | .Status | .Help | .Debug => .Words,
+        .Timeline | .Message | .Output | .DiffSource | .DiffBase | .DiffHelp => .Read,
+    }
+}
+
+/// Whether a menu is a list to search and pick from, which `draw_dialog` draws. Others draw themselves in
+/// `P_page`. What is typed there goes to `App.filter`, and Enter gives it to `P_picked`.
+fn Menu.is_list(m: Menu) -> bool { !(m is .None | .Slash | .Files | .Folders | .Key | .Login | .Project | .Rename | .Export | .Exported | .WorktreeName | .Sure | .SideAsk | .Answer | .Goal | .Status | .Help | .Debug | .Output | .DiffHelp | .Stats) }
+
+/// Whether a menu opens above the prompt while the person goes on typing in it.
+fn Menu.is_inline(m: Menu) -> bool { m is .Slash | .Files | .Folders }
+
+// --- Commands ---
+
+fn App.part_run(mut a: App, area: Area, id: str, text: str) -> Option<tui.Action> {
+    match area {
+        .Access => a.access_run(id, text),
+        .Turn => a.turn_run(id, text),
+        .Past => a.past_run(id, text),
+        .Choose => a.choose_run(id, text),
+        .Words => a.words_run(id, text),
+        .Compose => a.compose_run(id, text),
+        .Read => a.read_run(id, text),
+        .Tabs => a.tabs_run(id),
+        .Looks => a.looks_run(id),
+        .Mcp => a.mcp_run(id),
+        .Plugins => a.plugins_run(id),
+        .Children => a.children_run(id),
+        .App => .None,
+    }
+}
+
+fn App.part_ready(a: App, area: Area, id: str) -> bool {
+    match area {
+        .Access => a.access_ready(id),
+        .Turn => a.turn_ready(id),
+        .Past => a.past_ready(id),
+        .Choose => a.choose_ready(id),
+        .Words => a.words_ready(id),
+        .Compose => a.compose_ready(id),
+        .Read => a.read_ready(id),
+        .Tabs => a.tabs_ready(id),
+        .Looks => id is "theme.switch" | "theme.switch_mode",
+        .Mcp => a.mcp_ready(id),
+        .Plugins => id == "plugins.list",
+        .Children => a.children_ready(id),
+        .App => false,
+    }
+}
+
+/// What a command is called now.
+pub fn App.title_of(a: App, id: str) -> str {
+    let i = command_at(id) ?? return id.clone()
+    let now: Option<str> = match COMMANDS[i].area {
+        .Access => a.access_title(id),
+        .Turn => a.turn_title(id),
+        .Past => a.past_title(id),
+        .Choose => a.choose_title(id),
+        .Looks => if id == "theme.switch_mode" { .Some(if a.looks.is_dark() { "Switch to light mode" } else { "Switch to dark mode" }) } else { .None },
+        .Words => a.words_title(id),
+        .Compose => a.compose_title(id),
+        .Read => a.read_title(id),
+        _ => .None,
+    }
+    now ?? COMMANDS[i].title.clone()
+}
+
+// --- Menus ---
+
+fn App.part_look(a: App, m: Menu) -> ListLook {
+    match m.area() {
+        .Access => a.access_look(m),
+        .Turn => a.turn_look(m),
+        .Past => a.past_look(m),
+        .Choose => a.choose_look(m),
+        .Words => a.words_look(m),
+        .Compose => a.compose_look(m),
+        .Read => a.read_look(m),
+        .Looks => a.looks_look(),
+        .Mcp => a.mcp_look(),
+        .Plugins => a.plugins_look(),
+        .Children => a.children_look(),
+        _ => ListLook { title: "" },
+    }
+}
+
+fn App.part_items(a: App, m: Menu) -> Vec<Item> {
+    match m.area() {
+        .Access => a.access_items(m),
+        .Turn => a.turn_items(m),
+        .Past => a.past_items(m),
+        .Choose => a.choose_items(m),
+        .Words => a.words_items(m),
+        .Compose => a.compose_items(m),
+        .Read => a.read_items(m),
+        .Looks => a.theme_items(),
+        .Mcp => a.mcp_items(),
+        .Plugins => a.plugin_items(),
+        .Children => a.child_items(),
+        _ => [],
+    }
+}
+
+/// Asks for what a menu shows when it opens.
+fn App.part_opened(mut a: App, m: Menu) {
+    match m.area() {
+        .Access => a.access_opened(m),
+        .Turn => a.turn_opened(m),
+        .Past => a.past_opened(m),
+        .Choose => a.choose_opened(m),
+        .Words => a.words_opened(m),
+        .Compose => a.compose_opened(m),
+        .Read => a.read_opened(m),
+        .Looks => a.themes_opened(),
+        .Mcp => a.mcp_opened(),
+        .Plugins => a.plugins_opened(),
+        .Children => a.children_opened(),
+        _ => {},
+    }
+}
+
+/// Another entry of the open menu is highlighted now.
+fn App.part_moved(mut a: App) {
+    let m = a.menu
+    match m.area() {
+        .Access => a.access_moved(m),
+        .Turn => a.turn_moved(m),
+        .Past => a.past_moved(m),
+        .Choose => a.choose_moved(m),
+        .Words => a.words_moved(m),
+        .Compose => a.compose_moved(m),
+        .Read => a.read_moved(m),
+        .Looks => a.theme_moved(),
+        _ => {},
+    }
+}
+
+/// Does what choosing an entry of a menu means. The menu is closed already.
+fn App.part_picked(mut a: App, m: Menu, key: str) -> tui.Action {
+    match m.area() {
+        .Access => return a.access_picked(m, key),
+        .Turn => return a.turn_picked(m, key),
+        .Past => return a.past_picked(m, key),
+        .Choose => return a.choose_picked(m, key),
+        .Words => return a.words_picked(m, key),
+        .Compose => return a.compose_picked(m, key),
+        .Read => return a.read_picked(m, key),
+        .Looks => a.theme_picked(key),
+        .Mcp => a.mcp_picked(key),
+        .Plugins => a.plugin_picked(key),
+        .Children => a.child_picked(key),
+        _ => {},
+    }
+    .Redraw
+}
+
+/// A menu was left without choosing anything.
+fn App.part_left(mut a: App, m: Menu) {
+    match m.area() {
+        .Access => a.access_left(m),
+        .Turn => a.turn_left(m),
+        .Past => a.past_left(m),
+        .Choose => a.choose_left(m),
+        .Words => a.words_left(m),
+        .Compose => a.compose_left(m),
+        .Read => a.read_left(m),
+        .Looks => a.themes_left(),
+        _ => {},
+    }
+}
+
+/// A key in an open menu, before those of the table.
+fn App.part_key(mut a: App, m: Menu, code: u32, mods: u8, kind: u8) -> Option<tui.Action> {
+    match m.area() {
+        .Access => a.access_key(m, code, mods, kind),
+        .Turn => a.turn_key(m, code, mods, kind),
+        .Past => a.past_key(m, code, mods, kind),
+        .Choose => a.choose_key(m, code, mods, kind),
+        .Words => a.words_key(m, code, mods, kind),
+        .Compose => a.compose_key(m, code, mods, kind),
+        .Read => a.read_key(m, code, mods, kind),
+        .Plugins => a.on_plugin_key(code, mods),
+        .Children => if a.turns_list(code, mods) { a.show(.Shells); .Some(.Redraw) } else { .None },
+        _ => .None,
+    }
+}
+
+/// A paste into a menu that is not a list. False when it goes into the search box, as it does in a list.
+fn App.part_paste(mut a: App, text: str, over: bool) -> bool {
+    let m = a.menu
+    match m.area() {
+        .Access => a.access_paste(m, text, over),
+        .Turn => a.turn_paste(m, text, over),
+        .Past => a.past_paste(m, text, over),
+        .Choose => a.choose_paste(m, text, over),
+        .Words => a.words_paste(m, text, over),
+        .Compose => a.compose_paste(m, text, over),
+        .Read => a.read_paste(m, text, over),
+        _ => false,
+    }
+}
+
+/// Draws a menu that is not a list.
+fn App.part_page(mut a: App, cols: u64, rows: u64, mut v: tui.View<Msg>) {
+    let m = a.menu
+    match m.area() {
+        .Access => a.access_page(m, cols, rows, mut v),
+        .Turn => a.turn_page(m, cols, rows, mut v),
+        .Past => a.past_page(m, cols, rows, mut v),
+        .Choose => a.choose_page(m, cols, rows, mut v),
+        .Words => a.words_page(m, cols, rows, mut v),
+        .Compose => a.compose_page(m, cols, rows, mut v),
+        .Read => a.read_page(m, cols, rows, mut v),
+        _ => {},
+    }
+}
+
+// --- What comes in ---
+
+/// Asks the server something for a part. The answer goes to that part's `P_replied`, with `what` and `about`.
+fn App.ask_part(mut a: App, area: Area, method: http.Method, path: str, body: str, what: str, about: str = "") {
+    a.ask(.Area, method, path.clone(), body.clone(), "${area}\n$what\n$about")
+}
+
+/// What went wrong, from the body of a refusal.
+pub fn why_of(body: str) -> str {
+    let told = text_at(std.json.Value.parse(body) ?? std.json.Value.Null, "message")
+    fit(tidy(if told.is_empty() { body.clone() } else { told }), 160)
+}
+
+/// An answer to `ask_part`.
+priv fn App.area_replied(mut a: App, ok: bool, body: str, about: str) {
+    let one = about.find("\n") ?? return
+    let two = about.find_from("\n", one + 1) ?? return
+    let (what, rest) = (about[one + 1..two].clone(), about[two + 1..].clone())
+    match about[..one] {
+        "Area.Access" => a.access_replied(what, ok, body, rest),
+        "Area.Turn" => a.turn_replied(what, ok, body, rest),
+        "Area.Past" => a.past_replied(what, ok, body, rest),
+        "Area.Choose" => a.choose_replied(what, ok, body, rest),
+        "Area.Words" => a.words_replied(what, ok, body, rest),
+        "Area.Compose" => a.compose_replied(what, ok, body, rest),
+        "Area.Read" => a.read_replied(what, ok, body, rest),
+        _ => {},
+    }
+}
+
+/// The program that had the terminal has ended, and `why` it failed if it did.
+fn App.came_back(mut a: App, then: Area, why: str) { a.area_replied(why.is_empty(), why, "$then\naway\n") }
+
+/// A time that `wake_in` asked for has come.
+fn App.part_rang(mut a: App, alarm: Alarm) {
+    a.access_rang(alarm)
+    a.turn_rang(alarm)
+    a.past_rang(alarm)
+    a.choose_rang(alarm)
+    a.words_rang(alarm)
+    a.compose_rang(alarm)
+    a.read_rang(alarm)
+}
+
+/// A reply for one of the parts. `ok` is false when the engine refused, and `body` says why.
+fn App.part_replied(mut a: App, tag: Tag, ok: bool, body: str, about: str) {
+    match tag {
+        .Area => a.area_replied(ok, body, about),
+        .Project => a.project_replied(ok, body),
+        .Mcp => a.mcp_replied(ok, body, about),
+        .Plugins => a.plugins_replied(ok, body, about),
+        .Login => a.login_replied(ok, body, about),
+        .Files => a.files_found(ok, body, about),
+        .Children => a.children_replied(ok, body, about),
+        _ => {},
+    }
+}
+
+/// An event for one of the parts. True when it is only for them, and the chat has no use for it.
+fn App.part_event(mut a: App, kind: str, d: std.json.Value) -> bool {
+    a.access_event(kind, d)
+    a.turn_event(kind, d)
+    a.past_event(kind, d)
+    a.choose_event(kind, d)
+    a.words_event(kind, d)
+    a.compose_event(kind, d)
+    a.read_event(kind, d)
+    if kind.starts_with("project.settings.") { a.project_event(kind, d); return true }
+    if kind.starts_with("mcp.") { a.mcp_event(kind, d); return true }
+    if kind.starts_with("plugin.") { a.plugin_event(kind, d); return true }
+    if kind == "fs.indexed" { a.files_indexed(); return true }
+    if kind.starts_with("integration.") && kind != "integration.updated" { a.login_event(kind, d); return true }
+    false
+}
+
+/// Whether an event is about something that only a part can show, such as a command in the background.
+fn is_for_parts(kind: str) -> bool {
+    for start in ["shell.", "skill.", "reference.", "config.", "credential.", "vcs.", "worktree.", "project.", "session.forked", "session.archived", "session.unarchived"] { if kind.starts_with(start) { return true } }
+    false
+}
+
+/// Notes for the row under the prompt, the most urgent first.
+fn App.status_notes(a: App) -> Vec<Note> {
+    let out: Vec<Note> = []
+    if a.beside_note() is .Some(x) { out.push(Note { text: x.text.clone(), ink: x.ink }) }
+    if a.waiting_note() is .Some(x) { out.push(Note { text: x.text.clone(), ink: x.ink }) }
+    for n in a.access_notes() { out.push(Note { text: n.text.clone(), ink: n.ink }) }
+    for n in [a.mcp_note(), a.plugin_note(), a.child_note()] { if n is .Some(x) { out.push(Note { text: x.text.clone(), ink: x.ink }) } }
+    for list in [a.turn_notes(), a.past_notes(), a.choose_notes(), a.words_notes(), a.compose_notes(), a.read_notes()] { for n in list { out.push(n.clone()) } }
+    out
+}
+
+/// After every message and key: what has to be done outside the program.
+fn App.part_tend(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    a.tend_options()
+    a.access_tend()
+    a.turn_tend()
+    a.past_tend()
+    a.choose_tend()
+    a.words_tend()
+    a.compose_tend()
+    a.read_tend()
+}

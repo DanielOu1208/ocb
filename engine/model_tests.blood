@@ -1,0 +1,507 @@
+namespace engine
+
+// These talk to bench/fake_provider.py on this machine, never to a real provider.
+
+const TEST_KEY: str = "sk-made-up-key-123"
+
+/// Runs the fake provider while `f` works, with its address.
+pub fn with_fake(args: Vec<str>, f: (str) -> () fails E) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, E } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = ["python3", "-I", "bench/fake_provider.py", "--watch-stdin"]
+    for a in args { cmd.args.push(a.clone()) }
+    let server = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move server)
+    let out = std.bytes.Bytes.new()
+    while std.bytes.find_byte_opt(out.view_of(), '\n').is_none() {
+        if server.read_stdout_within(mut out, 20_000_000_000)? == 0 { break }
+    }
+    let url = out.to_str()?
+    f(url.trim().clone())?
+}
+
+priv fn fake(url: str, wire: Wire, id: str = "fake") -> Provider {
+    Provider { id: id.clone(), name: "Fake", base: "$url/v1", wire, env: [], key: TEST_KEY }
+}
+
+priv fn call_for(model: str) -> ModelCall {
+    ModelCall { model: model.clone(), system: "Be brief.", turns: [Turn { who: .User, blocks: [.Text("Hi")] }], tools: [] }
+}
+
+/// A reply in one line, pieces of one kind joined, so tests can compare it whole.
+priv fn tell_deltas(deltas: Vec<Delta>) -> str {
+    let out = ""
+    let last = ""
+    for d in deltas {
+        let (kind, text) = match d {
+            .Text(t) => ("text", t.clone()),
+            .Thought(t) => ("thought", t.clone()),
+            .Signature(t) => ("signature", t.clone()),
+            // Only told, and no part of the reply.
+            .ThoughtName(_) => continue,
+            .CallStart { id, name } => ("call $id", name.clone()),
+            .CallArgs { id, json } => ("args $id", json.clone()),
+            .Usage(t) => ("usage", "${t.input}/${t.output}/${t.reasoning}/${t.cache_read}/${t.cache_write}"),
+            .Finish(f) => ("finish", "$f".replace("Finish.", "")),
+        }
+        if kind != last { out.push(if out.is_empty() { "" } else { " | " }); out.push("$kind: ") }
+        out.push(text)
+        last = kind
+    }
+    out
+}
+
+/// The arguments of one call, joined.
+priv fn args_of(deltas: Vec<Delta>, want: str) -> str {
+    let out = ""
+    for d in deltas { if d is .CallArgs { id, json } && id == want { out.push(json) } }
+    out
+}
+
+priv fn deltas_of(p: Provider, call: ModelCall) -> Vec<Delta> needs { Io } fails { ModelError } {
+    let got: Vec<Delta> = []
+    let stop = std.sync.Atomic.new<bool>(false)
+    stream_model(p, call, stop) { d => got.push(d.clone()) }?
+    got
+}
+
+priv fn replied_with(p: Provider, model: str) -> str needs { Io } fails { ModelError } { tell_deltas(deltas_of(p, call_for(model))?) }
+
+/// The error a call fails with.
+/// Why there was no reply. What the provider said word for word is left out, once it was seen to hold no key.
+priv fn refused_reply(p: Provider, model: str) -> ModelError needs { Io } {
+    try {
+        let text = replied_with(p, model)?
+        ModelError { message: "no error: $text" }
+    } catch { e => ModelError { body: if e.body.contains(TEST_KEY) { "holds the key" } else { "" }, ..e } }
+}
+
+/// What the fake provider was asked so far.
+pub fn requests(url: str) -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.json.Bad } {
+    let (_, body) = http_fetch(HttpAsk { url: "$url/requests" }, 50_000_000, std.sync.Atomic.new<bool>(false))
+    std.json.Value.parse_bytes(body.view_of())?
+}
+
+test "text arrives whole over every API" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_fake([]) { url =>
+            let want = "text: Hello, wörld 🌍! Two\nlines. | usage: 40/18/12/60/0 | finish: Stop"
+            assert replied_with(fake(url, .OpenAi), "text")? == want
+            assert replied_with(fake(url, .Anthropic), "text")? == want
+            assert replied_with(fake(url, .Responses), "text")? == want
+        }?
+    }
+}
+
+test "thoughts, text and interleaved parallel calls arrive over every API" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_fake([]) { url =>
+            for wire in [Wire.OpenAi, Wire.Anthropic, Wire.Responses] {
+                let got = deltas_of(fake(url, wire), call_for("tools"))?
+                let line = tell_deltas(got)
+                let locked = "openai:{\"for\":\"${thought_owner(fake(url, wire))}\",\"id\":\"rs_1\",\"parts\":[20],\"phase\":\"\",\"data\":\"bG9ja2Vk\"}"
+                let signature = match wire { .Anthropic => " | signature: c2lnbmVk", .Responses => " | signature: $locked", .OpenAi => "" }
+                assert line.starts_with("thought: I should look first.$signature | text: Reading. | call call_a: read")
+                assert line.contains("call call_b: shell")
+                assert line.ends_with("usage: 40/18/12/60/0 | finish: ToolCalls")
+                assert args_of(got, "call_a") == "{\"path\":\"src/main.ts\"}"
+                assert args_of(got, "call_b") == "{\"command\":\"echo \\\"hé 🌍\\\"\"}"
+            }
+        }?
+    }
+}
+
+test "a reply sent one byte at a time reads the same" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_fake([]) { url =>
+            for wire in [Wire.OpenAi, Wire.Anthropic, Wire.Responses] {
+                let got = deltas_of(fake(url, wire), call_for("bytes"))?
+                assert tell_deltas(got).starts_with("thought: Hmm… 漢字")
+                assert tell_deltas(got).contains("text: Hello, wörld 🌍!")
+                assert args_of(got, "call_b") == "{\"command\":\"echo \\\"hé 🌍\\\"\"}"
+            }
+        }?
+    }
+}
+
+test "calls without arguments, hidden thoughts and early ends are told apart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_fake([]) { url =>
+            let open = fake(url, .OpenAi)
+            let claude = fake(url, .Anthropic)
+            assert replied_with(open, "no-args")? == "call call_c: list | args call_c: {} | finish: ToolCalls"
+            assert replied_with(claude, "no-args")?.starts_with("call call_c: list | args call_c: {}")
+            assert replied_with(claude, "redacted")?.starts_with("thought:  | signature: redacted:b3BhcXVl | text: Done.")
+            assert replied_with(open, "length")? == "text: cut o | finish: Length"
+            assert replied_with(claude, "length")?.ends_with("finish: Length")
+            assert replied_with(open, "filtered")? == "finish: Filtered"
+            assert replied_with(claude, "filtered")?.ends_with("finish: Filtered")
+            let newer = fake(url, .Responses)
+            assert replied_with(newer, "no-args")? == "call call_c: list | args call_c: {} | finish: ToolCalls"
+            assert replied_with(newer, "length")? == "text: cut o | finish: Length"
+            assert replied_with(newer, "filtered")? == "finish: Filtered"
+        }?
+    }
+}
+
+test "errors become short messages that never hold the key" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_fake([]) { url =>
+            for wire in [Wire.OpenAi, Wire.Anthropic, Wire.Responses] {
+                let p = fake(url, wire)
+                assert refused_reply(p, "error-401") == ModelError { status: 401, message: "Incorrect API key provided: [key]. Check it." }
+                assert refused_reply(p, "error-429") == ModelError { status: 429, message: "Slow down", retry_after_ms: 7_000, again: true }
+                assert refused_reply(p, "error-quota") == ModelError { status: 429, message: "You exceeded your current quota" }
+                assert refused_reply(p, "error-500") == ModelError { status: 500, message: "The server had an error", again: true }
+                assert refused_reply(p, "error-html") == ModelError { status: 502, message: "The provider answered with HTTP 502.", again: true }
+                assert refused_reply(p, "error-json").message == "No balance left"
+                let late = refused_reply(p, "error-stream")
+                assert late.message == "Overloaded"
+                assert late.again
+            }
+            // Nor what the settings send along in a header, here the very words of the refusal.
+            assert refused_reply(Provider { more: Extras { headers: [("x-extra", "Slow down")] }, ..fake(url, .OpenAi) }, "error-429").message == "[key]"
+        }?
+    }
+}
+
+test "a redirect is an error and is not followed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_fake([]) { url =>
+            assert refused_reply(fake(url, .OpenAi), "redirect") == ModelError { status: 307, message: "The provider's address has moved (HTTP 307)." }
+            assert requests(url)?.len() == 1
+            // Nor by one that may be asked without https.
+            assert refused_reply(Provider { more: Extras { open: ["$url/v1", "http://192.0.2.1/v1"] }, ..fake(url, .OpenAi) }, "redirect").status == 307 && requests(url)?.len() == 2
+        }?
+    }
+}
+
+test "a reply that breaks off says so and may be tried again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_fake([]) { url =>
+            for wire in [Wire.OpenAi, Wire.Anthropic, Wire.Responses] {
+                let dropped = refused_reply(fake(url, wire), "drop")
+                assert dropped.again
+                assert dropped.message == "The connection to ${url[7..]} was lost."
+                let ended = refused_reply(fake(url, wire), "end-early")
+                assert ended.again
+                assert ended.message == "The reply ended before it was finished."
+            }
+        }?
+    }
+}
+
+test "a server that is not there may be tried again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let e = refused_reply(fake("http://127.0.0.1:1", .OpenAi), "text")
+        assert e == ModelError { message: "Can't connect to 127.0.0.1:1.", again: true }
+    }
+}
+
+test "a silent server is given up on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_fake([]) { url =>
+            for model in ["stall", "silent"] {
+                let stop = std.sync.Atomic.new<bool>(false)
+                let why = ModelError { message: "no error" }
+                try { stream_model_within(fake(url, .OpenAi), call_for(model), stop, 300_000_000, { _ => () })? } catch { e => { why = e } }
+                assert why.message == "${url[7..]} stopped answering."
+                assert why.again
+            }
+        }?
+    }
+}
+
+test "stopping ends a waiting reply within 100 ms, kills curl, and the key shows in no argument" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_fake([]) { url =>
+            let p = fake(url, .OpenAi)
+            p.key = "sk-only-in-this-test-42"
+            let stop = std.sync.Atomic.new<bool>(false)
+            let heard = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move heard)
+            let processes = ""
+            let asked: u64 = 0
+            let ended: u64 = 0
+            scope {
+                let job = fork {
+                    let ok: Option<()> = try stream_model(p, call_for("stall"), stop) { _ => heard.notify_all() }
+                    (std.sys.Clock.now(), ok.is_some())
+                }
+                let _ = heard.wait_timeout(20_000_000_000)
+                let ps = std.sys.command("/bin/ps")
+                ps.args = ["-axww", "-o", "args="]
+                let listed: Option<std.sys.Output> = try std.sys.Process.run(ps)
+                if listed is .Some(o) { processes = o.stdout.clone() }
+                asked = std.sys.Clock.now()
+                stop.store(true, .Release)
+                let (at, ok) = std.tasks.Task.join_ok(move job)
+                assert ok
+                ended = at
+            }
+            assert processes.contains("/usr/bin/curl -q --config -")
+            assert !processes.contains(p.key)
+            assert ended - asked < 100_000_000
+            // The server sees the connection close.
+            assert http_fetch(HttpAsk { url: "$url/hung-up" }, 100, std.sync.Atomic.new<bool>(false)).0 == 200
+        }?
+    }
+}
+
+test "keys and addresses that could change curl's configuration are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_fake([]) { url =>
+            for key in ["a\noutput = \"/tmp/x\"", "a\"b", "a\\b", "a\rb", "a\tb", "ключ"] {
+                let p = fake(url, .OpenAi)
+                p.key = key.clone()
+                let e = refused_reply(p, "text")
+                assert e.message == "The API key holds characters a key cannot have"
+                assert !e.again
+            }
+            assert requests(url)?.len() == 0
+        }?
+        for base in ["http://example.com/v1", "http://localhost@example.com/v1", "http://localhost.example.com/v1", "http://127.0.0.1:80@example.com", "ftp://localhost/", "file:///etc/passwd", "https://a b/", "https://a\"\noutput = \"x", "", "localhost:80"] {
+            let p = fake("", .OpenAi)
+            p.base = base.clone()
+            assert refused_reply(p, "text").message.starts_with("The provider's address")
+        }
+    }
+}
+
+test "http is only for this machine" {
+    assert http_refusal(HttpAsk { url: "https://api.example.com/v1" }) == ""
+    assert http_refusal(HttpAsk { url: "http://localhost:11434/v1" }) == ""
+    assert http_refusal(HttpAsk { url: "http://[::1]:80/v1" }) == ""
+    assert http_refusal(HttpAsk { url: "http://10.0.0.1/v1" }) != "" && http_refusal(HttpAsk { url: "http://10.0.0.1/v1", open: true }) == ""
+    // One that a catalogue leads to gets no leave, also for a provider that has it for its own address.
+    let own = Provider { id: "nas", name: "", base: "http://a.nas.example/v1", wire: .OpenAi, env: [], key: "made-up", more: Extras { open: ["http://a.nas.example/v1"] } }
+    assert own.is_open() && own.at_place("http://b.nas.example/v1", "@ai-sdk/anthropic").is_none() && !Provider { base: "http://b.nas.example/v1", ..own.clone() }.is_open()
+    assert http_config(HttpAsk { url: "https://a.b/" }).contains("connect-timeout = 10\n")
+    assert http_config(HttpAsk { url: "https://a.b/", idle_ns: 5_000_000_000 }).contains("speed-limit = 1\nspeed-time = 35\n")
+    assert http_config(HttpAsk { url: "https://a.b/" }).contains("proto = \"=https\"\n")
+    assert http_config(HttpAsk { url: "http://localhost/" }).contains("proto = \"=http\"\nnoproxy = \"*\"\n")
+}
+
+/// A conversation with everything in it: thoughts, two calls, their results and a new prompt.
+priv fn long_call() -> ModelCall {
+    ModelCall {
+        model: "m",
+        system: "Be brief.",
+        turns: [
+            Turn { who: .User, blocks: [.Text("Look")] },
+            Turn { who: .Model, blocks: [
+                .Thought { text: "Hm", signature: "sig" },
+                .Text("Reading"),
+                .Call { id: "a:1", name: "read", args: "{\"path\":\"x\"}" },
+                .Call { id: "b", name: "shell", args: "{\"comm" },
+            ] },
+            Turn { who: .User, blocks: [
+                .Text("And now?"),
+                .Result { id: "a:1", text: "one", failed: false },
+                .Result { id: "b", text: "bad", failed: true },
+            ] },
+        ],
+        tools: [ToolSpec { name: "read", about: "Reads", schema: "{\"type\":\"object\"}" }],
+        max_output: 500,
+    }
+}
+
+priv fn openai_text(id: str, call: ModelCall) -> str { openai_body(fake("", .OpenAi, id), call).out.into_str_lossy() }
+
+test "OpenAI's request holds the conversation, tools and options" {
+    let body = openai_text("openai", long_call())
+    assert std.json.Value.parse(body)?.encode() == body
+    assert body == r#"{"model":"m","messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Look"},{"role":"assistant","content":"Reading","tool_calls":[{"id":"a:1","type":"function","function":{"name":"read","arguments":"{\"path\":\"x\"}"}},{"id":"b","type":"function","function":{"name":"shell","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a:1","content":"one"},{"role":"tool","tool_call_id":"b","content":"bad"},{"role":"user","content":"And now?"}],"tools":[{"type":"function","function":{"name":"read","description":"Reads","parameters":{"type":"object"},"strict":false}}],"stream":true,"stream_options":{"include_usage":true},"store":false,"max_completion_tokens":500}"#
+}
+
+test "each OpenAI copy gets the fields it knows" {
+    let deepseek = openai_text("deepseek", long_call())
+    assert deepseek.contains("\"content\":\"Reading\",\"reasoning_content\":\"Hm\"")
+    assert deepseek.ends_with("\"max_tokens\":500}")
+    assert !deepseek.contains("store")
+    assert openai_text("openrouter", long_call()).contains("\"reasoning\":\"Hm\"")
+    assert openai_text("zai", long_call()).contains("\"tool_stream\":true")
+    assert !openai_text("mistral", long_call()).contains("Hm")
+    // DeepSeek wants the field even when there was no thought.
+    let bare = long_call()
+    bare.turns[1].blocks = [.Text("Reading")]
+    assert openai_text("deepseek", bare).contains("\"reasoning_content\":\"\"")
+    assert !openai_text("openrouter", bare).contains("reasoning")
+}
+
+test "prompts in a row become one for Mistral alone, and a turn of thoughts alone is left out" {
+    let call = call_for("m")
+    call.turns.push(Turn { who: .Model, blocks: [.Thought { text: "Hm", signature: "" }] })
+    call.turns.push(Turn { who: .User, blocks: [.Text("Hello?")] })
+    assert openai_text("mistral", call).contains("},{\"role\":\"user\",\"content\":\"Hi\\nHello?\"}]")
+    assert openai_text("fake", call).contains("{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"user\",\"content\":\"Hello?\"}]")
+}
+
+test "Mistral gets short call IDs and a word between results and a prompt" {
+    let body = openai_text("mistral", long_call())
+    let id = mistral_call_id("a:1")
+    assert id.len() == 9
+    assert id != mistral_call_id("a:2")
+    assert mistral_call_id("abcDEF123") == "abcDEF123"
+    assert body.contains("\"tool_calls\":[{\"id\":\"$id\"")
+    assert body.contains("\"tool_call_id\":\"$id\"")
+    assert body.contains("{\"role\":\"assistant\",\"content\":\"Done.\"},{\"role\":\"user\",\"content\":\"And now?\"}")
+}
+
+test "Gemini gets its signatures back, and a stand-in where one is missing" {
+    let call = long_call()
+    let unsigned = openai_text("google", call)
+    assert unsigned.split("extra_content").len() == 2
+    assert unsigned.contains("\"extra_content\":{\"google\":{\"thought_signature\":\"skip_thought_signature_validator\"}}")
+    call.turns[1].blocks[0] = .Thought { text: "", signature: "google:abc" }
+    assert openai_text("google", call).contains("\"thought_signature\":\"abc\"")
+    assert !openai_text("openai", call).contains("abc")
+    assert !anthropic_body(fake("", .Anthropic), call).out.into_str_lossy().contains("abc")
+}
+
+test "each API hears in its own place what has changed" {
+    let call = call_for("claude-opus-5-5")
+    let more: Vec<Turn> = [Turn { who: .System, blocks: [.Text("Now <b>")] }, Turn { who: .User, blocks: [.Text("On")] }]
+    call.turns.append_cloned(more)
+    let tail = r#"{"role":"user","content":"Hi\n<system-update>\nNow &lt;b&gt;\n</system-update>"},{"role":"user","content":"On"}]"#
+    assert openai_text("fake", call).contains(tail)
+    let newest = anthropic_body(fake("", .Anthropic), call).out.into_str_lossy()
+    assert newest.ends_with(r#"{"role":"user","content":[{"type":"text","text":"On"}]},{"role":"system","content":[{"type":"text","text":"Now <b>","cache_control":{"type":"ephemeral"}}]}]}"#)
+    call.model = "claude-opus-4-6"
+    let older = anthropic_body(fake("", .Anthropic), call).out.into_str_lossy()
+    assert older.contains(r#"{"type":"text","text":"Hi"},{"type":"text","text":"<system-update>\nNow &lt;b&gt;\n</system-update>"}]},{"role":"user","content":[{"type":"text","text":"On""#)
+    assert responses_text_of(fake("", .Responses, "openai"), call).contains(r#"{"type":"message","role":"developer","content":"Now <b>"},{"type":"message","role":"user""#)
+}
+
+test "Anthropic's request marks the tools, both parts of the system prompt and the end for its cache" {
+    let body = anthropic_body(fake("", .Anthropic), long_call()).out.into_str_lossy()
+    assert std.json.Value.parse(body)?.encode() == body
+    assert body == r#"{"model":"m","max_tokens":500,"stream":true,"system":[{"type":"text","text":"Be brief.","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"read","description":"Reads","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"Look"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"Hm","signature":"sig"},{"type":"text","text":"Reading"},{"type":"tool_use","id":"a_1","name":"read","input":{"path":"x"}},{"type":"tool_use","id":"b","name":"shell","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a_1","content":"one"},{"type":"tool_result","tool_use_id":"b","content":"bad","is_error":true},{"type":"text","text":"And now?","cache_control":{"type":"ephemeral"}}]}]}"#
+}
+
+test "Anthropic gets hidden thoughts back, no unsigned ones, and always a limit" {
+    let call = long_call()
+    call.max_output = 0
+    call.turns[1].blocks[0] = .Thought { text: "", signature: "redacted:b3Bh" }
+    let body = anthropic_body(fake("", .Anthropic), call).out.into_str_lossy()
+    assert body.contains("{\"type\":\"redacted_thinking\",\"data\":\"b3Bh\"}")
+    assert body.contains("\"max_tokens\":32000")
+    call.turns[1].blocks = [.Thought { text: "loose", signature: "" }, .Text("  ")]
+    let bare = anthropic_body(fake("", .Anthropic), call).out.into_str_lossy()
+    assert !bare.contains("loose") && anthropic_body(fake("", .Anthropic, "moonshotai"), call).out.into_str_lossy().contains(r#"{"type":"thinking","thinking":"loose","signature":""}"#)
+    let whole = long_call()
+    whole.system = "Always.\n\nHere."
+    whole.head = 7
+    assert anthropic_body(fake("", .Anthropic), whole).out.into_str_lossy().contains(r#""system":[{"type":"text","text":"Always.","cache_control":{"type":"ephemeral"}},{"type":"text","text":"Here.","cache_control":{"type":"ephemeral"}}]"#)
+    assert !bare.contains("assistant")
+}
+
+test "headers and bodies reach the server as they were written" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_fake([]) { url =>
+            // Each of these would be read by curl itself if the body were not quoted.
+            let nasty = "a\"\noutput = \"/tmp/ocb-never-written\"\nurl = \"file:///etc/passwd\r\n\\\t@\\n é🌍"
+            let call = call_for("text")
+            call.turns[0].blocks = [.Text(nasty.clone())]
+            call.tools = [ToolSpec { name: "t", about: nasty.clone(), schema: "{\n  \"type\": \"object\"\n}" }]
+            deltas_of(fake(url, .OpenAi), call)?
+            deltas_of(fake(url, .Anthropic), call)?
+            let seen = requests(url)?
+            assert seen.len() == 2
+            let first = seen.at(0)?
+            assert first.get("path")?.as_str() == .Some("/v1/chat/completions")
+            assert first.get("headers")?.get("authorization")?.as_str() == .Some("Bearer $TEST_KEY")
+            assert first.get("headers")?.get("content-type")?.as_str() == .Some("application/json")
+            assert first.get("body")?.get("messages")?.at(1)?.get("content")?.as_str() == .Some(nasty.clone())
+            assert first.get("body")?.get("tools")?.at(0)?.get("function")?.get("description")?.as_str() == .Some(nasty.clone())
+            let second = seen.at(1)?
+            assert second.get("path")?.as_str() == .Some("/v1/messages")
+            assert second.get("headers")?.get("x-api-key")?.as_str() == .Some(TEST_KEY)
+            assert second.get("headers")?.get("anthropic-version")?.as_str() == .Some("2023-06-01")
+            assert second.get("headers")?.get_view("authorization").is_none()
+            assert second.get("body")?.get("messages")?.at(0)?.get("content")?.at(0)?.get("text")?.as_str() == .Some(nasty.clone())
+        }?
+        assert !std.sys.Fs.exists("/tmp/ocb-never-written")?
+    }
+}
+
+test "a piece of a large body never starts with an at sign" {
+    let body = std.bytes.of_str("{ab@@@cd@")
+    assert http_cut(body, 0, 3) == 6
+    assert http_cut(body, 6, 2) == 9
+    assert http_cut(body, 0, 100) == 9
+}
+
+@timeout(ms: 60000)
+test "a conversation of more than 10 MB is sent whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_fake([]) { url =>
+            let big = std.text.repeat("@\"line\"\n", 1_500_000)
+            let call = call_for("text")
+            call.turns[0].blocks = [.Text(big.clone())]
+            assert deltas_of(fake(url, .OpenAi), call)?.len() > 1
+            assert requests(url)?.at(0)?.get("body")?.get("messages")?.at(1)?.get("content")?.as_str() == .Some(big)
+        }?
+    }
+}
+
+/// Calls as `id name`, each with its own result, one step after another.
+priv fn call_steps(calls: Vec<(str, str)>) -> ModelCall {
+    let turns: Vec<Turn> = []
+    for c in calls {
+        turns.push(Turn { who: .Model, blocks: [.Call { id: c.0.clone(), name: c.1.clone(), args: "{}" }] })
+        turns.push(Turn { who: .User, blocks: [.Result { id: c.0.clone(), text: "r", failed: false }] })
+    }
+    ModelCall { turns, ..call_for("m") }
+}
+
+/// The values of a field in a request's text, in order.
+priv fn all_values(body: str, field: str) -> Vec<str> {
+    let parts = body.split("\"$field\":\"")
+    [p[..p.find("\"") ?? 0].clone() for p in parts.view_of()[1..]]
+}
+
+test "a tool's name goes back in letters every API takes" {
+    let names = ["functions.read", "no such tool", "read<|channel|>commentary", "", "漢", std.text.repeat("a", 70)]
+    let sent = ["functions_read", "no_such_tool", "read__channel__commentary", "_", "_", std.text.repeat("a", 64)]
+    let call = call_steps([("c$i", names[i].clone()) for i in 0..names.len()])
+    assert all_values(openai_text("local", call), "name") == sent
+    assert all_values(anthropic_body(fake("", .Anthropic), call).out.into_str_lossy(), "name") == sent
+}
+
+test "Anthropic gets every call ID once, and each result with its own call" {
+    let call = call_steps([("s1", "read"), ("s1", "read"), ("s.1", "read"), ("s_1", "read"), ("s1", "read")])
+    // Two in one reply, as an older session may hold them.
+    call.turns.push(Turn { who: .Model, blocks: [.Call { id: "x", name: "a", args: "{}" }, .Call { id: "x", name: "b", args: "{}" }] })
+    call.turns.push(Turn { who: .User, blocks: [.Result { id: "x", text: "1", failed: false }, .Result { id: "x", text: "2", failed: false }] })
+    let body = anthropic_body(fake("", .Anthropic), call).out.into_str_lossy()
+    let ids = all_values(body, "id")
+    assert ids == ["s1", "s1_2", "s_1", "s_1_2", "s1_3", "x", "x_2"]
+    assert all_values(body, "tool_use_id") == ids
+}
+
+test "long IDs that start alike stay two IDs, for a call and its result" {
+    let start = std.text.repeat("x", 40)
+    for (provider, longest) in [("openai", 40u64), ("mistral", 9)] {
+        let body = openai_text(provider, call_steps([("${start}1", "read"), ("${start}2", "read")]))
+        let ids = all_values(body, "id")
+        assert ids.len() == 2 && ids[0] != ids[1] && ids[0].len() <= longest
+        assert all_values(body, "tool_call_id") == ids
+    }
+}
+
+test "pieces that came together are passed on as one, and nothing changes its place" {
+    let out: Vec<Delta> = []
+    let t = Together {}
+    let all: Vec<Delta> = [
+        .Thought { text: "a" }, .Thought { text: "b" }, .Signature { text: "s" }, .Text { text: "" }, .Text { text: "c" }, .Text { text: "d" }, .Thought { text: "e" },
+        .Text { text: "f" }, .CallStart { id: "1", name: "read" }, .CallArgs { id: "1", json: "{}" }, .Text { text: "g" },
+    ]
+    for d in all { t.take(d, { x => out.push(x.clone()) }) }
+    t.give({ x => out.push(x.clone()) })
+    t.give({ x => out.push(x.clone()) })
+    let want: Vec<Delta> = [
+        .Thought { text: "ab" }, .Signature { text: "s" }, .Text { text: "" }, .Text { text: "cd" }, .Thought { text: "e" }, .Text { text: "f" },
+        .CallStart { id: "1", name: "read" }, .CallArgs { id: "1", json: "{}" }, .Text { text: "g" },
+    ]
+    assert out == want
+}

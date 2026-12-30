@@ -1,0 +1,297 @@
+namespace engine
+
+// More of `undo_tests.blood`: others at work, kills, and stores that are damaged.
+
+test "two sessions in one project" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Another one edits a file while a command of this one runs: its change is in both trees.
+        assert trying(PLAIN, "") { y =>
+            let edit = Saved { id: "msg_b", kind: .Assistant, created: now_ms(), pieces: [call_piece("edit", "{\"path\":\"src/one.txt\"}")] }
+            edit.tree_before = y.tree()
+            let mine = y.step("echo 1 >> a.txt; echo theirs >> src/one.txt")
+            y.end_step(mut edit, "ses_b")
+            assert mine.changed == ["a.txt", "src/one.txt"] && edit.changed == ["src/one.txt"]
+            let none: Option<Undone> = .None
+            assert y.undo([mine.clone()], mut none) == "src/one.txt was changed by somebody else at the same time"
+            assert sh(y.place.root, "cat a.txt src/one.txt") == "hello\nworld\none\ntheirs\n"
+        }
+        // Two commands at once: nobody knows whose it was.
+        assert trying(PLAIN, "") { y =>
+            let other = Saved { id: "msg_b", kind: .Assistant, created: now_ms(), pieces: [call_piece("shell", "{}")] }
+            other.tree_before = y.tree()
+            let mine = y.step("echo 1 >> a.txt")
+            y.end_step(mut other, "ses_b")
+            let none: Option<Undone> = .None
+            assert y.undo([mine.clone()], mut none) == "REFUSED Nothing was undone: a.txt was also changed by somebody else at the same time"
+            // A subagent's step is its parent's.
+            let kid = Saved { id: "msg_c", kind: .Assistant, created: now_ms(), pieces: [call_piece("subagent", "{}")] }
+            kid.tree_before = y.tree()
+            let inner = y.step("echo 2 > b.txt; echo by hand > hand.txt", ["b.txt"], "ses_a")
+            y.end_step(mut kid, "ses_a")
+            // What the person did meanwhile is not theirs.
+            assert kid.changed == ["b.txt"]
+            assert y.undo([kid.clone()], mut none) == "" && inner.changed == ["b.txt"] && !(std.sys.Fs.exists("${y.place.root}/b.txt") ?? true) && sh(y.place.root, "cat hand.txt") == "by hand\n"
+        }
+        // One after the other: the later one has to go first.
+        assert trying(PLAIN, "") { y =>
+            let mine = y.step("echo 1 >> a.txt", ["a.txt"])
+            let theirs = y.step("echo 2 >> a.txt", ["a.txt"], "ses_b")
+            let none: Option<Undone> = .None
+            assert y.undo([mine.clone()], mut none) == "REFUSED Nothing was undone: a.txt was changed since"
+            assert y.undo([theirs.clone()], mut none) == ""
+            none = .None
+            assert y.undo([mine.clone()], mut none) == "" && sh(y.place.root, "cat a.txt") == "hello\nworld\n"
+        }
+    }
+}
+
+test "an undo that cannot be finished is taken back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert trying("$PLAIN; mkdir shut; echo old > shut/f; echo old > z; git add -A; git commit -qm more", "") { y =>
+            let one = y.step("echo new > a.txt; echo new > shut/f; echo new > z; echo new > added; rm src/one.txt")
+            sh(y.place.root, "chmod 555 shut")
+            let now = everything(y.place.root)
+            let none: Option<Undone> = .None
+            let said = y.undo([one.clone()], mut none)
+            assert said.starts_with("REFUSED Nothing was undone: shut/f: ")
+            assert everything(y.place.root) == now
+            sh(y.place.root, "chmod 755 shut")
+            assert y.undo([one.clone()], mut none) == "" && sh(y.place.root, "git status --porcelain") == ""
+        }
+    }
+}
+
+test "a kill in the middle of an undo loses nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert trying("$PLAIN; for i in 1 2 3 4 5 6; do echo old > f$$i; done; git add -A; git commit -qm more", "") { y =>
+            let start = everything(y.place.root)
+            let one = y.step("for i in 1 2 3; do echo new$$i > f$$i; done; rm f4; echo new > n1; echo new > n2")
+            let end = everything(y.place.root)
+            // What the session keeps before the first file is touched is all there is to go on from.
+            let kept = Undone { message: "m" }
+            let held = y.t.hold() ?? { assert false; return }
+            let plan = y.t.plan_undo([one.clone()], "ses_a")
+            let _ = try y.t.undo(plan, .None, { w => kept.snapshot = w.snapshot.clone(); kept.restored = w.restored.clone(); false })
+            std.sys.Fs.close_quiet(move held)
+            assert everything(y.place.root) == end
+            // As if it had come this far.
+            let halfway = "echo old > f1; echo old > f4; rm n1; mkdir -p ${y.t.dir}/out-1-1; touch ${y.t.dir}/index.work ${y.t.dir}/index.work.lock ${y.t.dir}/index.out.lock ${y.t.dir}/index.made.lock"
+            sh(y.place.root, halfway)
+            let undone: Option<Undone> = .Some(kept.clone())
+            assert y.undo([], mut undone) == "" && everything(y.place.root) == end
+            sh(y.place.root, halfway)
+            undone = .Some(kept.clone())
+            assert y.undo([one.clone()], mut undone) == "" && everything(y.place.root) == start
+            assert y.undo([], mut undone) == "" && everything(y.place.root) == end
+            assert sh(y.place.root, "ls -a ${y.t.dir} | grep -e out- -e lock || true") == ""
+            // And if the person went on in one of them meanwhile, it is theirs.
+            sh(y.place.root, "$halfway; echo by hand > f2")
+            undone = .Some(kept.clone())
+            assert y.undo([], mut undone) == "REFUSED Nothing was undone: f2 was changed since"
+        }
+    }
+}
+
+test "a session in a part of a repository, and who may read a file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert trying(PLAIN, "src") { y =>
+            let one = y.step("echo 1 >> one.txt; echo 1 > two.txt; echo outside >> ../a.txt; chmod 600 one.txt", [])
+            assert one.changed == ["src/one.txt", "src/two.txt"]
+            let undone: Option<Undone> = .None
+            assert y.undo([one.clone()], mut undone) == ""
+            assert sh(y.place.root, "cat one.txt; ls; tail -1 ../a.txt; stat -f %Lp one.txt 2>/dev/null || stat -c %a one.txt") == "one\none.txt\noutside\n600\n"
+            // Another session looks at another part of it, and the store is the same.
+            sh(y.place.root, "echo top > ../top.txt")
+            match trees_for("${y.place.root}/..", y.place.home, y.place.data, y.t.env) {
+                .Ok(whole) => { assert (try whole.take()).is_ok() },
+                .Err(_) => { assert false },
+            }
+            assert y.undo([], mut undone) == "" && sh(y.place.root, "tail -1 one.txt; cat ../top.txt") == "1\ntop\n"
+        }
+    }
+}
+
+test "writes of the same size right after each other are seen" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert trying(PLAIN, "") { y =>
+            let steps: Vec<Saved> = []
+            for i in 10..22 { steps.push(y.step("echo 'this is step $i' > a.txt; echo '$i' > src/one.txt")) }
+            assert steps.all({ m => m.changed == ["a.txt", "src/one.txt"] })
+            let undone: Option<Undone> = .None
+            for i in 1..12 {
+                assert y.undo(steps.slice(12 - i, 12), mut undone) == ""
+                assert sh(y.place.root, "cat a.txt src/one.txt") == "this is step ${21 - i}\n${21 - i}\n"
+            }
+        }
+    }
+}
+
+test "snapshots that are damaged or gone, and folders without them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert trying(PLAIN, "") { y =>
+            let one = y.step("echo 1 >> a.txt")
+            sh(y.place.root, "echo broken > ${y.t.dir}/index")
+            let two = y.step("echo 2 >> a.txt")
+            assert two.changed == ["a.txt"]
+            let none: Option<Undone> = .None
+            assert y.undo([two.clone()], mut none) == "" && sh(y.place.root, "tail -1 a.txt") == "1\n"
+            // All of them.
+            sh(y.place.root, "rm -rf ${y.t.dir}")
+            assert y.undo([], mut none).starts_with("REFUSED") && sh(y.place.root, "tail -1 a.txt") == "1\n"
+            none = .None
+            assert y.undo([one.clone()], mut none) == "the snapshots of a step are not there" && sh(y.place.root, "tail -1 a.txt") == "1\n"
+        }
+        // The project cleans up, and with that goes what was borrowed from it.
+        assert trying("$PLAIN; echo loose > loose.txt; git add loose.txt", "") { y =>
+            let one = y.step("echo 1 > loose.txt")
+            assert sh(y.place.root, "git rm -qf --cached loose.txt; git prune --expire=now") == ""
+            let now = everything(y.place.root)
+            let none: Option<Undone> = .None
+            let said = y.undo([one.clone()], mut none)
+            assert said.starts_with("REFUSED The files could not be changed back: ")
+            assert everything(y.place.root) == now
+        }
+        let t = std.test.TempDir.with_prefix("ocb-undo")?
+        defer std.test.TempDir.close_quiet(move t)
+        let b = std.sys.Fs.resolve(t.path())?
+        std.sys.Fs.make_dir_all("$b/home/p")?
+        assert trees_for("$b/home/p", "$b/home", "$b/data") == .Err(NO_REPOSITORY)
+        sh("$b/home", "git init -q .")
+        assert trees_for("$b/home", "$b/home", "$b/data") == .Err("the folder is the home folder")
+        assert trees_for("$b/home", "$b", "$b/home/x/data") == .Err("ocb keeps its own files in this folder")
+        assert trees_for("/", "$b", "$b/data") == .Err("the folder is the whole disk")
+        let sub = trees_for("$b/home/p", "$b/home", "$b/data")
+        assert sub is .Ok(s) && s.top == "$b/home" && s.scope == "p"
+    }
+}
+
+test "a file that somebody goes on with while an undo gives up is left to them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert trying("$PLAIN; mkdir many shut; for i in $$(seq 100 400); do echo old > many/$$i; done; echo old > shut/z; git add -A; git commit -qm more", "") { y =>
+            let one = y.step("for f in many/* shut/z; do echo new > $$f; done")
+            // The last one cannot be set, so all others go back. Meanwhile somebody writes into the first.
+            sh(y.place.root, "chmod 555 shut")
+            let first = "${y.place.root}/many/100"
+            let said = ""
+            scope {
+                let hand = fork {
+                    let until = std.sys.Clock.now() + 5_000_000_000
+                    while std.sys.Clock.now() < until && (std.sys.Fs.read_text(first) ?? "") != "old\n" {}
+                    let _ = (try std.sys.write_text(first, "old\nby hand\n")).is_ok()
+                }
+                let none: Option<Undone> = .None
+                said = y.undo([one.clone()], mut none)
+                std.tasks.Task.join_ok(move hand)
+            }
+            sh(y.place.root, "chmod 755 shut")
+            assert said.starts_with("REFUSED Nothing was undone: shut/z: ")
+            assert sh(y.place.root, "cat many/100; cat many/10[1-9] many/[2-4]* shut/z | sort -u") == "old\nby hand\nnew\n"
+        }
+    }
+}
+
+test "what a command of the person changed while a step worked is not taken back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert trying(PLAIN, "") { y =>
+            let m = Saved { id: "msg_a", kind: .Assistant, created: now_ms(), pieces: [call_piece("shell", "{}")] }
+            m.tree_before = y.t.begin() ?? ""
+            let began = now_ms()
+            let tree = y.tree()
+            sh(y.place.root, "echo own > own.txt")
+            y.t.note_command(tree, "ses_a", began, now_ms())
+            sh(y.place.root, "echo 1 >> a.txt")
+            y.end_step(mut m, "ses_a")
+            let none: Option<Undone> = .None
+            assert y.undo([m.clone()], mut none) == "REFUSED Nothing was undone: own.txt was also changed by somebody else at the same time"
+            // An edit names its file, so nothing is in doubt.
+            let edit = Saved { id: "msg_b", kind: .Assistant, created: now_ms(), pieces: [call_piece("edit", "{\"path\":\"a.txt\"}")] }
+            edit.tree_before = y.t.begin() ?? ""
+            tree = y.tree()
+            sh(y.place.root, "echo more >> own.txt")
+            y.t.note_command(tree, "ses_a", edit.created, now_ms())
+            sh(y.place.root, "echo 2 >> a.txt")
+            y.end_step(mut edit, "ses_a")
+            assert y.undo([edit.clone()], mut none) == "" && sh(y.place.root, "tail -1 a.txt; cat own.txt") == "1\nown\nmore\n"
+        }
+    }
+}
+
+/// Waits until a stand-in tool has begun so many times.
+priv fn begun_times(n: u64) needs { Curtain, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < until {
+        let m: u64 = 0
+        Curtain.open { mut s => for l in s.log { if l.starts_with("start ") { m += 1 } } }
+        if m >= n { return }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+test "what the person writes while a later call of a step waits for them is not taken back" {
+    let gate = Gate { action: "edit", resources: ["*"] }
+    let both = calling([("write", "{\"path\":\"src/one.txt\"}"), ("write", "{\"path\":\"a.txt\"}")])
+    let first = Stage { replies: [both.clone(), [say("ok"), done(.Stop)], both, [say("ok"), done(.Stop)]], tools: [StageTool { name: "write", gate, takes_ms: 250 }] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        assert trying(PLAIN, "") { y =>
+            let env = std.sys.EnvMap.from([("OPENCODE_CONFIG_CONTENT", "{\"permission\":{\"edit\":\"ask\"}}"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")]) ?? std.sys.EnvMap.empty()
+            let top = y.place.root.clone()
+            perform(Setup { env, auto: false, ..try_setup(y) }) { mut p =>
+                let sid = p.starts("build")
+                // First another line in the file that is still to be written, then one in that which was.
+                for (round, by_hand) in [(0u64, "a.txt"), (1u64, "src/one.txt")] {
+                    p.says(sid, "go")
+                    let one = ocb.text_at(p.sees("permission.asked"), "id")
+                    let _ = p.post("/api/session/$sid/permission/$one/reply", "{\"decision\":\"once\"}")
+                    begun_times(round * 2 + 1)
+                    sh(top, "echo step >> src/one.txt")
+                    let two = ocb.text_at(p.sees("permission.asked"), "id")
+                    sh(top, "echo hand >> $by_hand")
+                    let _ = p.post("/api/session/$sid/permission/$two/reply", "{\"decision\":\"once\"}")
+                    begun_times(round * 2 + 2)
+                    sh(top, "echo step >> a.txt")
+                    let _ = p.sees("session.execution.succeeded")
+                    let prompts = [m.id.clone() for m in saved(sid) if m.kind == .User]
+                    let (code, said) = p.post("/api/session/$sid/revert/stage", "{\"messageID\":\"${prompts[prompts.len() - 1]}\"}")
+                    if round == 0 {
+                        // Only what the step wrote goes, although the last tree of it had more: it says so and leaves all.
+                        assert sh(top, "cat src/one.txt; tail -2 a.txt") == "one\nworld\nhand\n" && code == 200
+                    } else {
+                        assert code == 409 && said.contains("src/one.txt was also changed by somebody else at the same time") && sh(top, "tail -2 src/one.txt") == "step\nhand\n"
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "what the person changes while the first call waits, or with a command of their own, is not taken back" {
+    let ask = StageTool { name: "write", gate: Gate { action: "edit", resources: ["*"] }, takes_ms: 250 }
+    let first = Stage { replies: [calling([("write", "{\"path\":\"a.txt\"}")]), [say("ok"), done(.Stop)], calling([("shell", "{\"command\":\"x\"}")]), [say("ok"), done(.Stop)]], tools: [ask, StageTool { name: "shell", takes_ms: 1_500 }] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        assert trying(PLAIN, "") { y =>
+            let env = std.sys.EnvMap.from([("OPENCODE_CONFIG_CONTENT", "{\"permission\":{\"edit\":\"ask\",\"bash\":\"allow\"}}"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"), ("PATH", "/usr/bin:/bin"), ("SHELL", "/bin/sh")]) ?? std.sys.EnvMap.empty()
+            let top = y.place.root.clone()
+            perform(Setup { env, auto: false, ..try_setup(y) }) { mut p =>
+                let sid = p.starts("build")
+                p.says(sid, "go")
+                let id = ocb.text_at(p.sees("permission.asked"), "id")
+                sh(top, "echo hand >> a.txt")
+                let _ = p.post("/api/session/$sid/permission/$id/reply", "{\"decision\":\"once\"}")
+                begun_times(1)
+                sh(top, "echo step >> a.txt")
+                let _ = p.sees("session.execution.succeeded")
+                let prompts = [m.id.clone() for m in saved(sid) if m.kind == .User]
+                assert p.post("/api/session/$sid/revert/stage", "{\"messageID\":\"${prompts[0]}\"}").0 == 200
+                assert sh(top, "cat a.txt") == "hello\nworld\nhand\n"
+                // A command of the model can change anything, so what one of the person changed meanwhile is in doubt.
+                p.says(sid, "go on")
+                begun_times(2)
+                assert p.post("/api/session/$sid/shell", "{\"command\":\"echo own > own.txt\"}").0 < 300
+                let _ = p.sees("session.execution.succeeded")
+                prompts = [m.id.clone() for m in saved(sid) if m.kind == .User]
+                let (code, said) = p.post("/api/session/$sid/revert/stage", "{\"messageID\":\"${prompts[prompts.len() - 1]}\"}")
+                assert code == 409 && said.contains("own.txt was also changed by somebody else at the same time") && sh(top, "cat own.txt") == "own\n"
+            }
+        }
+    }
+}

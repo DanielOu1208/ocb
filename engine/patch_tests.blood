@@ -1,0 +1,70 @@
+namespace engine
+
+priv fn patch_of(before: str, after: str) -> str {
+    let c = file_change("f", std.bytes.of_str(before), std.bytes.of_str(after), "modified")
+    c.patch["Index: f\n===================================================================\n--- f\n+++ f\n".len()..].clone()
+}
+
+test "a patch has the exact form of the recorded edit" {
+    provide { std.sys.SystemFs } {
+        let want = ""
+        for line in std.sys.Fs.read_text("testdata/events.jsonl")?.lines() {
+            let data = std.json.Value.parse(line)?.get("data")?
+            if data.get_view("metadata") is .Some(meta) && meta.get_view("files").is_some() { want = meta.encode() }
+        }
+        assert files_json(file_change("notes.txt", b"hello world\n", b"hello blood\n", "modified")) == want
+    }
+}
+
+test "changes close together share a hunk and keep four lines around them" {
+    let old = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n"
+    let near = old.replace("5\n6\n", "five\n6\n").replace("12\n", "12\nnew\n")
+    let far = old.replace("\n3\n", "\nthree\n").replace("\n19\n", "\n")
+    assert std.text.count(patch_of(old, near), "@@ -") == 1
+    assert patch_of(old, far) == "@@ -1,7 +1,7 @@\n 1\n 2\n-3\n+three\n 4\n 5\n 6\n 7\n@@ -15,6 +15,5 @@\n 15\n 16\n 17\n 18\n-19\n 20\n"
+}
+
+test "a missing final line break is marked" {
+    assert patch_of("a", "b") == "@@ -1,1 +1,1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n"
+    assert patch_of("a\nb", "a\nb\n") == "@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+b\n"
+}
+
+test "new and emptied files name line zero" {
+    assert patch_of("", "a\nb\n") == "@@ -0,0 +1,2 @@\n+a\n+b\n"
+    assert patch_of("a\n", "") == "@@ -1,1 +0,0 @@\n-a\n"
+    assert patch_of("", "") == ""
+}
+
+/// Applies changes to the old lines, taking the new ones from `b`.
+priv fn rebuild(a: Vec<u64>, b: Vec<u64>, changes: Vec<LineChange>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    for c in changes {
+        for i in at..c.a0 { out.push(a[i]) }
+        for j in c.b0..c.b1 { out.push(b[j]) }
+        at = c.a1
+    }
+    for i in at..a.len() { out.push(a[i]) }
+    out
+}
+
+test "changes always lead from the old lines to the new ones" (seed: u64) {
+    let rng = seed * 7919 + 17
+    let next = 0u64
+    for _ in 0..40 {
+        let a: Vec<u64> = []
+        let b: Vec<u64> = []
+        for _ in 0..24 {
+            rng = (rng * 1103515245 + 12345) % 2147483648
+            next = rng / 65536
+            if next % 5 != 0 { a.push(next / 8 % 4) }
+            if next % 7 != 0 { b.push(next / 8 % 4) }
+        }
+        assert rebuild(a, b, line_changes(a.len(), b.len(), { i, j => a[i] == b[j] })) == b
+    }
+}
+
+test "very different texts are replaced whole instead of searched for long" {
+    let changes = line_changes(5_002, 6_002, { i, j => i == 0 && j == 0 || i == 5_001 && j == 6_001 })
+    assert changes == [LineChange { a0: 1, a1: 5_001, b0: 1, b1: 6_001 }]
+}

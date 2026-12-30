@@ -1,0 +1,251 @@
+namespace ocb
+
+// Looking at what was pasted: paths of pictures, or a picture on the clipboard. Terminals paste the path
+// of a file that is dropped on them, and nothing at all for a picture. Whichever server there is, only
+// this program is where the person is, so it looks itself, beside the screen.
+
+/// Stands where a request has its path when this program answers it itself.
+pub const LOOK: str = "local:paste"
+
+/// As in OpenCode.
+const MOST_PASTED: u64 = 32
+/// A paste that is longer names no files.
+priv const LONGEST_PATHS: u64 = 40_000
+
+/// The kinds of files that are attached when their path is pasted, by the ends of their names. Any
+/// other path is only a text, as in OpenCode.
+priv fn takes_name(path: str) -> bool {
+    let name = lower(path)
+    for end in [".gif", ".jpeg", ".jpg", ".pdf", ".png", ".svg", ".webp", ".avif"] { if name.ends_with(end) && name.len() > end.len() { return true } }
+    false
+}
+
+/// Whether a paste may be the paths of such files.
+fn may_name_files(text: str) -> bool {
+    if text.len() > LONGEST_PATHS || text.trim().is_empty() || text.starts_with("http://") || text.starts_with("https://") { return false }
+    if takes_name(one_path(text)) { return true }
+    let all = many_paths(text)
+    all.len() > 1 && all.all({ p => takes_name(p) })
+}
+
+/// The path in a `file:` address of this computer.
+priv fn path_in_uri(s: str) -> Option<str> {
+    if !s.starts_with("file://") { return .None }
+    let rest = s[7..].clone()
+    if rest.starts_with("localhost/") { rest = rest[9..].clone() }
+    if !rest.starts_with("/") || lower(rest).contains("%2f") { return .None }
+    .Some(engine.path_of_uri("file://$rest"))
+}
+
+/// A paste as one path: with quotes around it, blanks escaped as a shell needs them, or an address.
+fn one_path(text: str) -> str {
+    let raw = text.trim().clone()
+    while raw.starts_with("'") || raw.starts_with("\"") { raw = raw[1..].clone() }
+    while raw.ends_with("'") || raw.ends_with("\"") { raw = raw[..raw.len() - 1].clone() }
+    if path_in_uri(raw) is .Some(p) { return p }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == '\\' && i + 1 < raw.len() { i += 1 }
+        out.push_byte(raw.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// A paste as several paths with blanks between them. None when it does not read like that.
+fn many_paths(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let quoted: u8 = 0
+    let b: [u8] = text
+    let i: u64 = 0
+    while i <= b.len() {
+        let c: u8 = if i < b.len() { b[i] } else { '\n' }
+        i += 1
+        if quoted != 0 && c == quoted { quoted = 0; continue }
+        if c == '\\' && quoted != '\'' && i < b.len() { word.push_byte(b[i]); i += 1; continue }
+        if quoted == 0 && (c == '\'' || c == '"') { quoted = c; continue }
+        if quoted != 0 && i <= b.len() || c > ' ' { word.push_byte(c); continue }
+        if word.is_empty() { continue }
+        let one = word.to_str() ?? return []
+        word.clear()
+        out.push(path_in_uri(one) ?? one)
+        if out.len() > MOST_PASTED { return [] }
+    }
+    if quoted != 0 { [] } else { out }
+}
+
+/// Something pasted that is kept now.
+priv struct Kept { hash: str, mime: str, name: str, path: str }
+
+/// The same for the engine, as a status and a body.
+pub fn looked_at(body: str) -> (u16, str) needs { std.sys.Fs, std.sys.Process } {
+    if look_at_paste(Req { method: .Get, path: LOOK, body: body.clone(), tag: .Files, about: "" }) is .Reply { status, body: said, .. } { (status, said.clone()) } else { (500, "") }
+}
+
+/// Answers a request with `LOOK` for a path: with the files that were kept, or a text to type, and a note.
+pub fn look_at_paste(r: Req) -> Msg needs { std.sys.Fs, std.sys.Process } {
+    let v = std.json.Value.parse(r.body) ?? std.json.Value.Null
+    if v.get_view("folders").is_some() || v.get_view("go").is_some() { return look_at_folders(r, v) }
+    let (text, dir, data) = (text_at(v, "text"), text_at(v, "dir"), text_at(v, "data"))
+    let note = ""
+    let files: Vec<Kept> = []
+    if data.is_empty() { return look_reply(r, files, text, "There is no place to keep pictures") }
+    engine.drop_pasted(data, false)
+    if text.is_empty() {
+        let program = text_at(v, "clipboard")
+        let got = if program.is_empty() { Clip.Nothing } else { read_clipboard(program, engine.pasted_dir(data)) }
+        match got {
+            .Picture { bytes } => { note = keep_pasted(bytes, "clipboard", "", data, mut files); return look_reply(r, files, "", note) },
+            .Text { text: said } => { text = said },
+            .Nothing => return look_reply(r, files, "", "There is no text or picture on the clipboard"),
+            .NoTool => return look_reply(r, files, "", "Reading the clipboard needs wl-paste or xclip, and neither is there"),
+        }
+        if !may_name_files(text) { return look_reply(r, files, text, "") }
+    }
+    for paths in [Vec.filled<str>(1, one_path(text)), many_paths(text)] {
+        if paths.is_empty() || !paths.all({ p => takes_name(p) }) { continue }
+        files.clear()
+        let room = engine.ATTACHED_MAX
+        let missing = for p in paths {
+            let full = if p.starts_with("/") { p.clone() } else { std.path.join(dir, p) }
+            let .Some(size) = file_size(full) else { break true }
+            if size > room { return look_reply(r, [], text, "${leaf(full)} is over the limit of 20 MB, so only its path was pasted") }
+            room -= size
+            let bytes = std.sys.Fs.read_regular_bounded(full, engine.ATTACHED_MAX) ?? break true
+            note = keep_pasted(bytes, leaf(full), full, data, mut files)
+            if !note.is_empty() { return look_reply(r, [], text, "$note, so only its path was pasted") }
+        } else { false }
+        if !missing { return look_reply(r, files, "", "") }
+    }
+    look_reply(r, [], text, "")
+}
+
+/// How large a file is, or `None` when there is none.
+priv fn file_size(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? path.clone()) ?? return .None
+    if st.kind is .File { .Some(st.len) } else { .None }
+}
+
+priv fn leaf(path: str) -> str { engine.leaf_of(path) }
+
+/// Keeps one thing. Returns why it cannot be sent, or nothing.
+priv fn keep_pasted(move bytes: std.bytes.Bytes, name: str, path: str, data: str, mut files: Vec<Kept>) -> str needs { std.sys.Fs, std.sys.Process } {
+    let mime = engine.sort_of_bytes(bytes.view_of())
+    let is_svg = mime == "text/plain" && lower(name).ends_with(".svg")
+    if is_svg { mime = "image/svg+xml" }
+    if !is_svg && mime != "application/pdf" && !mime.starts_with("image/") { return "$name is no picture that can be sent" }
+    if !is_svg && mime.starts_with("image/") {
+        try {
+            let engine.Fitted { bytes: less, mime: sort } = engine.fit_picture(move bytes, name, data)?
+            bytes = less
+            mime = sort
+        } catch { engine.AttachFault { text } => return text }
+    }
+    let hash: Option<str> = (try engine.keep_blob(engine.pasted_dir(data), bytes.view_of())).ok()
+    let .Some(h) = hash else { return "$name could not be kept" }
+    files.push(Kept { hash: h, mime, name: name.clone(), path: path.clone() })
+    ""
+}
+
+priv fn look_reply(r: Req, files: Vec<Kept>, text: str, note: str) -> Msg {
+    let list = ["{\"hash\":\"${f.hash}\",\"mime\":\"${f.mime}\",\"name\":${quote(f.name)},\"path\":${quote(f.path)}}" for f in files]
+    .Reply { tag: r.tag, status: 200, body: "{\"files\":[${std.text.join(list, ",")}],\"text\":${quote(text)},\"note\":${quote(note)}}", about: r.about.clone() }
+}
+
+// --- The clipboard ---
+
+/// What is on the clipboard.
+pub enum Clip { Nothing, NoTool, Text { text: str }, Picture { bytes: std.bytes.Bytes } }
+
+/// Puts a picture on the clipboard into the file named first, and says the path of a copied file or the
+/// text there otherwise. The picture of a file is only its icon, so the path comes first.
+const MAC_CLIPBOARD: str = """
+function run(args) {
+  ObjC.import("AppKit")
+  const board = $$.NSPasteboard.generalPasteboard
+  const address = board.stringForType("public.file-url")
+  if (!address.isNil()) return $$.NSURL.URLWithString(address).path.js
+  let data = board.dataForType("public.png")
+  if (data.isNil()) {
+    const tiff = board.dataForType("public.tiff")
+    if (!tiff.isNil()) data = $$.NSBitmapImageRep.imageRepWithData(tiff).representationUsingTypeProperties($$.NSBitmapImageFileTypePNG, $$())
+  }
+  if (!data.isNil()) { data.writeToFileAtomically(args[0], true); return "" }
+  const text = board.stringForType("public.utf8-plain-text")
+  return text.isNil() ? "" : text.js
+}
+"""
+
+/// The same for Linux, with whichever tool is there.
+const LINUX_CLIPBOARD: str = """
+command -v wl-paste > /dev/null || command -v xclip > /dev/null || exit 9
+wl-paste -t image/png > "$$1" 2>/dev/null || xclip -selection clipboard -t image/png -o > "$$1" 2>/dev/null
+[ -s "$$1" ] && exit 0
+rm -f "$$1"
+wl-paste -n -t text 2>/dev/null || xclip -selection clipboard -o 2>/dev/null
+exit 0
+"""
+
+/// A program that stands in for the clipboard in tests of the whole program. It is given a file for a
+/// picture, and writes a text to its output. Without a file, what is copied is its input.
+const TEST_CLIPBOARD: str = "OCB_TEST_CLIPBOARD"
+
+/// The program that reads the clipboard. None while a stand-in for the providers is used: a test must
+/// not see what the person has copied.
+pub fn clipboard_program(env: std.sys.EnvMap) -> str {
+    let own = env.get(TEST_CLIPBOARD) ?? ""
+    if !own.is_empty() || !(env.get(engine.STAND_IN_URL) ?? "").is_empty() { return own }
+    if std.os.target() is .MacOs { "/usr/bin/osascript" } else { "/bin/sh" }
+}
+
+/// Reads the clipboard with `program`. `dir` is a private folder for the picture on its way.
+pub fn read_clipboard(program: str, dir: str) -> Clip needs { std.sys.Fs, std.sys.Process } {
+    let (pid, seed) = std.sys.Fs.temp_seed("clipboard")
+    let file = "$dir/$pid-$seed.png"
+    if engine.make_private_dir(dir).is_err() { return .Nothing }
+    defer { std.sys.Fs.remove(file) ?? () }
+    let cmd = std.sys.command(program)
+    cmd.args = match program {
+        "/usr/bin/osascript" => ["-l", "JavaScript", "-e", MAC_CLIPBOARD, file.clone()],
+        "/bin/sh" => ["-c", LINUX_CLIPBOARD, "sh", file.clone()],
+        _ => [file.clone()],
+    }
+    cmd.stderr = .Null
+    cmd.timeout_ns = 20_000_000_000
+    let done: Option<std.sys.Output> = (try std.sys.Process.run_status(cmd)).ok()
+    let .Some(o) = done else { return .Nothing }
+    if program == "/bin/sh" && o.status == (std.sys.Exit.Code { code: 9 }) { return .NoTool }
+    if o.status != (std.sys.Exit.Code { code: 0 }) { return .Nothing }
+    let picture: Option<std.bytes.Bytes> = (try std.sys.Fs.read_regular_bounded(file, engine.ATTACHED_MAX)).ok()
+    if picture is .Some(bytes) && !bytes.is_empty() { return .Picture { bytes: bytes.clone() } }
+    // The program ends its output with a line break of its own.
+    let all: [u8] = o.stdout
+    let text = pasted(if program == "/usr/bin/osascript" && all.ends_with("\n") { all[..all.len() - 1] } else { all })
+    if text.is_empty() { .Nothing } else { .Text { text } }
+}
+
+// --- For an OpenCode server ---
+
+/// A request with the pasted files it only names so far. OpenCode's own screen sends them like this too:
+/// its server may not be allowed to read ocb's folder.
+pub fn with_pasted(body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mark = "\"uri\":\"$KEPT"
+    if !body.contains(mark) { return body.clone() }
+    let out = ""
+    let at: u64 = 0
+    // A text cannot hold the mark: its quotes would be escaped.
+    while true {
+        let i = body.find_from(mark, at) ?? break
+        let from = i + mark.len()
+        let end = body.find_from("\"", from) ?? break
+        let colon = body.find_from(":", from) ?? break
+        out.push(body[at..i])
+        out.push("\"uri\":\"data:${body[from..colon]};base64,")
+        out.push(std.enc.base64_str(std.sys.Fs.read(engine.path_of_uri("file://${body[colon + 1..end]}"))?, .Standard))
+        at = end
+    }
+    out.push(body[at..])
+    out
+}

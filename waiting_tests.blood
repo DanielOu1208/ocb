@@ -1,0 +1,144 @@
+namespace ocb
+
+/// Announces a prompt that waits.
+priv fn waits(mut a: App, id: str, text: str, delivery: str) { let _ = event(mut a, "session.inbox.enqueued", "{\"sessionID\":\"ses_1\",\"inboxID\":\"$id\",\"item\":{\"type\":\"user\",\"payload\":{\"text\":\"$text\"},\"delivery\":\"$delivery\"}}") }
+
+priv fn asked_last(a: App) -> str { if a.outbox.is_empty() { "" } else { let r = a.outbox[a.outbox.len() - 1]; "${r.method} ${r.path} ${r.body}" } }
+
+/// Answers what was asked last.
+priv fn is_answered(mut a: App, status: u16 = 200, body: str = "{}") {
+    let r = a.outbox[a.outbox.len() - 1].clone()
+    a.outbox.clear()
+    let _ = a.on(.Reply { tag: r.tag, status, body: body.clone(), about: r.about.clone() })
+}
+
+test "a prompt can wait until the work is done, and is changed in a list" {
+    let a = opened()
+    a.chat.running = true
+    write(mut a, "later")
+    let _ = press(mut a, 'x', terminal.MOD_CTRL)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert asked_last(a) == "Method.Post /api/session/ses_1/prompt {\"text\":\"later\",\"delivery\":\"queue\"}" && a.input.is_empty()
+    assert !a.ready("session.queued_prompts")
+    waits(mut a, "msg_a", "later", "queue")
+    waits(mut a, "msg_b", "even later", "queue")
+    waits(mut a, "msg_c", "now", "steer")
+    let s = screen(mut a, 100, 40)
+    assert s.contains("2 queued · later")
+    a.outbox.clear()
+    let _ = press(mut a, 'x', terminal.MOD_CTRL)
+    let _ = press(mut a, 'q')
+    assert a.menu == .Queued && ["${i.label} ${i.end}" for i in a.items] == ["later 1 of 2", "even later 2 of 2"]
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert asked_last(a) == "Method.Patch /api/session/ses_1/inbox/msg_a {\"delivery\":\"steer\"}" && a.menu == .Queued
+    is_answered(mut a)
+    assert a.menu == .None
+    let _ = event(mut a, "session.inbox.delivery.changed", r#"{"sessionID":"ses_1","inboxID":"msg_a","delivery":"steer"}"#)
+    a.show(.Queued)
+    let _ = press(mut a, 'd', terminal.MOD_CTRL)
+    assert asked_last(a) == "Method.Delete /api/session/ses_1/inbox/msg_b "
+    is_answered(mut a, 404, "{\"message\":\"gone\"}")
+    assert a.told_last() == "gone" && a.menu == .Queued
+    a.close_menu()
+    // An empty Enter sends the first one that waits.
+    a.outbox.clear()
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert asked_last(a) == "Method.Patch /api/session/ses_1/inbox/msg_b {\"delivery\":\"steer\"}"
+}
+
+test "a waiting prompt comes back into the box once it does not wait any more" {
+    provide { std.sys.Host } {
+        let a = opened()
+        a.compose.editor = .Some("")
+        a.options.title = false
+        a.options.cursor = "default"
+        a.chat.running = true
+        waits(mut a, "msg_a", "take me back", "queue")
+        write(mut a, "typed")
+        a.show(.Queued)
+        let _ = press(mut a, 'u', terminal.MOD_CTRL)
+        a.outbox.clear()
+        a.compose_tend()
+        assert asked_last(a) == "Method.Delete /api/session/ses_1/inbox/msg_a " && a.input.text() == "typed"
+        is_answered(mut a)
+        assert a.input.text() == "typed\n\ntake me back" && a.menu == .None && a.input.caret() == a.input.text().len()
+    }
+}
+
+test "what cannot wait says so" {
+    let a = opened()
+    for text in ["!ls", "exit", "/cd x"] {
+        write(mut a, text)
+        if a.menu.is_inline() { a.close_menu() }
+        a.outbox.clear()
+        let _ = a.run_command("prompt.queue")
+        assert a.told_last() == "This prompt cannot be queued" && a.outbox.is_empty() && !a.input.is_empty()
+        a.fill_input("")
+        a.forget_told()
+    }
+}
+
+/// The app while the model has not said anything yet.
+priv fn begun() -> App {
+    let a = opened()
+    a.compose.editor = .Some("")
+    a.options.title = false
+    a.options.cursor = "default"
+    a.chat.messages = [Message { id: "msg_1", role: .User, text: "say it" }]
+    a.chat.running = true
+    a
+}
+
+test "a prompt that is stopped before any answer is back in the box" {
+    provide { std.sys.Host } {
+        let a = begun()
+        for _ in 0..2 { let _ = press(mut a, terminal.KEY_ESCAPE) }
+        assert asked_last(a) == "Method.Post /api/session/ses_1/interrupt?resume=true "
+        let _ = event(mut a, "session.execution.interrupted", r#"{"sessionID":"ses_1","reason":"user"}"#)
+        assert asked_last(a) == "Method.Post /api/experimental/session/ses_1/wait "
+        is_answered(mut a, 204, "")
+        a.compose_tend()
+        assert asked_last(a) == "Method.Post /api/session/ses_1/revert/stage {\"messageID\":\"msg_1\",\"files\":false}" && a.input.is_empty()
+        is_answered(mut a)
+        assert asked_last(a) == "Method.Post /api/session/ses_1/revert/commit {}"
+        is_answered(mut a, 204, "")
+        assert a.input.text() == "say it" && a.compose.returning.is_none()
+        // Not when something came of it, when something is typed, or when another prompt waits.
+        for i in 0..4 {
+            let b = begun()
+            if i == 0 { b.chat.messages.push(Message { id: "m", role: .Assistant, parts: [Part { kind: .Text, key: "0", text: "Yes" }] }) }
+            if i == 1 { write(mut b, "x") }
+            if i == 2 { waits(mut b, "msg_2", "and this", "steer") }
+            if i == 3 { b.chat.messages.push(Message { id: "m", role: .Shell }) }
+            for _ in 0..2 { let _ = press(mut b, terminal.KEY_ESCAPE) }
+            let _ = event(mut b, "session.execution.interrupted", r#"{"sessionID":"ses_1","reason":"user"}"#)
+            assert !b.outbox.any({ r => r.path.ends_with("/wait") })
+        }
+        // A thought alone is no answer. Whoever has gone elsewhere finds it in its session.
+        let c = begun()
+        c.chat.messages.push(Message { id: "m", role: .Assistant, parts: [Part { kind: .Thought, key: "0", text: "Hm" }] })
+        for _ in 0..2 { let _ = press(mut c, terminal.KEY_ESCAPE) }
+        let _ = event(mut c, "session.execution.interrupted", r#"{"sessionID":"ses_1","reason":"user"}"#)
+        is_answered(mut c, 204, "")
+        c.compose_tend()
+        is_answered(mut c)
+        let commit = c.outbox[c.outbox.len() - 1].clone()
+        c.visit("ses_2")
+        let _ = c.on(.Reply { tag: commit.tag, status: 204, body: "", about: commit.about.clone() })
+        assert c.input.is_empty() && (c.book.get("ses_1") ?? Known { sid: "" }).draft == "say it"
+    }
+}
+
+test "a message goes back into the prompt with its files, and redo takes it out again" {
+    let a = opened()
+    a.helpers = [Agent { id: "explore", name: "Explore" }]
+    write(mut a, "typed")
+    let m = Message { id: "msg_1", role: .User, text: "see [Image 1] and @a.ts, @explore too", files: [FileNote { name: "p.png", mime: "image/png", uri: "media:abc", mention: "[Image 1]" }, FileNote { name: "a.ts", mime: "text/plain", uri: "file:///p/a.ts", mention: "@a.ts" }] }
+    a.put_back(m)
+    assert a.input.text() == "typed\n\n${m.text}" && [c.text.clone() for c in a.mentions.chips.list] == ["[Image 1]", "@a.ts", "@explore"]
+    write(mut a, " more")
+    a.take_put_back()
+    assert a.input.text() == "typed more" && a.mentions.chips.list.is_empty()
+    a.take_put_back()
+    assert a.input.text() == "typed more"
+}

@@ -1,0 +1,76 @@
+namespace ocb
+
+test "what is told stays for a while, one after the other" {
+    let a = opened()
+    a.tell(.Info, "")
+    a.tell(.Info, "Waiting", ms: WAITING_MS)
+    a.tell(.Warning, "Zero")
+    a.tell(.Warning, "One", title: "Title", ms: 0)
+    assert a.toasts.len() == 1 && a.told_last() == "One"
+    // The mouse is on it.
+    a.read.toast.left_ms = 1
+    a.tell(.Error, "Two", act: "session.undo")
+    a.tell(.Error, "Two")
+    assert [t.text.clone() for t in a.toasts] == ["One", "Two"] && a.told_last() == "Two" && a.toasts[1].ms == TOAST_MS
+    let s = screen(mut a, 80, 24)
+    assert s.contains("One") && s.contains("Title") && s.contains("+1 more") && !s.contains("Two")
+    // Its time is over, and that of the next one begins.
+    let _ = a.on(.Rang)
+    assert a.toasts.len() == 1 && a.alarms.list.len() == 1
+    let _ = a.on(.Rang)
+    assert a.toasts.len() == 1
+    a.forget_told()
+    assert a.alarms.list.is_empty() && a.told_last().is_empty()
+    for i in 0..100 { a.tell(.Info, "number $i"); a.read.toast.left_ms = 1 }
+    assert a.toasts.len() == 20 && a.toasts[0].text == "number 0" && a.told_last() == "number 99"
+}
+
+test "the screen knows until when it can sleep, and does what is due then" {
+    let a = App.new("/p", "")
+    let now = std.perf.now_ns()
+    assert a.look_at_clock(now) == (.None, 0)
+    a.wake_in(.Escape, 5_000)
+    let late = a.next_time()
+    a.wake_in(.Retry, 9_000)
+    assert a.next_time() == late
+    a.wake_in(.Retry, 1_000)
+    assert a.next_time() < late
+    a.wake_in(.Confirm, 0)
+    a.hush(.Retry)
+    let (next, due) = a.look_at_clock(std.perf.now_ns())
+    assert next is .Redraw && due == late && [x.0 for x in a.alarms.list] == [Alarm.Escape]
+}
+
+test "the spinner turns while something runs, with the text that comes or a frame later" {
+    let a = App.new("/p", "")
+    a.chat.running = true
+    let now = std.perf.now_ns()
+    let (_, due) = a.look_at_clock(now)
+    assert due == now + 80_000_000 && a.spin == 0
+    // Something else wakes the screen a little before that.
+    let (next, then) = a.look_at_clock(now + 70_000_000)
+    assert next is .Redraw && a.spin == 1 && then == now + 150_000_000
+    assert a.look_at_clock(now + 100_000_000).0 is .None && a.spin == 1
+    a.chat.running = false
+    assert a.look_at_clock(now + 200_000_000) == (.None, 0)
+}
+
+test "a program gets the terminal, and its part hears how it ended" {
+    provide { std.sys.Host } {
+        let inbox = std.sync.Channel.new<Msg>(8)
+        defer std.sync.Channel.release(move inbox)
+        let a = opened()
+        let _ = inbox.send(.Hurry)
+        let _ = inbox.send(.Offline { why: "gone" })
+        assert run_in_terminal(["/bin/sh", "-c", "sleep 0.1; exit 3"], "/", inbox, mut a, { mut s, move m => let _ = s.on(move m) }) == "/bin/sh ended with 3" && a.notice == "gone"
+        assert run_in_terminal(["/usr/bin/true"], "/", inbox, mut a, { mut _s, move _m => {} }) == ""
+        assert run_in_terminal(["/no/such/program"], "/", inbox, mut a, { mut _s, move _m => {} }).contains("/no/such/program cannot be started")
+    }
+}
+
+test "without a sidebar or a panel the conversation has the whole width" {
+    let a = opened()
+    a.options.sidebar = "hide"
+    a.tabs.list.clear()
+    for cols in [3u64, 40, 107, 108, 121, 300] { assert a.space(cols, 30) == Space { cols, rows: 30, chat: cols } }
+}

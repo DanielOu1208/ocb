@@ -1,0 +1,165 @@
+namespace ocb
+
+// What may be done without asking, `/project`, and `/stats`.
+
+/// What this part keeps.
+pub struct AccessState {
+    /// Whether `--auto` was given.
+    pub auto: bool = false
+    /// The request whose box has the whole window, by its ID.
+    pub whole: str = ""
+    /// Requests that were accepted without a question, until their answer arrives.
+    pub accepted: Vec<str> = []
+    /// From the command line: a prompt to send once there is a model, the ID that the first session gets, and
+    /// whether the newest session is still looked for.
+    pub first: str = ""
+    /// Whether that was sent by hand already and only waits for the list of models.
+    pub held: bool = false
+    pub new_id: str = ""
+    pub seeks: bool = false
+    /// The page of statistics, while it is open.
+    pub stats: Option<StatsPage> = .None
+}
+
+/// Takes in what the command line said about the start.
+@cold
+fn App.begin_with(mut a: App, g: Given) needs { std.sys.Fs } {
+    a.access.auto = g.has("auto")
+    a.access.first = g.get("prompt")
+    if !a.access.first.is_empty() { a.fill_input(a.access.first.clone()) }
+    let sid = g.get("session")
+    if !sid.is_empty() {
+        // One that nobody knows is made with the first prompt. What another server knows is not known here.
+        if a.own.is_some() && engine.session_info(a.mentions.data, sid).is_none() { a.access.new_id = sid } else { a.chat.sid = sid }
+    } else if g.has("continue") {
+        a.access.seeks = true
+        a.ask_part(.Access, .Get, "/api/session?directory=${encoded(a.cwd)}&parentID=null&archived=false&order=desc&limit=1", "", "last")
+    }
+}
+
+/// Sends the prompt of the command line, once there is somebody to answer it. What was changed in it by then is not sent.
+fn App.send_first(mut a: App) {
+    if a.access.first.is_empty() || a.access.seeks || !a.online || a.chat.agent.is_empty() || a.loading_any() || a.menu != .None { return }
+    // Without any model that is told as with every other prompt.
+    if a.chat.model.is_empty() && !(a.access.held && a.knows_models()) { return }
+    a.access.held = false
+    let text = std.mem.take(mut a.access.first)
+    if a.input.text() == text { let _ = a.submit() }
+}
+
+/// Whether requests are accepted without asking the person.
+pub fn App.accepts_all(a: App) -> bool { a.access.auto || a.options.permissions == "autoaccept" }
+
+/// Whether the request on the screen has the whole window.
+fn App.is_whole(a: App) -> bool { !a.access.whole.is_empty() && a.access.whole == a.front_id }
+
+/// After every message and key: what needs nobody. Accepts what is asked, each request once. Those of sessions that are in no tab wait until somebody looks at these.
+fn App.accept_asks(mut a: App) {
+    a.send_first()
+    if a.chat.asks.is_empty() { a.access.accepted.clear(); return }
+    if !a.accepts_all() { return }
+    let mine = [(k.sid.clone(), k.id.clone()) for k in a.chat.asks if !k.required && (a.chat.owns(k.sid) || a.tabs.list.contains(a.top_of(k.sid)))]
+    for (sid, id) in mine {
+        if a.access.accepted.contains(id) { continue }
+        a.access.accepted.push(id.clone())
+        a.chat.asks.retain { k => k.id != id }
+        a.ask(.Answered, .Post, "/api/session/$sid/permission/$id/reply", "{\"decision\":\"once\"}", id.clone())
+    }
+}
+
+/// Runs one of this part's commands. `None` when it does nothing.
+fn App.access_run(mut a: App, id: str, text: str) -> Option<tui.Action> {
+    match id {
+        "project.settings" => { a.show(.Project); .Some(.Redraw) },
+        "stats.open" => { if a.menu != .Stats { a.show(.Stats) }; .Some(.Redraw) },
+        "permission.prompt.fullscreen" => { a.access.whole = if a.is_whole() { "" } else { a.front_id.clone() }; .Some(.Redraw) },
+        _ => .None,
+    }
+}
+
+/// Whether one of this part's commands can be used now.
+fn App.access_ready(a: App, id: str) -> bool {
+    match id {
+        "project.settings" => a.own.is_some(),
+        "stats.open" => true,
+        "permission.prompt.fullscreen" => a.menu == .None && a.front() is .Ask { at } && !a.is_refusing(a.chat.asks[at]),
+        _ => false,
+    }
+}
+
+/// The title of a command when it says more than the table, such as "Hide sidebar".
+fn App.access_title(a: App, id: str) -> Option<str> { .None }
+
+fn App.access_look(a: App, m: Menu) -> ListLook {
+    ListLook { title: "" }
+}
+
+fn App.access_items(a: App, m: Menu) -> Vec<Item> {
+    []
+}
+
+/// A menu of this part has just opened.
+fn App.access_opened(mut a: App, m: Menu) {
+    if m == .Project { a.project_opened() }
+    if m == .Stats { a.access.stats = .Some(StatsPage {}) }
+}
+
+/// Another entry of the open menu is highlighted now.
+fn App.access_moved(mut a: App, m: Menu) {}
+
+/// An entry was chosen, or a text was typed in a box that asks for one. The menu is closed already.
+fn App.access_picked(mut a: App, m: Menu, key: str) -> tui.Action {
+    .Redraw
+}
+
+/// The menu was left without choosing anything.
+fn App.access_left(mut a: App, m: Menu) { if m == .Stats { a.access.stats = .None } }
+
+/// A key in an open menu, before those of the table. `None` leaves it to them, and then to the text box.
+fn App.access_key(mut a: App, m: Menu, code: u32, mods: u8, kind: u8) -> Option<tui.Action> {
+    if m == .Stats { return a.on_stats_key(code, mods) }
+    if m == .Project { .Some(a.on_project_key(code, mods)) } else { .None }
+}
+
+/// A paste into a menu that is not a list, `over` when it was too large to keep. False leaves it to the text box.
+fn App.access_paste(mut a: App, m: Menu, text: str, over: bool) -> bool {
+    if m == .Stats { return true }
+    if m != .Project { return false }
+    a.project_paste(text, over)
+    true
+}
+
+/// Draws a menu that is not a list.
+fn App.access_page(mut a: App, m: Menu, cols: u64, rows: u64, mut v: tui.View<Msg>) {
+    if m == .Project { a.draw_project(cols, rows, mut v) }
+}
+
+/// The answer to what `ask_part` asked. `ok` is false when it was refused, and `body` says why.
+fn App.access_replied(mut a: App, what: str, ok: bool, body: str, about: str) {
+    if what == "stats" { a.stats_replied(ok, body, about); return }
+    if what != "last" { return }
+    a.access.seeks = false
+    let list = engine.data_of(body)
+    if ok && a.chat.sid.is_empty() && !a.starting() && list.at_view(0) is .Some(s) {
+        // What is typed goes along.
+        let typed = a.input.text().clone()
+        a.visit(text_at(s, "id"))
+        a.fill_input(typed)
+    }
+}
+
+/// An event of the server, about any session. `d` is its data.
+fn App.access_event(mut a: App, kind: str, d: std.json.Value) {}
+
+/// Notes for the row under the prompt, the most urgent first.
+fn App.access_notes(a: App) -> Vec<Note> {
+    let waits = a.waiting_words()
+    if !waits.is_empty() { return [Note { text: waits }] }
+    if a.project_note() is .Some(n) { [n.clone()] } else { [] }
+}
+
+/// A time that `wake_in` asked for has come.
+fn App.access_rang(mut a: App, alarm: Alarm) {}
+
+/// After every message and key: what has to be done outside the program.
+fn App.access_tend(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } { a.tend_stats() }

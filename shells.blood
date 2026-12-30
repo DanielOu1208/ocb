@@ -1,0 +1,163 @@
+namespace ocb
+
+// The turn on the screen: stopping it, making it shorter, and the commands that go on in the background.
+
+/// A command that runs, whoever started it.
+pub struct ShellRow {
+    pub id: str
+    /// The session that it belongs to.
+    pub sid: str
+    pub command: str
+    pub since: u64 = 0
+}
+
+/// What this part keeps.
+pub struct TurnState {
+    /// The commands that run now, the oldest first.
+    pub shells: Vec<ShellRow> = []
+}
+
+/// The commands of the open session that run now.
+pub fn App.shells_here(a: App) -> Vec<ShellRow> { [s.clone() for s in a.turn.shells if s.sid == a.chat.sid] }
+
+/// Which list opens for what is at work: that of subagents, unless only commands run.
+pub fn App.busy_list(a: App) -> Menu { if a.child_count() == 0 && !a.shells_here().is_empty() { .Shells } else { .Children } }
+
+priv fn App.note_shell(mut a: App, info: std.json.Value) {
+    let id = text_at(info, "id")
+    if id.is_empty() || text_at(info, "status") != "running" || a.turn.shells.any({ s => s.id == id }) { return }
+    let sid = if info.get_view("metadata") is .Some(m) { text_at(m, "sessionID") } else { "" }
+    a.turn.shells.push(ShellRow { id, sid, command: text_at(info, "command"), since: if info.get_view("time") is .Some(t) { num_at(t, "started") } else { 0 } })
+}
+
+priv fn App.shells_changed(mut a: App) { if a.menu == .Shells { a.refill() } }
+
+/// Has the rows of commands in the background drawn anew, because one of them has ended or is known to run.
+priv fn App.redraw_background(mut a: App) {
+    let .Some(i) = a.chat.messages.find_index({ m => m.parts.any({ p => p.background }) }) else { return }
+    a.chat.touch(i)
+    a.chat.rev += 1
+}
+
+/// Opens the box with the output of a command.
+fn App.open_shell(mut a: App, id: str) { for s in a.shells_here() { if s.id == id { a.show_output(id, s.command); return } } }
+
+/// Runs one of this part's commands. `None` when it does nothing.
+fn App.turn_run(mut a: App, id: str, text: str) -> Option<tui.Action> {
+    match id {
+        "session.interrupt" => {
+            if a.armed {
+                // Resuming runs the prompts that were waiting, such as the correction it was stopped for.
+                a.ask(.Done, .Post, "/api/session/${a.chat.sid}/interrupt?resume=true", "")
+            }
+            a.armed = !a.armed
+        },
+        "session.compact" => { if std.mem.replace(mut a.chat.chose_model, false) { a.send_model() }; a.ask(.Done, .Post, "/api/session/${a.chat.sid}/compact", "{}") },
+        "session.background" => { a.ask(.Done, .Post, "/api/session/${a.chat.sid}/background", "") },
+        // Up from the first one leads back to the prompt, as Down led here.
+        "composer.shell.up" => a.close_menu(),
+        "composer.shell.select" => { if a.at < a.items.len() { let shell = a.items[a.at].key.clone(); a.open_shell(shell) } },
+        "composer.shell.kill" => { if a.at < a.items.len() { a.ask_part(.Turn, .Delete, "/api/shell/${encoded(a.items[a.at].key)}?${a.chat_place()}", "", "kill") } },
+        _ => return .None,
+    }
+    .Some(.Redraw)
+}
+
+/// Whether one of this part's commands can be used now.
+fn App.turn_ready(a: App, id: str) -> bool {
+    match id {
+        "session.interrupt" => a.chat.running,
+        "session.background" => a.chat.running && a.menu == .None && !(a.front() is .Form { .. }),
+        "composer.shell.up" => a.menu == .Shells && a.at == 0,
+        "composer.shell.select" | "composer.shell.kill" => a.menu == .Shells && !a.items.is_empty(),
+        "session.compact" => !a.chat.sid.is_empty(),
+        _ => false,
+    }
+}
+
+/// The title of a command when it says more than the table, such as "Hide sidebar".
+fn App.turn_title(a: App, id: str) -> Option<str> { .None }
+
+fn App.turn_look(a: App, m: Menu) -> ListLook {
+    let foot = if a.shells_here().is_empty() { "" } else { "output ${a.shown_keys("composer.shell.select").replace("return", "enter")}   kill ${a.shown_keys("composer.shell.kill")}   " }
+    ListLook { title: "Shell", empty: "No shell commands", foot: "${foot}tabs ←/→" }
+}
+
+priv fn first_line(text: str) -> str { tidy(text[..text.find("\n") ?? text.len()].clone()) }
+
+/// The commands of the session, each by its first line.
+fn App.turn_items(a: App, m: Menu) -> Vec<Item> {
+    [Item { key: s.id.clone(), label: first_line(s.command), search: s.command.clone() } for s in a.shells_here()]
+}
+
+/// A menu of this part has just opened. An OpenCode server can have had commands before this program came.
+fn App.turn_opened(mut a: App, m: Menu) { a.ask_shells() }
+
+fn App.ask_shells(mut a: App) { a.ask_part(.Turn, .Get, "/api/shell?${a.chat_place()}", "", "list", a.chat.sid.clone()) }
+
+/// Another entry of the open menu is highlighted now.
+fn App.turn_moved(mut a: App, m: Menu) {}
+
+/// An entry was chosen, or a text was typed in a box that asks for one. The menu is closed already.
+fn App.turn_picked(mut a: App, m: Menu, key: str) -> tui.Action {
+    a.open_shell(key)
+    .Redraw
+}
+
+/// The menu was left without choosing anything.
+fn App.turn_left(mut a: App, m: Menu) {}
+
+/// A key in an open menu, before those of the table. `None` leaves it to them, and then to the text box.
+fn App.turn_key(mut a: App, m: Menu, code: u32, mods: u8, kind: u8) -> Option<tui.Action> {
+    if a.turns_list(code, mods) { a.show(.Children); .Some(.Redraw) } else { .None }
+}
+
+/// Whether a key leads to the other of the two lists, that of subagents and that of commands. While something is
+/// typed it moves in that.
+fn App.turns_list(a: App, code: u32, mods: u8) -> bool { mods == 0 && (code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT) && a.filter.is_empty() }
+
+/// A paste into a menu that is not a list, `over` when it was too large to keep. False leaves it to the text box.
+fn App.turn_paste(mut a: App, m: Menu, text: str, over: bool) -> bool {
+    false
+}
+
+/// Draws a menu that is not a list.
+fn App.turn_page(mut a: App, m: Menu, cols: u64, rows: u64, mut v: tui.View<Msg>) {}
+
+/// The answer to what `ask_part` asked. `ok` is false when it was refused, and `body` says why.
+fn App.turn_replied(mut a: App, what: str, ok: bool, body: str, about: str) {
+    if !ok { if what == "kill" { a.tell(.Error, why_of(body)) }; return }
+    // Those of a session that was left are asked for again when it is opened.
+    if what != "list" || about != a.chat.sid { return }
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    let .Some(list) = v.get_view("data") else { return }
+    a.turn.shells.clear()
+    for i in 0..(if list.is_array() { list.len() } else { 0 }) { if list.at_view(i) is .Some(x) { a.note_shell(x) } }
+    a.redraw_background()
+    a.shells_changed()
+}
+
+/// An event of the server, about any session. `d` is its data.
+fn App.turn_event(mut a: App, kind: str, d: std.json.Value) {
+    match kind {
+        "shell.created" => { if d.get_view("info") is .Some(info) { a.note_shell(info) } },
+        "shell.exited" | "shell.deleted" => { let id = text_at(d, "id"); a.turn.shells.retain { s => s.id != id }; a.redraw_background() },
+        _ => return,
+    }
+    a.shells_changed()
+}
+
+/// Notes for the row under the prompt, the most urgent first.
+fn App.turn_notes(a: App) -> Vec<Note> {
+    let n = a.shells_here().len()
+    if n == 0 { return [] }
+    // The arrow stands before the subagents already when there are any.
+    let arrow = if a.child_count() == 0 { "↓ " } else { "" }
+    [Note { text: "$arrow$n shell${if n == 1 { "" } else { "s" }}" }]
+}
+
+/// A time that `wake_in` asked for has come.
+fn App.turn_rang(mut a: App, alarm: Alarm) {}
+
+/// After every message and key: what has to be done outside the program.
+fn App.turn_tend(mut a: App) {}

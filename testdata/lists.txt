@@ -1,0 +1,687 @@
+Steps:
+
+1. Inventory every call that touches money, which is a long paragraph so that it wraps around the end of the row at least once in both of the programs that are compared here.
+2. Replace the arithmetic, which is again a long paragraph so that it wraps around the end of the row at least once in both of the programs that are compared here.
+3. Add tests:
+
+   ```python
+   assert 1 == 1
+   ```
+
+- [x] Replace totals
+- [ ] Audit calls
+
+- short one
+- short two
+=====
+Steps:
+
+1. Inventory every call that touches money, which is a long paragraph so that it wraps around
+   the end of the row at least once in both of the programs that are compared here.
+
+2. Replace the arithmetic, which is again a long paragraph so that it wraps around the end of
+   the row at least once in both of the programs that are compared here.
+
+3. Add tests:
+
+   assert 1 == 1
+
+- ☑ Replace totals
+
+- ☐ Audit calls
+
+- short one
+
+- short two
+=====
+Tight:
+
+- a
+- b
+
+Tight with a blank after:
+
+* a
+* b
+
+One blank:
+
+- a
+- b
+
+- c
+
+Two paragraphs in one:
+
+- first
+
+  second of first
+- b
+- c
+
+Nested loose in tight:
+
+- a
+  - x
+
+  - y
+- b
+
+Nested tight in loose:
+
+- a
+  - x
+  - y
+
+- b
+
+Two paragraphs, only item:
+
+1. first
+
+   second
+
+After.
+=====
+Tight:
+
+- a
+- b
+
+Tight with a blank after:
+
+- a
+- b
+
+One blank:
+
+- a
+
+- b
+
+- c
+
+Two paragraphs in one:
+
+- first
+
+  second of first
+
+- b
+
+- c
+
+Nested loose in tight:
+
+- a
+  - x
+
+  - y
+- b
+
+Nested tight in loose:
+
+- a
+
+  - x
+  - y
+
+- b
+
+Two paragraphs, only item:
+
+1. first
+
+   second
+
+After.
+=====
+Eight to twelve:
+
+8. eight
+9. nine with a long text so that it has to go on in the next row, whatever the width of the window happens to be in this test, really, whatever it is
+10. ten
+
+    second of ten
+11. eleven
+12. twelve
+    - deep
+    - deeper
+
+      para in deeper
+
+Numbers tight:
+
+1. one
+2. two
+3. three
+4. four
+5. five
+6. six
+7. seven
+8. eight
+9. nine
+10. ten
+
+Code first:
+
+- ```sh
+  npm i
+  ```
+- next
+
+Quote in:
+
+- > said
+  > more
+- # Head
+- text
+
+  > quote after
+- | a | b |
+  |---|---|
+  | 1 | 2 |
+- end
+=====
+Eight to twelve:
+
+ 8. eight
+
+ 9. nine with a long text so that it has to go on in the next row, whatever the width of the
+    window happens to be in this test, really, whatever it is
+
+10. ten
+
+    second of ten
+
+11. eleven
+
+12. twelve
+
+    - deep
+
+    - deeper
+
+      para in deeper
+
+Numbers tight:
+
+ 1. one
+ 2. two
+ 3. three
+ 4. four
+ 5. five
+ 6. six
+ 7. seven
+ 8. eight
+ 9. nine
+10. ten
+
+Code first:
+
+- npm i
+- next
+
+Quote in:
+
+- │ said
+  │ more
+
+- Head
+
+- text
+
+  │ quote after
+
+- ┌────────────────────────────────────────────┬────────────────────────────────────────────┐
+  │ a                                          │ b                                          │
+  ├────────────────────────────────────────────┼────────────────────────────────────────────┤
+  │ 1                                          │ 2                                          │
+  └────────────────────────────────────────────┴────────────────────────────────────────────┘
+
+- end
+=====
+Tasks:
+
+- [x] done with a long text so that it has to go on in the next row, whatever the width of the window happens to be in this test, really, whatever it is
+- [ ] open
+- plain
+  - [X] deep
+  1. num
+  2. num two
+
+1. [x] one
+2. [ ] two
+
+> - in quote
+> - second
+>
+>   para
+>
+> after
+
+- a
+  text lazy
+
+  ```py
+  x = 1
+  ```
+
+  after code
+- b
+
+  ---
+
+  after rule
+
+-
+- after empty
+
++ plus
++ plus2
+
+1986. year
+1987. list
+
+3) paren
+4) paren2
+
+End.
+=====
+Tasks:
+
+- ☑ done with a long text so that it has to go on in the next row, whatever the width of the
+    window happens to be in this test, really, whatever it is
+- ☐ open
+- plain
+  - ☑ deep
+  1. num
+  2. num two
+
+1. ☑ one
+2. ☐ two
+
+│ - in quote
+│
+│ - second
+│
+│   para
+│
+│ after
+
+- a
+  text lazy
+
+  x = 1
+
+  after code
+
+- b
+
+  ───────────────────────────────────────────────────────────────────────────────────────────
+
+  after rule
+
+-
+
+- after empty
+
+- plus
+- plus2
+
+1986. year
+1987. list
+
+3. paren
+4. paren2
+
+End.
+=====
+- one
+- two
+Text right after? no lazy
+
+Para
+- list right after para
+- two
+
+# Head
+- list right after head
+
+- a
+- b
+# Head right after list
+Text.
+
+```
+code
+```
+- after code
+
+| a | b |
+|---|---|
+| 1 | 2 |
+
+- after table
+
+---
+- after rule
+
+- - nested first
+  - second
+- 1. num first
+  2. num second
+
+<div>
+html
+</div>
+
+- a
+
+  <b>html</b> in
+
+1. a
+
+   - x
+
+   - y
+
+2. b
+=====
+- one
+- two
+  Text right after? no lazy
+
+Para
+
+- list right after para
+- two
+
+Head
+
+- list right after head
+
+- a
+
+- b
+
+Head right after list
+
+Text.
+
+code
+
+- after code
+
+┌─────────────────────────────────────────────┬─────────────────────────────────────────────┐
+│ a                                           │ b                                           │
+├─────────────────────────────────────────────┼─────────────────────────────────────────────┤
+│ 1                                           │ 2                                           │
+└─────────────────────────────────────────────┴─────────────────────────────────────────────┘
+
+- after table
+
+─────────────────────────────────────────────────────────────────────────────────────────────
+
+- after rule
+
+- - nested first
+  - second
+
+- 1. num first
+  2. num second
+
+<div>
+html
+</div>
+
+- a
+
+  <b>html</b> in
+
+1. a
+
+   - x
+
+   - y
+
+2. b
+=====
+Tight with code:
+
+- a
+  ```
+  code a
+  ```
+- b
+  > quote b
+- c
+  # Head c
+- d
+  | t | u |
+  |---|---|
+  | 1 | 2 |
+- e
+  ***
+- f
+  <div>x</div>
+- g
+
+Tight ends in code:
+
+1. a
+   ```
+   code
+   ```
+
+After.
+
+- a
+  1. x
+     ```
+     deep code
+     ```
+  2. y
+- b
+  text
+
+> 1. q
+> 2. r
+> ```
+> code
+> ```
+
+> quoted
+> - li
+> - lj
+
+- > a
+
+  > b
+- c
+
+- [ ] task
+
+  para under task
+- [x] other
+
+  - nested under task
+
+10. [ ] ten
+    - nested in tight task
+
+- [ ] tight task
+  - nested in tight task
+  text?
+=====
+Tight with code:
+
+- a
+  code a
+- b
+  │ quote b
+- c
+  Head c
+- d
+  ┌────────────────────────────────────────────┬────────────────────────────────────────────┐
+  │ t                                          │ u                                          │
+  ├────────────────────────────────────────────┼────────────────────────────────────────────┤
+  │ 1                                          │ 2                                          │
+  └────────────────────────────────────────────┴────────────────────────────────────────────┘
+- e
+  ───────────────────────────────────────────────────────────────────────────────────────────
+- f
+  <div>x</div>
+- g
+
+Tight ends in code:
+
+1. a
+   code
+
+After.
+
+- a
+  1. x
+     deep code
+  2. y
+- b
+  text
+
+│ 1. q
+│ 2. r
+│
+│ code
+
+│ quoted
+│
+│ - li
+│ - lj
+
+- │ a
+
+  │ b
+
+- c
+
+- ☐ task
+
+    para under task
+
+- ☑ other
+
+    - nested under task
+
+10. ☐ ten
+      - nested in tight task
+
+- ☐ tight task
+    - nested in tight task
+      text?
+=====
+* a
+
+  * b
+
+    * c
+
+      * d
+
+        deep para that is long enough to go on in the next row, whatever the width of the window happens to be, really
+
+- a
+
+-
+
+- c
+
+1.
+2. x
+3.
+
+* one
+- other
++ third
+
+- a
+- b
+
+
+- c far
+
+- a
+
+      indented code
+
+- b
+
+1. **Bold title**: text
+   - sub
+   - sub2
+2. **Second**: text
+   - sub
+
+- *em*\
+  hard break
+- soft
+  break
+
+- end
+
+
+## After
+=====
+- a
+
+  - b
+
+    - c
+
+      - d
+
+        deep para that is long enough to go on in the next row, whatever the width of the
+        window happens to be, really
+
+- a
+
+-
+
+- c
+
+1.
+2. x
+3.
+
+- one
+
+- other
+
+- third
+
+- a
+
+- b
+
+- c far
+
+- a
+
+  indented code
+
+- b
+
+1. Bold title: text
+   - sub
+   - sub2
+2. Second: text
+   - sub
+
+- em
+  hard break
+
+- soft
+  break
+
+- end
+
+After

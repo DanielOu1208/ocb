@@ -1,0 +1,169 @@
+namespace ocb
+
+/// An app with `n` tabs down the side of a window of 140 columns, the first one open.
+priv fn sided(n: u64) -> App {
+    let a = ready()
+    a.set_option("tabs.layout", .Str { value: "vertical" })
+    a.option_files.changed.clear()
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"]
+    for i in 0..n { a.go_tab("ses_${names[i]}"); a.chat.title = "Title ${names[i]}"; a.follow_tabs() }
+    a.go_tab("ses_a")
+    a
+}
+
+priv fn rail_mouse(mut a: App, kind: u8, col: u64, row: u64, button: u8 = 0) { let _ = a.on_input(.Mouse { kind, button, col: col.to_u32(), row: row.to_u32(), mods: 0 }, b"") }
+
+/// The first columns of a row on the screen.
+priv fn left_of(s: str, row: u64, cols: u64) -> str {
+    let line = s.split("\n")[row]
+    let (at, wide) = (0u64, 0u64)
+    while at < line.len() && wide < cols { at = std.text.next_grapheme(line, at); wide += 1 }
+    line[..at].trim_end().clone()
+}
+
+test "in a wide window the tabs are down the side, and what is beside them has the rest" {
+    let a = sided(3)
+    let s = screen(mut a, 140, 30)
+    assert a.tabs.rail.cols == 42 && a.read.cols == 98
+    assert [left_of(s, i, 42) for i in 0..11] == ["", "   Title a", "", "", "   Title b", "", "", "   Title c", "", "", " + New session"]
+    // Too narrow for that they are at the top.
+    let t = screen(mut a, 105, 30)
+    assert a.tabs.rail.cols == 0 && t.split("\n")[0].contains("Title b")
+    // One is enough, and a new session has its place at the end.
+    let b = sided(1)
+    let u = screen(mut b, 140, 30)
+    assert left_of(u, 1, 42) == "   Title a"
+    b.go_tab("")
+    let w = screen(mut b, 140, 30)
+    assert left_of(w, 4, 42) == " + New session" && w.contains("Ask anything")
+    b.tabs.on = false
+    let _ = screen(mut b, 140, 30)
+    assert b.tabs.rail.cols == 0
+}
+
+test "the mouse opens, moves and closes tabs down the side" {
+    let a = sided(3)
+    let _ = screen(mut a, 140, 30)
+    rail_mouse(mut a, terminal.MOUSE_PRESS, 5, 5)
+    assert a.tabs.now == "ses_a"
+    rail_mouse(mut a, terminal.MOUSE_RELEASE, 5, 5)
+    assert a.tabs.now == "ses_b"
+    let _ = screen(mut a, 140, 30)
+    // Along with the mouse, and opened where it is let go.
+    rail_mouse(mut a, terminal.MOUSE_PRESS, 5, 7)
+    rail_mouse(mut a, terminal.MOUSE_DRAG, 5, 1)
+    rail_mouse(mut a, terminal.MOUSE_RELEASE, 5, 1)
+    assert a.tabs.list == ["ses_c", "ses_a", "ses_b"] && a.tabs.now == "ses_c"
+    rail_mouse(mut a, terminal.MOUSE_MOVE, 5, 4)
+    let s = screen(mut a, 140, 30)
+    assert left_of(s, 4, 42).ends_with("✕") && !left_of(s, 1, 42).ends_with("✕")
+    rail_mouse(mut a, terminal.MOUSE_PRESS, 40, 4)
+    assert a.tabs.list == ["ses_c", "ses_b"]
+    rail_mouse(mut a, terminal.MOUSE_PRESS, 5, 5, 1)
+    assert a.tabs.list == ["ses_c"]
+    rail_mouse(mut a, terminal.MOUSE_PRESS, 5, 4)
+    assert a.tabs.now.is_empty()
+}
+
+test "what is behind them is clicked and marked where it is seen" {
+    let a = sided(2)
+    a.input = tui.TextInputState.multiline().with_text("one two three")
+    let _ = screen(mut a, 140, 30)
+    let (x, y) = a.compose.lies ?? (0, 0)
+    rail_mouse(mut a, terminal.MOUSE_PRESS, 42 + x + 4, y)
+    rail_mouse(mut a, terminal.MOUSE_RELEASE, 42 + x + 4, y)
+    assert a.input.caret() == 4
+    // Over a box in the middle nothing lies between.
+    a.show(.Commands)
+    assert a.shift() == 0
+}
+
+test "their edge is pulled, and without room for titles there are only signs" {
+    let a = sided(3)
+    let _ = screen(mut a, 140, 30)
+    rail_mouse(mut a, terminal.MOUSE_PRESS, 41, 9)
+    rail_mouse(mut a, terminal.MOUSE_DRAG, 29, 9)
+    let _ = screen(mut a, 140, 30)
+    assert a.tabs.rail.cols == 30
+    rail_mouse(mut a, terminal.MOUSE_DRAG, 1, 9)
+    rail_mouse(mut a, terminal.MOUSE_RELEASE, 1, 9)
+    assert a.options.tabs_width == 5 && a.option_files.changed[0].0 == "tabs.width"
+    let s = screen(mut a, 140, 30)
+    // The open one is half a row taller at both sides, and so is the one under the mouse.
+    assert [left_of(s, i, 5) for i in 0..9] == ["", "  ⌕", "▄▄▄▄▄", "  T", "▀▀▀▀▀", "  T", "", "  T", "▄▄▄▄▄"]
+    rail_mouse(mut a, terminal.MOUSE_MOVE, 2, 5)
+    assert screen(mut a, 140, 30).contains("Title b")
+    rail_mouse(mut a, terminal.MOUSE_PRESS, 2, 1)
+    assert a.menu == .Sessions
+}
+
+test "the open one is always in sight, and the wheel goes through the others" {
+    let a = sided(12)
+    let s = screen(mut a, 140, 20)
+    assert left_of(s, 1, 42) == "   Title a" && !s.contains("Title k")
+    a.go_tab("ses_k")
+    let t = screen(mut a, 140, 20)
+    assert left_of(t, 18, 42) == "   Title k"
+    for _ in 0..20 { rail_mouse(mut a, terminal.MOUSE_SCROLL_UP, 4, 4) }
+    assert left_of(screen(mut a, 140, 20), 1, 42) == "   Title a"
+    for _ in 0..40 { rail_mouse(mut a, terminal.MOUSE_SCROLL_DOWN, 4, 4) }
+    assert left_of(screen(mut a, 140, 20), 19, 42) == " + New session"
+}
+
+test "back and forward go through the tabs that were on the screen" {
+    let a = sided(3)
+    // a, b, c, a
+    assert a.go_past(true) && a.tabs.now == "ses_c"
+    assert a.go_past(true) && a.tabs.now == "ses_b"
+    assert a.go_past(false) && a.tabs.now == "ses_c"
+    let _ = press(mut a, 'i', terminal.MOD_CTRL)
+    assert a.tabs.now == "ses_a" && !a.ready("session.tab.history.forward") && a.ready("session.tab.history.back")
+    // Going somewhere else forgets what was ahead.
+    let _ = a.go_past(true)
+    a.go_tab("ses_b")
+    assert a.tabs.past == ["ses_a", "ses_b", "ses_c", "ses_b"] && !a.go_past(false)
+    // A closed one is passed over, and from a new session the last one is next.
+    a.close_tab("ses_c")
+    assert a.go_past(true) && a.tabs.now == "ses_a"
+    a.go_tab("")
+    assert a.go_past(true) && a.tabs.now == "ses_a"
+}
+
+test "under the title of a tab stands its project, with the branch in a worktree" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ocb-rail")?
+        defer std.test.TempDir.close_quiet(move t)
+        let d = t.path()
+        std.sys.Fs.make_dir_all("$d/thing/.git/worktrees/w")?
+        std.sys.write_text("$d/thing/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("$d/thing/.git/worktrees/w/HEAD", "ref: refs/heads/other\n")?
+        std.sys.write_text("$d/thing/.git/worktrees/w/commondir", "../..\n")?
+        std.sys.Fs.make_dir_all("$d/w")?
+        std.sys.write_text("$d/w/.git", "gitdir: $d/thing/.git/worktrees/w\n")?
+        assert about_folder("$d/thing") == "thing" && about_folder("$d/w") == "thing ⎇ other"
+        let a = sided(2)
+        let i = a.book.find("ses_b") ?? 0
+        a.book.list[i].dir = "$d/w"
+        let _ = screen(mut a, 140, 30)
+        a.tend_rail()
+        assert left_of(screen(mut a, 140, 30), 5, 42) == "   thing ⎇ other"
+    }
+}
+
+test "words beside the tabs are selected where the mouse is" {
+    let a = sided(2)
+    a.chat.messages.push(Message { id: "long", role: .Assistant, completed: 3, parts: [Part { kind: .Text, key: "long.0", text: "one two three", status: .Done }] })
+    a.chat.rev += 1
+    a.options.copy = "manual"
+    let s = screen(mut a, 140, 30)
+    let rows = s.split("\n")
+    let y = rows.find_index({ r => r.contains("one two three") }) ?? 0
+    let x = width_of(rows[y][..rows[y].find("two") ?? 0])
+    assert x > 42
+    rail_mouse(mut a, terminal.MOUSE_PRESS, x, y)
+    rail_mouse(mut a, terminal.MOUSE_DRAG, x + 3, y)
+    assert a.marked_text() == "two"
+    // The mouse may leave them on the way.
+    rail_mouse(mut a, terminal.MOUSE_DRAG, 3, y)
+    assert a.tabs.now == "ses_a" && a.read.select.held
+}

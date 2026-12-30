@@ -1,0 +1,142 @@
+namespace ocb
+
+// MCP servers on screen: which there are, how they are, and switching them on and off. The list is asked
+// for when the server says that something about it changed, so without any it is never asked for.
+
+/// A server as the list shows it.
+@derive(Eq, Show)
+pub struct ServerRow {
+    pub name: str
+    /// `connected`, `pending`, `disabled`, `failed` or `needs_auth`.
+    pub status: str
+    pub error: str = ""
+    /// What signing in to it goes by, or nothing when it takes no sign-in.
+    pub sign_in: str = ""
+    /// Tools it has that are not offered, each with the reason.
+    pub left_out: Vec<str> = []
+}
+
+/// What the app keeps about them.
+pub struct Servers {
+    pub list: Vec<ServerRow> = []
+    /// Whether the list is on its way, and whether something changed since it was asked for.
+    asked: bool = false
+    again: bool = false
+    /// The troubles a person was told about, so that each is told once.
+    told: Vec<(str, str)> = []
+}
+
+priv fn server_row(d: std.json.Value) -> ServerRow {
+    let r = ServerRow { name: text_at(d, "name"), status: "", sign_in: text_at(d, "integrationID"), left_out: texts_at(d, "leftOut") }
+    if d.get_view("status") is .Some(s) { r.status = text_at(s, "status"); r.error = text_at(s, "error") }
+    r
+}
+
+fn App.mcp_ready(a: App, id: str) -> bool { if id == "dialog.mcp.toggle" { a.menu == .Mcp } else { id == "mcp.list" } }
+
+fn App.mcp_run(mut a: App, id: str) -> Option<tui.Action> {
+    if id == "dialog.mcp.toggle" { a.toggle_server() } else { a.show(.Mcp) }
+    .Some(.Redraw)
+}
+
+fn App.mcp_look(a: App) -> ListLook { ListLook { title: "MCP servers", hint: "Search MCP servers", in_title: true, empty: a.no_servers(), foot: a.mcp_foot() } }
+
+/// Asks for the list, or once more when the one on its way comes.
+fn App.ask_servers(mut a: App) {
+    if a.servers.asked { a.servers.again = true; return }
+    a.servers.asked = true
+    a.ask(.Mcp, .Get, "/api/mcp?${a.here()}", "", "list")
+}
+
+fn App.mcp_opened(mut a: App) {
+    a.forget_told()
+    a.ask_servers()
+}
+
+fn App.mcp_event(mut a: App, kind: str, d: std.json.Value) {
+    if kind != "mcp.status.changed" { return }
+    let note = text_at(d, "note")
+    if note.is_empty() { a.ask_servers() } else { a.tell(.Info, tidy(note)) }
+}
+
+fn App.mcp_replied(mut a: App, ok: bool, body: str, about: str) {
+    if about != "list" { return }
+    a.servers.asked = false
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    if ok && v.get_view("data") is .Some(list) {
+        a.servers.list = []
+        for i in 0..list.len() { if list.at_view(i) is .Some(d) { a.servers.list.push(server_row(d)) } }
+        a.tell_troubles()
+        if a.menu == .Mcp { a.refill() }
+    }
+    if std.mem.replace(mut a.servers.again, false) { a.ask_servers() }
+}
+
+/// Says once that a server failed or wants a sign-in, as OpenCode does.
+fn App.tell_troubles(mut a: App) {
+    let now = [(r.name.clone(), r.status.clone()) for r in a.servers.list if r.status is "failed" | "needs_auth"]
+    for t in now {
+        if a.servers.told.contains(t) || a.menu == .Mcp { continue }
+        a.tell(.Warning, if t.1 == "failed" { "MCP server failed: ${tidy(t.0)}. /mcps says why" } else { "Sign in to the MCP server ${tidy(t.0)} to use its tools: /mcps" })
+    }
+    a.servers.told = now
+}
+
+/// How many are connected, on the first screen, and everywhere how many are in trouble.
+fn App.mcp_note(a: App) -> Option<Note> {
+    let (on, failed, locked): (u64, u64, u64) = (0, 0, 0)
+    for r in a.servers.list { match r.status { "connected" => { on += 1 }, "failed" => { failed += 1 }, "needs_auth" => { locked += 1 }, _ => {} } }
+    if failed > 0 { return .Some(Note { text: "$failed MCP failed /mcps", ink: .Error }) }
+    if locked > 0 { return .Some(Note { text: "$locked MCP to sign in to /mcps", ink: .Warn }) }
+    if a.servers.list.is_empty() || !a.chat.sid.is_empty() || a.starting() { .None } else { .Some(Note { text: "⊙ $on MCP /mcps" }) }
+}
+
+fn App.mcp_items(a: App) -> Vec<Item> {
+    [Item { key: r.name.clone(), label: r.name.clone(), end: match r.status { "connected" => "Connected ✓", "pending" => "Connecting …", "failed" => "Failed !", "needs_auth" => "Sign in required →", _ => "Disabled ○" } } for r in a.servers.list]
+}
+
+fn App.server_at(a: App) -> Option<ServerRow> {
+    if a.at >= a.items.len() { return .None }
+    for r in a.servers.list { if r.name == a.items[a.at].key { return .Some(r.clone()) } }
+    .None
+}
+
+/// Signs in to a server that wants it. Only the engine in this program can be asked for that from here.
+fn App.enter_server(mut a: App, r: ServerRow) {
+    if a.own.is_some() { a.start_login(r.sign_in, r.name) } else { a.menu = .None; a.tell(.Warning, "Sign in with this command: opencode mcp auth ${tidy(r.name)}") }
+}
+
+/// Space connects and disconnects, as in OpenCode, and Enter signs in. Why a server failed shows below the
+/// list, so there is nothing to open for it.
+fn App.toggle_server(mut a: App) {
+    let .Some(r) = a.server_at() else { return }
+    if r.status == "needs_auth" && !r.sign_in.is_empty() { a.enter_server(r) }
+    else if r.status != "pending" {
+        let what = if r.status == "connected" { "disconnect" } else { "connect" }
+        for x in mut a.servers.list { if x.name == r.name { x.status = if what == "connect" { "pending" } else { "disabled" } } }
+        a.refill()
+        a.ask(.Mcp, .Post, "/api/experimental/mcp/${path_part(r.name)}/$what?${a.here()}", "", what)
+    }
+}
+
+/// A click on a server. The list stays open.
+fn App.mcp_picked(mut a: App, key: str) {
+    a.menu = .Mcp
+    if a.items.find_index({ i => i.key == key }) is .Some(i) { a.at = i }
+    if a.server_at() is .Some(r) && r.status == "needs_auth" && !r.sign_in.is_empty() { a.enter_server(r) }
+}
+
+fn App.mcp_foot(a: App) -> str {
+    let .Some(r) = a.server_at() else { return "" }
+    let out = r.error.clone()
+    if !r.left_out.is_empty() { out = "These tools cannot be used. ${std.text.join(r.left_out, "; ")}" }
+    let toggle = a.shown_keys("dialog.mcp.toggle")
+    let key = match r.status {
+        "connected" => "$toggle disconnect", "failed" => "$toggle retry", "pending" => "",
+        "needs_auth" => if r.sign_in.is_empty() { "$toggle retry" } else { "enter sign in" },
+        _ => "$toggle connect",
+    }
+    if out.is_empty() || key.is_empty() { "$out$key" } else { "$out · $key" }
+}
+
+fn App.no_servers(a: App) -> str { if !a.servers.list.is_empty() { "No results" } else if a.servers.asked { "Looking…" } else { "No items available" } }

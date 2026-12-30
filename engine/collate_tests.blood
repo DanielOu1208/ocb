@@ -1,0 +1,17 @@
+namespace engine
+
+test "names are in the order OpenCode has them in" {
+    // As a request of 2.6.6 had these skills.
+    let seen = [
+        "_under", "-dash", "(p", "@at", "&am", "#h", "~t", "10ten", "1one", "2two", "a b", "a_c", "a-c", "a!c", "a.b", "a+c", "ab", "ab c", "ab_c", "ab-c", "aB2", "Ab3", "abc",
+        "bower_components", "desktop", "e", "é", "f", "has", "in", "mypy_cache", "n", "ñ", "opencode", "report", "ß", "target", "z", "Zed", "日本",
+    ].to_vec()
+    let names = seen.clone()
+    names.sort()
+    names.sort_by { a, b => in_order(a, b) }
+    assert names == seen
+    let more = ["vendor", "Ünï", "one", "AB", "ab2", "a1", "a_b", "a-b"].to_vec()
+    more.sort_by { a, b => in_order(a, b) }
+    assert more == ["a_b", "a-b", "a1", "AB", "ab2", "one", "Ünï", "vendor"]
+    assert in_order("x", "x") == .Equal && in_order("a", "A") == .Less
+}

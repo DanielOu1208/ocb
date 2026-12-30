@@ -1,0 +1,372 @@
+namespace ocb
+
+// The list of sessions, and `/open`: sessions and projects to go to.
+
+/// A session in one of these lists.
+@derive(Eq, Show)
+pub struct Listed {
+    pub sid: str
+    pub title: str
+    pub updated: u64
+    pub dir: str = ""
+    pub busy: bool = false
+    /// Whether it is one of OpenCode's own, which opening copies.
+    pub theirs: bool = false
+    /// The heading for the day it was used on. `choose_tend` finds it out.
+    pub day: str = ""
+}
+
+/// A project that can be opened. `id` is empty when it has no worktrees.
+@derive(Eq, Show)
+pub struct Project { pub id: str = "", pub name: str, pub dir: str }
+
+/// What `/open` shows.
+@derive(Copy, Eq, Show)
+pub enum Opening { Places, Trees, NewTree }
+
+pub struct Offers {
+    pub rows: Vec<Listed> = []
+    /// What `rows` were asked for, whether an answer is awaited, and why there is none.
+    pub sought: str = ""
+    pub waits: bool = false
+    pub fault: str = ""
+    /// The session that a second press deletes, and the one whose name is being typed.
+    pub doomed: str = ""
+    pub renames: str = ""
+    pub opening: Opening = .Places
+    pub places: Vec<Project> = []
+    /// Where the worktrees of `of` are.
+    pub of: Project = Project { name: "", dir: "" }
+    pub trees: Vec<str> = []
+    pub trees_wait: bool = false
+    /// The time when the list was last looked at.
+    pub now: u64 = 0
+}
+
+/// How many sessions a list asks for at a time, and how many `/open` shows until something is typed.
+priv const MOST_LISTED: u64 = 50
+priv const MOST_RECENT: u64 = 8
+/// Whether the list has the sessions of all projects, in ocb's own settings.
+priv const ALL_PROJECTS: str = "session_list.all_projects"
+
+/// The last part of a path.
+fn last_name(dir: str) -> str { if dir.trim() == "/" { "/" } else { dir[(dir.rfind("/") ?? return dir.clone()) + 1..].clone() } }
+
+fn App.all_projects(a: App) -> bool { a.option_at(ALL_PROJECTS).as_bool() ?? a.tabs.shared }
+
+/// Asks for the sessions that the open list needs, unless an answer is still on its way: that one asks again when
+/// something else was typed meanwhile.
+fn App.seek_sessions(mut a: App) {
+    if a.choose.lists.waits { return }
+    let typed = if a.choose.lists.renames.is_empty() && a.choose.lists.opening == .Places { a.filter.text().trim().clone() } else { "" }
+    let here = a.menu == .Sessions && !a.all_projects()
+    let where = if here { "&directory=${encoded(a.work_dir())}" } else { "" }
+    a.choose.lists.sought = "$typed\n$where"
+    a.choose.lists.waits = true
+    a.ask_part(.Choose, .Get, "/api/session?limit=$MOST_LISTED&order=desc&parentID=null&archived=false$where${if typed.is_empty() { "" } else { "&search=${encoded(typed)}" }}", "", "sessions", "$typed\n$where")
+}
+
+fn App.sessions_came(mut a: App, ok: bool, body: str) {
+    a.choose.lists.waits = false
+    if !(a.menu is .Sessions | .Open) { return }
+    a.choose.lists.fault = if ok { "" } else { why_of(body) }
+    if ok {
+        let v = std.json.Value.parse(body) ?? std.json.Value.Null
+        let rows: Vec<Listed> = []
+        for d in objects_of(v, "data") {
+            let title = text_at(d, "title")
+            let row = Listed { sid: text_at(d, "id"), title: if title.is_empty() { "New session" } else { title }, updated: 0, theirs: text_at(d, "origin") == "opencode" }
+            if d.get_view("time") is .Some(t) { row.updated = num_at(t, "updated"); row.busy = num_at(t, "busy") > num_at(t, "idle") }
+            if d.get_view("location") is .Some(l) { row.dir = text_at(l, "directory") }
+            if !row.sid.is_empty() { rows.push(row) }
+        }
+        a.choose.lists.rows = rows
+    }
+    a.refill()
+    if a.wanted_sessions() != a.choose.lists.sought { a.seek_sessions() }
+}
+
+/// What `sought` would be now.
+fn App.wanted_sessions(a: App) -> str {
+    let typed = if a.choose.lists.renames.is_empty() && a.choose.lists.opening == .Places { a.filter.text().trim().clone() } else { "" }
+    "$typed\n${if a.menu == .Sessions && !a.all_projects() { "&directory=${encoded(a.work_dir())}" } else { "" }}"
+}
+
+fn objects_of(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let list = if key.is_empty() { v.clone() } else if v.get_view(key) is .Some(l) { l.to_owned() } else { return out }
+    for i in 0..(if list.is_array() { list.len() } else { 0 }) { if list.at_view(i) is .Some(x) && x.is_object() { out.push(x.to_owned()) } }
+    out
+}
+
+/// The sign before a session: it waits for the person, it works, or `quiet`.
+priv fn App.sign_of(a: App, r: Listed, quiet: str) -> str {
+    if a.book.get(r.sid) is .Some(k) {
+        if k.waiting > 0 { return if k.asking { "?" } else { "!" } }
+        if k.busy { return spinner(a) }
+    } else if r.busy { return spinner(a) }
+    if r.sid == a.chat.sid && a.chat.running { spinner(a) } else { quiet.clone() }
+}
+
+/// Whether a session has what is typed in its title or its ID.
+priv fn Listed.has(r: Listed, typed: str) -> bool { typed.is_empty() || lower(r.title).contains(typed) || lower(r.sid).contains(typed) || typed.contains(lower(r.sid)) }
+
+/// What stands behind a session: that it is OpenCode's, and `more`.
+priv fn Listed.whence(r: Listed, more: str) -> str { if !r.theirs { more.clone() } else if more.is_empty() { "OpenCode" } else { "OpenCode · $more" } }
+
+// --- Sessions ---
+
+fn App.sessions_look(a: App) -> ListLook {
+    let l = a.choose.lists
+    if !l.renames.is_empty() { return ListLook { title: "Rename session", hint: "Session name", empty: "", foot: "submit enter", wide: 60 } }
+    let all = a.all_projects()
+    let typed = a.filter.text().trim().clone()
+    ListLook {
+        title: "Sessions", hint: if all { "Search sessions" } else { "Search sessions in ${last_name(a.work_dir())}" }, in_title: true, wide: 88, groups: true, ranked: false, current: a.chat.sid.clone(),
+        empty: if !l.fault.is_empty() { if typed.is_empty() { "Could not load sessions." } else { "Could not search sessions. Change the search to try again." } }
+            else if l.waits { if typed.is_empty() { "Loading sessions…" } else { "Searching sessions…" } } else if typed.is_empty() { "No sessions available" } else { "No sessions found" },
+        foot: "${if all { "current directory" } else { "all projects" }} ctrl+a   delete ${a.shown_keys("session.delete")}   rename ${a.shown_keys("session.rename")}",
+    }
+}
+
+fn App.session_items(a: App) -> Vec<Item> {
+    let l = a.choose.lists
+    if !l.renames.is_empty() { return [] }
+    let typed = lower(a.filter.text().trim())
+    [Item {
+        key: r.sid.clone(), label: if r.sid == l.doomed { "Press ${a.shown_keys("session.delete")} again to confirm" } else { r.title.clone() }, group: r.day.clone(), danger: r.sid == l.doomed,
+        mark: a.sign_of(r, ""), end: r.whence(if r.dir == a.work_dir() || r.dir.is_empty() { "" } else { last_name(r.dir) }), search: "${r.title} ${r.sid} $typed",
+    } for r in l.rows if r.has(typed)]
+}
+
+/// Whether a key is one of those that a command has.
+fn App.is_key_of(a: App, id: str, code: u32, mods: u8) -> bool { a.keys.shown(id).any({ k => is_key(code, mods, k) }) }
+
+fn App.sessions_key(mut a: App, code: u32, mods: u8) -> Option<tui.Action> {
+    if !a.choose.lists.renames.is_empty() {
+        if code == terminal.KEY_ESCAPE { a.rename_over(); return .Some(.Redraw) }
+        if code != terminal.KEY_ENTER { return .None }
+        let name = a.filter.text().trim().clone()
+        let sid = a.choose.lists.renames.clone()
+        if !name.is_empty() { a.ask_part(.Choose, .Patch, "/api/session/$sid", "{\"title\":${quote(name)}}", "renamed", "$sid\n$name") }
+        a.rename_over()
+        return .Some(.Redraw)
+    }
+    if is_key(code, mods, "ctrl+a") {
+        a.set_option(ALL_PROJECTS, .Bool(!a.all_projects()))
+        a.choose.lists.doomed = ""
+        a.seek_sessions()
+        a.fill()
+        return .Some(.Redraw)
+    }
+    if a.at >= a.items.len() { return .None }
+    let sid = a.items[a.at].key.clone()
+    if a.is_key_of("session.rename", code, mods) {
+        a.choose.lists.renames = sid.clone()
+        a.choose.lists.doomed = ""
+        a.filter.clear()
+        for r in a.choose.lists.rows { if r.sid == sid { let _ = a.filter.insert(r.title) } }
+        a.fill()
+        return .Some(.Redraw)
+    }
+    if a.is_key_of("session.delete", code, mods) {
+        if a.choose.lists.doomed != sid { a.choose.lists.doomed = sid } else { a.ask_part(.Choose, .Delete, "/api/session/$sid", "", "deleted", sid) }
+        a.refill()
+        return .Some(.Redraw)
+    }
+    .None
+}
+
+/// Back from the box with the name to the list.
+priv fn App.rename_over(mut a: App) {
+    let sid = std.mem.take(mut a.choose.lists.renames)
+    a.filter.clear()
+    a.fill()
+    a.at = a.items.find_index({ i => i.key == sid }) ?? 0
+}
+
+fn App.session_renamed(mut a: App, ok: bool, body: str, about: str) {
+    if !ok { a.tell(.Error, "Failed to rename session: ${why_of(body)}"); return }
+    let end = about.find("\n") ?? return
+    a.session_named(about[..end].clone(), about[end + 1..].clone())
+}
+
+/// Puts a session's new name wherever it is shown.
+fn App.session_named(mut a: App, sid: str, title: str) {
+    for r in mut a.choose.lists.rows { if r.sid == sid { r.title = title.clone() } }
+    if a.book.find(sid) is .Some(i) { a.book.list[i].title = title.clone() }
+    if a.chat.sid == sid { a.chat.title = title.clone() }
+    if a.menu is .Sessions | .Open { a.refill() }
+}
+
+fn App.session_removed(mut a: App, ok: bool, body: str, sid: str) {
+    a.choose.lists.doomed = ""
+    if ok { a.choose.lists.rows.retain { r => r.sid != sid } } else { a.tell(.Error, "Failed to delete session: ${why_of(body)}") }
+    a.refill()
+}
+
+// --- /open ---
+
+fn App.open_look(a: App) -> ListLook {
+    let l = a.choose.lists
+    match l.opening {
+        .Places => ListLook { title: "Open", hint: "Search sessions and projects…", wide: 88, groups: true, empty: if l.waits { "Searching sessions and projects…" } else if a.filter.is_empty() { "No recent sessions or projects" } else { "No matches · search all sessions with ${a.shown_keys("session.list")}" }, foot: if l.fault.is_empty() { "" } else { "Could not refresh sessions." } },
+        .Trees => ListLook { title: "${l.of.name} / Worktrees", hint: "Search worktrees…", wide: 88, empty: if l.trees_wait { "Loading worktrees…" } else { "No matching worktrees" }, foot: "new worktree ctrl+n" },
+        .NewTree => ListLook { title: "${l.of.name} / New worktree", hint: "Worktree name (optional)", wide: 88, empty: if l.trees_wait { "Creating worktree…" } else { "" }, foot: "Leave blank for a random name." },
+    }
+}
+
+/// How long ago something was.
+fn ago(ms: u64) -> str {
+    let minutes = ms / 60_000
+    if minutes < 1 { return "now" }
+    if minutes < 60 { return "${minutes}m" }
+    if minutes < 24 * 60 { return "${minutes / 60}h" }
+    let days = minutes / 60 / 24
+    if days < 30 { "${days}d" } else if days < 360 { "${days / 30}mo" } else { "${days / 365}y" }
+}
+
+fn App.open_items(a: App) -> Vec<Item> {
+    let l = a.choose.lists
+    match l.opening {
+        .NewTree => return [],
+        .Trees => {
+            let dirs: Vec<str> = [l.of.dir.clone()]
+            for t in l.trees { if t != l.of.dir { dirs.push(t.clone()) } }
+            return [Item { key: "tree\n$d", label: if d == l.of.dir { l.of.name.clone() } else { last_name(d) }, end: short_path(d, a.home), mark: if d == a.cwd { "●" } else { "" }, search: "${last_name(d)} $d" } for d in dirs]
+        },
+        .Places => {},
+    }
+    // Open tabs are in sight already, unless one of them waits for something.
+    let typed = !a.filter.text().trim().is_empty()
+    let calls = [r.clone() for r in l.rows if a.sign_of(r, "") is "!" | "?"]
+    let out: Vec<Item> = []
+    let shown: u64 = 0
+    for part in [calls, [r.clone() for r in l.rows if !(a.sign_of(r, "") is "!" | "?")]] {
+        for r in part {
+            let calls_out = a.sign_of(r, "") is "!" | "?"
+            if !typed && ((a.tabs.list.contains(r.sid) && !(calls_out && r.sid != a.chat.sid)) || (shown >= MOST_RECENT && !calls_out)) { continue }
+            shown += 1
+            let label = l.place_name(r.dir)
+            let before = if label.is_empty() { "" } else { "${fit(label, 30)} · " }
+            out.push(Item { key: "session\n${r.sid}", label: r.title.clone(), group: "Sessions", end: r.whence("$before${ago(if l.now > r.updated { l.now - r.updated } else { 0 })}"), mark: a.sign_of(r, if a.tabs.list.contains(r.sid) { "▪" } else { "" }), search: "${r.sid} ${r.dir}" })
+        }
+    }
+    for p in l.places { out.push(Item { key: "project\n${p.dir}", label: p.name.clone(), group: "Projects", end: "${short_path(p.dir, a.home)}${if p.id.is_empty() { "" } else { " →" }}", mark: if p.dir == a.cwd { "●" } else { "" }, search: "${short_path(p.dir, a.home)} ${p.name}" }) }
+    out
+}
+
+/// What the project of a folder is called, with the folder when that has another name.
+priv fn Offers.place_name(l: Offers, dir: str) -> str {
+    for p in l.places { if p.dir == dir { return p.name.clone() } }
+    last_name(dir)
+}
+
+fn App.open_opened(mut a: App) {
+    a.choose.lists.opening = .Places
+    a.seek_sessions()
+    a.ask_part(.Choose, .Get, "/api/project", "", "projects")
+}
+
+/// The projects came, the one used last first. Without them there is at least this folder.
+fn App.projects_came(mut a: App, ok: bool, body: str) {
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    let places: Vec<Project> = []
+    if ok {
+        for d in objects_of(v, if v.is_array() { "" } else { "data" }) {
+            let dir = text_at(d, "canonical")
+            if dir.is_empty() || dir == "/" || places.any({ p => p.dir == dir }) { continue }
+            let name = text_at(d, "name")
+            places.push(Project { id: if text_at(d, "vcs") == "git" { text_at(d, "id") } else { "" }, name: if name.is_empty() { last_name(dir) } else { name }, dir })
+        }
+    }
+    if places.is_empty() { places.push(Project { name: last_name(a.cwd), dir: a.cwd.clone() }) }
+    a.choose.lists.places = places
+    if a.menu == .Open { a.refill() }
+}
+
+fn App.trees_came(mut a: App, ok: bool, body: str, about: str) {
+    if a.choose.lists.of.id != about { return }
+    a.choose.lists.trees_wait = false
+    if !ok { a.tell(.Error, why_of(body), title: "Loading worktrees failed") }
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    a.choose.lists.trees = [text_at(d, "directory") for d in objects_of(v, if v.is_array() { "" } else { "data" }) if !text_at(d, "directory").is_empty()]
+    if a.menu == .Open { a.refill() }
+}
+
+fn App.tree_made(mut a: App, ok: bool, body: str) {
+    a.choose.lists.trees_wait = false
+    if !ok { a.tell(.Error, why_of(body), title: "Creating worktree failed"); if a.menu == .Open { a.refill() }; return }
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    let dir = if v.get_view("data") is .Some(d) { text_at(d, "directory") } else { text_at(v, "directory") }
+    if a.menu != .Open || a.choose.lists.opening != .NewTree || dir.is_empty() { return }
+    a.menu = .None
+    a.go_to_folder(dir)
+}
+
+/// Shows another part of `/open`, with nothing typed and `key` highlighted.
+priv fn App.open_part(mut a: App, part: Opening, key: str) {
+    a.choose.lists.opening = part
+    a.filter.clear()
+    a.at = 0
+    a.fill()
+    a.at = a.items.find_index({ i => i.key == key }) ?? 0
+}
+
+fn App.open_key(mut a: App, code: u32, mods: u8) -> Option<tui.Action> {
+    let l = a.choose.lists.opening
+    let at = if a.at < a.items.len() { a.items[a.at].key.clone() } else { "" }
+    if l == .Places {
+        if code != terminal.KEY_RIGHT || mods != 0 || !at.starts_with("project\n") { return .None }
+        for p in a.choose.lists.places.clone() {
+            if "project\n${p.dir}" != at || p.id.is_empty() { continue }
+            a.choose.lists.of = p.clone()
+            a.choose.lists.trees = []
+            a.choose.lists.trees_wait = true
+            a.ask_part(.Choose, .Get, "/api/worktree?projectID=${encoded(p.id)}", "", "trees", p.id)
+            a.open_part(.Trees, "tree\n${p.dir}")
+            return .Some(.Redraw)
+        }
+        return .None
+    }
+    let back = code == terminal.KEY_ESCAPE || (l == .Trees && code == terminal.KEY_LEFT && mods == 0)
+    if back {
+        if l == .NewTree { a.open_part(.Trees, "") } else { a.open_part(.Places, "project\n${a.choose.lists.of.dir}") }
+        return .Some(.Redraw)
+    }
+    if l == .Trees && is_key(code, mods, "ctrl+n") { a.open_part(.NewTree, ""); return .Some(.Redraw) }
+    if l == .NewTree && code == terminal.KEY_ENTER && !a.choose.lists.trees_wait {
+        let name = a.filter.text().trim().clone()
+        a.choose.lists.trees_wait = true
+        a.ask_part(.Choose, .Post, "/api/worktree", "{\"projectID\":${quote(a.choose.lists.of.id)}${if name.is_empty() { "" } else { ",\"name\":${quote(name)}" }}}", "tree")
+        return .Some(.Redraw)
+    }
+    .None
+}
+
+fn App.open_picked(mut a: App, key: str) {
+    let end = key.find("\n") ?? return
+    let what = key[end + 1..].clone()
+    if key.starts_with("session\n") { a.go_tab(what) } else { a.go_to_folder(what) }
+}
+
+/// Goes on in another folder: the next session starts there.
+fn App.go_to_folder(mut a: App, dir: str) {
+    a.go_tab("")
+    a.work_in(dir)
+}
+
+/// Finds out on which days the listed sessions were used, by the person's own clock.
+fn App.date_sessions(mut a: App) needs { std.sys.Clock } {
+    a.choose.lists.now = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    if !a.choose.lists.rows.any({ r => r.day.is_empty() }) { return }
+    let today = day_of(a.choose.lists.now)
+    for r in mut a.choose.lists.rows { if r.day.is_empty() { let day = day_of(r.updated); r.day = if day == today { "Today" } else { day } } }
+    a.refill()
+}
+
+/// A day as OpenCode writes it: `Mon Dec 28 2026`.
+priv fn day_of(ms: u64) -> str needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }
+    std.time.format_civil(std.time.local(t) ?? std.time.utc(t), "%a %b %d %Y")
+}

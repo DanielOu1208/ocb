@@ -1,0 +1,287 @@
+namespace engine
+
+priv fn call(tool: str, args: str, place: Place) -> Outcome needs { Io } {
+    let stop = std.sync.Atomic.new(false)
+    run_tool(tool, json_of(args), place, stop, { _ => })
+}
+
+/// A call that must work, answering its text.
+priv fn text_from(tool: str, args: str, place: Place) -> str needs { Io, std.test.Asserts } {
+    let o = call(tool, args, place)
+    assert !o.failed
+    o.text
+}
+
+/// A call that must be refused, answering why.
+priv fn refusal(tool: str, args: str, place: Place) -> str needs { Io, std.test.Asserts } {
+    let o = call(tool, args, place)
+    assert o.failed
+    o.text
+}
+
+priv fn edit_args(path: str, old: str, new: str) -> str { "{\"path\":${ocb.quote(path)},\"oldString\":${ocb.quote(old)},\"newString\":${ocb.quote(new)}}" }
+
+priv fn numbered(from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to + 1 { out.push("line $i\n") }
+    out
+}
+
+// --- read ---
+
+test "read numbers lines the way the recorded turn does" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        let root = place.root
+        std.sys.write_text("$root/notes.txt", "hello world\n")?
+        let o = call("read", r#"{"path":"notes.txt"}"#, place)
+        assert o == Outcome { text: "Read file notes.txt, lines 1-1\n1: hello world", metadata: "{\"truncated\":false}" }
+        std.sys.Fs.write("$root/crlf", b"\xEF\xBB\xBFa\r\nb\r\n\r\nlast")?
+        assert text_from("read", r#"{"path":"crlf"}"#, place) == "Read file crlf, lines 1-4\n1: a\r\n2: b\r\n3: \r\n4: last"
+        std.sys.write_text("$root/empty", "")?
+        assert text_from("read", r#"{"path":"empty"}"#, place) == "Read file empty, 0 lines"
+    }
+}
+
+test "read pages by offset and limit and says how to go on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        std.sys.write_text("${place.root}/n", numbered(1, 5_000))?
+        assert text_from("read", r#"{"path":"n","offset":10,"limit":2}"#, place) == "Read file n, lines 10-11\n10: line 10\n11: line 11\n[Output truncated. Continue reading with offset: 12]"
+        assert text_from("read", r#"{"path":"n","offset":"4999"}"#, place) == "Read file n, lines 4999-5000\n4999: line 4999\n5000: line 5000"
+        let all = text_from("read", r#"{"path":"n"}"#, place)
+        assert all.starts_with("Read file n, lines 1-2000\n")
+        assert all.ends_with("2000: line 2000\n[Output truncated. Continue reading with offset: 2001]")
+        assert text_from("read", r#"{"path":"n","offset":-1}"#, place) == "Read file n, lines 5000-5000\n5000: line 5000"
+        let past = text_from("read", r#"{"path":"n","offset":9000}"#, place)
+        assert past.starts_with("Read file n, lines 4901-5000 (offset 9000 is past the end; the file has 5000 lines)\n4901: line 4901\n")
+    }
+}
+
+test "read stops at 50 KB and shows only the start of a line larger than that" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        let root = place.root
+        let wide = std.text.repeat("x", 999)
+        std.sys.write_text("$root/wide", std.text.repeat("$wide\n", 100))?
+        let page = text_from("read", r#"{"path":"wide"}"#, place)
+        assert page.contains("lines 1-51\n") && page.ends_with("[Output truncated. Continue reading with offset: 52]")
+        let huge = std.text.repeat("é", 150_000)
+        std.sys.write_text("$root/huge", "top\n$huge\nend\n")?
+        assert text_from("read", r#"{"path":"huge"}"#, place) == "Read file huge, lines 1-1\n1: top\n[Output truncated. Continue reading with offset: 2]"
+        let line = text_from("read", r#"{"path":"huge","offset":2}"#, place)
+        assert line.starts_with("Read file huge, line 2\n2: [line 2 is 293 KB; only its first 2,000 characters are shown below]\néé")
+        assert line.ends_with("é\n[Output truncated. Continue reading with offset: 3]")
+        assert line.len() < 2_300
+        assert text_from("read", r#"{"path":"huge","offset":3}"#, place) == "Read file huge, lines 3-3\n3: end"
+    }
+}
+
+test "read lists folders and refuses what is not text" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        let root = place.root
+        assert text_from("read", r#"{"path":"."}"#, place) == "Read directory ., entries 1-4\n.git/\nsrc/\n.env\na.txt"
+        assert text_from("read", r#"{"path":".","offset":2,"limit":2}"#, place) == "Read directory ., entries 2-3\nsrc/\n.env\n[Output truncated. Continue reading with offset: 4]"
+        std.sys.Fs.make_dir_all("$root/none")?
+        assert text_from("read", r#"{"path":"none"}"#, place) == "Read directory none, 0 entries"
+        std.sys.Fs.write("$root/bin", b"ab\x00cd")?
+        assert refusal("read", r#"{"path":"bin"}"#, place) == "Cannot read binary file: bin"
+        // A pipe nobody writes to must not hang the call.
+        let _ = std.sys.Process.run(command_of("mkfifo", ["$root/pipe"]))?
+        assert refusal("read", r#"{"path":"pipe"}"#, place) == "Path is not a file or directory: pipe"
+        assert refusal("read", "{}", place) == "Invalid arguments for read: \"path\" must be a string"
+    }
+}
+
+priv fn command_of(program: str, args: Vec<str>) -> std.sys.Command {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c
+}
+
+test "a missing file is answered with near names" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        let root = place.root
+        for f in ["Config.js", "config.json", "confg.md", "other.ts"] { std.sys.write_text("$root/src/$f", "x")? }
+        assert refusal("read", r#"{"path":"src/config.ts"}"#, place) == "File not found: src/config.ts\n\nDid you mean one of these?\nsrc/Config.js\nsrc/config.json\nsrc/confg.md"
+        assert refusal("read", r#"{"path":"zzz"}"#, place) == "File not found: zzz"
+        assert refusal("read", r#"{"path":"sorc/deep/b.txt"}"#, place) == "File not found: sorc/deep/b.txt\n\nThe folder $root/sorc does not exist. The nearest folder that does is $root.\n\nDid you mean one of these?\n$root/src"
+    }
+}
+
+// --- write ---
+
+test "write creates folders, reports the patch and replaces in one step" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("write")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        let root = place.root
+        let made = call("write", r#"{"path":"new/dir/f.txt","content":"one\ntwo\n"}"#, place)
+        assert made.text == "Created file successfully: new/dir/f.txt"
+        assert made.metadata.contains("\"patch\":\"Index: new/dir/f.txt\\n===================================================================\\n--- new/dir/f.txt\\n+++ new/dir/f.txt\\n@@ -0,0 +1,2 @@\\n+one\\n+two\\n\",\"status\":\"added\",\"additions\":2,\"deletions\":0}],\"truncated\":false}")
+        assert std.sys.Fs.read_text("$root/new/dir/f.txt")? == "one\ntwo\n"
+        let mode = std.sys.Fs.stat("$root/new/dir/f.txt")?.mode & 0o777
+        assert mode & 0o600 == 0o600 && mode & 0o111 == 0
+        let again = call("write", r#"{"path":"new/dir/f.txt","content":"one\n"}"#, place)
+        assert again.text == "Wrote file successfully: new/dir/f.txt"
+        assert again.metadata.contains("\"status\":\"modified\",\"additions\":0,\"deletions\":1")
+        // Nothing is left beside the file.
+        assert std.sys.Fs.list("$root/new/dir")?.len() == 1
+        assert refusal("write", r#"{"path":"src","content":"x"}"#, place) == "Unable to write src"
+        assert refusal("write", r#"{"path":"a.txt/x","content":"x"}"#, place) == "Unable to write a.txt/x"
+        assert refusal("write", r#"{"path":"x"}"#, place) == "Invalid arguments for write: \"content\" must be a string"
+    }
+}
+
+test "write keeps one byte-order mark, the mode and a symlink" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("write")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        let root = place.root
+        std.sys.Fs.write("$root/bom", b"\xEF\xBB\xBFold\n")?
+        let _ = std.sys.Process.run(command_of("chmod", ["775", "$root/bom"]))?
+        std.sys.Fs.symlink("bom", "$root/link")?
+        let _ = text_from("write", r#"{"path":"link","content":"new\n"}"#, place)
+        assert std.sys.Fs.read("$root/bom")? == b"\xEF\xBB\xBFnew\n"
+        assert std.sys.Fs.stat("$root/bom")?.mode & 0o777 == 0o775
+        assert std.sys.Fs.stat("$root/link")?.kind is .Symlink
+        let _ = text_from("write", "{\"path\":\"bom\",\"content\":\"\u{feff}x\"}", place)
+        assert std.sys.Fs.read("$root/bom")? == b"\xEF\xBB\xBFx"
+    }
+}
+
+test "a file this user made read-only is not replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("write")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        let _ = std.sys.Process.run(command_of("chmod", ["444", "${place.root}/a.txt"]))?
+        assert refusal("write", r#"{"path":"a.txt","content":"x"}"#, place).starts_with("Unable to write a.txt")
+        assert refusal("edit", edit_args("a.txt", "one", "two"), place).starts_with("Unable to edit a.txt")
+        assert std.sys.Fs.read_text("${place.root}/a.txt")? == "one\n"
+    }
+}
+
+test "a change made since the file was read is never overwritten" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("write")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = t.path()
+        let place = make_place(base)?
+        let root = place.root
+        let p = locate_path("a.txt", place)?
+        let before = read_original(p, place)?
+        std.sys.write_text("$root/a.txt", "theirs\n")?
+        let why = try { replace_file(p, place, before, b"mine\n")?; "" } catch { ToolFault { text, .. } => text, _ => ? }
+        assert why == "a.txt changed on disk while it was being edited, so nothing was written. Read it again and retry."
+        assert std.sys.Fs.read_text("$root/a.txt")? == "theirs\n"
+        // The same for a file that appeared, and for a folder that became a link out of the project.
+        let fresh = locate_path("fresh", place)?
+        std.sys.write_text("$root/fresh", "theirs\n")?
+        assert (try { replace_file(fresh, place, .None, b"mine\n")?; "" } catch { ToolFault { text, .. } => text, _ => ? }).contains("nothing was written")
+        let deep = locate_path("src/new.txt", place)?
+        std.sys.Fs.rename("$root/src", "$root/moved")?
+        std.sys.Fs.symlink("$base/other/lib", "$root/src")?
+        assert (try { replace_file(deep, place, .None, b"mine\n")?; "" } catch { ToolFault { text, .. } => text, _ => ? }).contains("nothing was written")
+        assert std.sys.Fs.list("$base/other/lib")?.len() == 1
+    }
+}
+
+test "read notices stop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        let stop = std.sync.Atomic.new(true)
+        assert run_tool("read", path_args("a.txt"), place, stop, { _ => }) == Outcome { text: "Read interrupted by the user.", failed: true }
+    }
+}
+
+// --- permission and use are separate moments ---
+
+test "a file swapped after it was judged is not opened" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("race")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = t.path()
+        let place = make_place(base)?
+        let root = place.root
+        // The file itself becomes a link: the kernel refuses to follow it.
+        let file = locate_path("a.txt", place)?
+        std.sys.Fs.remove("$root/a.txt")?
+        std.sys.Fs.symlink("$base/other/lib/c.txt", "$root/a.txt")?
+        assert !can_open(file, place)
+        // A folder on the way becomes one: the kernel follows it, and the second look notices.
+        std.sys.write_text("$base/other/lib/b.txt", "secret\n")?
+        let deep = locate_path("src/b.txt", place)?
+        assert can_open(deep, place)
+        std.sys.Fs.rename("$root/src", "$root/moved")?
+        std.sys.Fs.symlink("$base/other/lib", "$root/src")?
+        assert !can_open(deep, place)
+    }
+}
+
+priv fn can_open(p: ToolPath, place: Place) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.close_quiet(open_judged(p, place)?)
+        true
+    } catch {
+        ToolFault { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "a call allowed for one place does not reach another" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("race")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = t.path()
+        let place = make_place(base)?
+        let root = place.root
+        let stop = std.sync.Atomic.new(false)
+        for tool in ["read", "write", "edit", "grep"] {
+            let args = json_of(r#"{"path":"src/b.txt","content":"x","oldString":"one","newString":"two","pattern":"o"}"#)
+            let given = tool_gate(tool, args, place)
+            std.sys.Fs.rename("$root/src", "$root/kept")?
+            std.sys.Fs.symlink("$base/other/lib", "$root/src")?
+            std.sys.write_text("$base/other/lib/b.txt", "secret one\n")?
+            let o = run_allowed(tool, args, place, given, stop, { _ => })
+            assert o.failed && o.text.contains("which was not allowed") && !o.text.contains("secret")
+            assert std.sys.Fs.read_text("$base/other/lib/b.txt")? == "secret one\n"
+            std.sys.Fs.remove("$root/src")?
+            std.sys.Fs.rename("$root/kept", "$root/src")?
+        }
+    }
+}
+
+test "an edit allowed by its patch is refused when the patch would differ" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("race")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = t.path()
+        let place = make_place(base)?
+        let stop = std.sync.Atomic.new(false)
+        let args = json_of(edit_args("$base/other/lib/c.txt", "one", "two"))
+        let given = Gate { paths: tool_gate("edit", args, place).paths, ..gate_asked_by_rule(Want { action: "edit", on: [["c"]] }, "edit", args, place) }
+        std.sys.write_text("$base/other/lib/c.txt", "zero\none\n")?
+        let o = run_allowed("edit", args, place, given, stop, { _ => })
+        assert o.failed && o.text.contains("changed after this edit was allowed")
+        assert std.sys.Fs.read_text("$base/other/lib/c.txt")? == "zero\none\n"
+        assert !run_allowed("edit", args, place, tool_gate("edit", args, place), stop, { _ => }).failed
+        assert std.sys.Fs.read_text("$base/other/lib/c.txt")? == "zero\ntwo\n"
+    }
+}

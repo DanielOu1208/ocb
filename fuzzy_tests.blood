@@ -1,0 +1,97 @@
+namespace ocb
+
+priv fn best(names: [str], typed: str) -> str {
+    let found = fit_list([Item { key: n.clone(), label: n.clone() } for n in names], typed, true, 0.0)
+    if found.is_empty() { "" } else { found[0].label.clone() }
+}
+
+/// How well `search` fits `target`: 1 is best, near 0 is bad, and `None` is not at all.
+priv fn fuzzy(target: str, search: str) -> Option<f64> {
+    let .Some((score, _)) = best_places(lower(target), lower(search), next_words(target)) else { return .None }
+    .Some(even(score))
+}
+
+priv fn about(a: Option<f64>, b: f64) -> bool { if a is .Some(x) { x - b < 0.002 && b - x < 0.002 } else { false } }
+
+test "names are scored as fuzzysort does" {
+    // Worked out by hand from its source: a whole name, its beginning, letters apart, and one in the middle.
+    assert about(fuzzy("orng", "orng"), 1.0) && about(fuzzy("@general", "a"), 0.394) && about(fuzzy("@general", "e"), 0.513) && about(fuzzy("@explore", "e"), 0.827)
+    assert fuzzy("abc", "abd").is_none() && fuzzy("ab", "abc").is_none() && fuzzy("", "a").is_none() && fuzzy("a", "").is_none()
+    assert about(fuzzy("New session", "session"), 0.908)
+    for (target, search) in [("ünï", "ï"), ("a-b_c d", "bd"), ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaab"), ("xXyYzZ", "xyz")] { let s = fuzzy(target, search) ?? 0.0; assert s >= 0.0 && s <= 1.0 }
+}
+
+test "the entry that fits best is on top, as in OpenCode" {
+    assert best(["lucent-orng", "orng"], "orng") == "orng" && best(["material", "matrix"], "mat") == "matrix" && best(["gpt-9-mini", "gpt-9-nano", "gpt-9"], "gpt-9") == "gpt-9"
+    assert best(["sonnet-large", "large"], "large") == "large" && best(["sonnet-large", "gpt-9-mini", "gpt-9"], "gpt9") == "gpt-9" && best(["a b", "claude haiku", "claude opus 5"], "opus claude") == "claude opus 5"
+}
+
+test "Enter in a list takes the best fit, and compacts nothing by surprise" {
+    let a = App.new("/p", "/")
+    a.show(.Commands)
+    for c in "session".chars() { let _ = a.on_key(c, 0, 0) }
+    assert a.items[a.at].label == "New session" && a.items.any({ i => i.key == "session.new" && i.end == "Session · ctrl+x n" })
+    a.models = [Model { id: "x-mini", provider: "p", name: "gpt-9-mini", limit: 0 }, Model { id: "x", provider: "p", name: "gpt-9", limit: 0 }]
+    a.show(.Models)
+    for c in "gpt-9".chars() { let _ = a.on_key(c, 0, 0) }
+    let _ = a.on_key(terminal.KEY_ENTER, 0, 0)
+    assert a.chat.model == "x"
+}
+
+priv fn ids(from: Vec<str>, typed: str) -> str { std.text.join([i.label[1..].clone() for i in fit_named([Item { key: "", label: "@$n" } for n in from], typed)], " ") }
+
+test "agents stand before files only where they fit" {
+    let few: Vec<str> = ["general", "explore"]
+    assert ids(few, "") == "general explore" && ids(few, "a") == "" && ids(few, "l") == "" && ids(few, "p") == "" && ids(few, "re") == "" && ids(few, "e") == "explore general" && ids(few, "gen") == "general"
+    let many: Vec<str> = ["code-reviewer", "data-analyst", "reviewer"]
+    assert ids(many, "rev") == "reviewer code-reviewer" && ids(many, "cr") == "code-reviewer" && ids(many, "dataan") == "data-analyst"
+}
+
+priv fn numbers(v: std.json.Value, field: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if v.get_view(field) is .Some(l) { for i in 0..l.len() { if l.at_view(i) is .Some(n) { out.push(n.as_u64() ?? 0) } } }
+    out
+}
+
+priv fn table(v: std.json.Value) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for i in 0..v.len() { let .Some(r) = v.at_view(i) else { continue }; out.push([(r.at_view(k) ?? continue).as_str() ?? "" for k in 0..r.len()]) }
+    out
+}
+
+test "lists are in the order OpenCode has them" {
+    provide { std.sys.Host } {
+        let v = std.json.Value.parse(std.sys.Fs.read_text("testdata/fuzzy.json")?)?
+        let .Some(list) = v.get_view("list") else { assert false; return }
+        let texts = table(list.get_view("options") ?? return)
+        let cases = list.get_view("cases") ?? return
+        for i in 0..cases.len() {
+            let c = cases.at_view(i) ?? continue
+            let least = if c.get_view("threshold") is .Some(t) { t.as_f64() ?? 0.0 } else { 0.0 }
+            let found = best_fits(text_at(c, "query"), texts, least, std.u64.MAX, { _, r, _ => r[0] * 2.0 + r[1] + r[2] })
+            assert found == numbers(c, "results")
+        }
+        assert cases.len() == 48
+        let .Some(slash) = v.get_view("slash") else { assert false; return }
+        let items = [Item { key: "", label: t[0].clone(), note: t[1].clone(), search: t[2].clone() } for t in table(slash.get_view("options") ?? return)]
+        let all = slash.get_view("cases") ?? return
+        for i in 0..all.len() {
+            let c = all.at_view(i) ?? continue
+            let names = c.get_view("names") ?? continue
+            let wanted: Vec<str> = []
+            let places = numbers(c, "results")
+            for k in 0..places.len() { wanted.push(if (names.at_view(k) ?? continue).as_str() is .Some(n) { "/$n" } else { items[places[k]].label.clone() }) }
+            assert [f.label.clone() for f in fit_slash(items.clone(), "/${text_at(c, "query")}")] == wanted
+        }
+        assert all.len() == 16
+        let .Some(helpers) = v.get_view("helpers") else { assert false; return }
+        let agents = [Item { key: "", label: n.clone() } for n in texts_at(helpers, "options")]
+        let asked = helpers.get_view("cases") ?? return
+        for i in 0..asked.len() {
+            let c = asked.at_view(i) ?? continue
+            assert [i.label.clone() for i in fit_named(agents, text_at(c, "query"))] == [agents[k].label.clone() for k in numbers(c, "results")]
+        }
+        assert asked.len() == 16
+    }
+}
+

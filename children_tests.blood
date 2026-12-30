@@ -1,0 +1,187 @@
+namespace ocb
+
+/// An open chat with two subagents, one at work and one done, and one below that.
+priv fn family_chat() -> App {
+    let a = opened()
+    for (sid, up, title, agent) in [("ses_a", "ses_1", "find it", "explore"), ("ses_b", "ses_1", "write it", "general"), ("ses_c", "ses_b", "check it", "explore")] {
+        let _ = event(mut a, "session.created", "{\"sessionID\":\"$sid\",\"parentID\":\"$up\",\"title\":\"$title\",\"agent\":\"$agent\"}")
+        let _ = event(mut a, "session.execution.started", "{\"sessionID\":\"$sid\"}")
+    }
+    let _ = event(mut a, "session.execution.succeeded", r#"{"sessionID":"ses_a"}"#)
+    let _ = event(mut a, "session.execution.succeeded", r#"{"sessionID":"ses_b"}"#)
+    a
+}
+
+priv fn entries(a: App) -> Vec<str> { ["${i.label} | ${i.end}" for i in a.items] }
+
+test "down lists the subagents at work, as they hang together" {
+    let a = family_chat()
+    assert screen(mut a, 110, 30).contains("↓ 2 subagents")
+    let _ = press(mut a, terminal.KEY_DOWN)
+    assert a.menu == .Children && sent(a, .Children) == "/api/session?limit=100&parentID=ses_1&directory=/Users/me/demo"
+    // The one in between waits for its own.
+    assert entries(a) == ["General: write it | ", "└─ Explore: check it | Running"]
+    assert screen(mut a, 110, 30).contains("interrupt ctrl+d   show inactive ctrl+a")
+    let _ = press(mut a, terminal.KEY_DOWN)
+    assert press(mut a, 'd', terminal.MOD_CTRL) == .Redraw && sent(a, .Done) == "/api/session/ses_c/interrupt"
+    let _ = event(mut a, "session.execution.interrupted", r#"{"sessionID":"ses_c"}"#)
+    assert a.items.is_empty() && screen(mut a, 110, 30).contains("No active subagents")
+    let _ = press(mut a, 'a', terminal.MOD_CTRL)
+    assert entries(a) == ["Explore: find it | ", "General: write it | ", "└─ Explore: check it | "]
+    // Up from the first leads back to the prompt.
+    let _ = press(mut a, terminal.KEY_UP)
+    assert a.menu == .None && a.chat.sid == "ses_1"
+}
+
+test "subagents from before the program was started are asked for" {
+    let a = opened()
+    let _ = press(mut a, terminal.KEY_DOWN)
+    a.outbox.clear()
+    let list = r#"{"data":[{"id":"ses_y","parentID":"ses_1","title":"later","agent":"explore","time":{"created":20,"updated":30,"busy":25}},{"id":"ses_x","parentID":"ses_1","title":"first","agent":"general","time":{"created":10,"updated":90,"idle":90}},{"id":"ses_z","parentID":"ses_9"}]}"#
+    let _ = a.on(.Reply { tag: .Children, status: 200, body: list, about: "ses_1" })
+    assert entries(a) == ["Explore: later | Running"]
+    // Those may have some of their own.
+    assert [r.about.clone() for r in a.outbox if r.tag == .Children] == ["ses_x", "ses_y"]
+    let _ = press(mut a, 'a', terminal.MOD_CTRL)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.chat.sid == "ses_x" && a.menu == .None
+}
+
+test "keys go between subagents and back to the parent while nothing is typed" {
+    let a = family_chat()
+    let _ = a.on(.Toggle { key: child_key("ses_a") })
+    assert a.chat.sid == "ses_a" && a.chat.title == "find it" && screen(mut a, 110, 30).contains("↑ parent  ←→ others")
+    let _ = press(mut a, terminal.KEY_RIGHT)
+    assert a.chat.sid == "ses_b"
+    let _ = press(mut a, terminal.KEY_RIGHT)
+    assert a.chat.sid == "ses_a"
+    let _ = press(mut a, terminal.KEY_LEFT)
+    assert a.chat.sid == "ses_b"
+    // Its agent stays as it is.
+    a.outbox.clear()
+    let _ = press(mut a, terminal.KEY_TAB)
+    assert a.outbox.is_empty()
+    write(mut a, "x")
+    let _ = press(mut a, terminal.KEY_LEFT)
+    assert a.chat.sid == "ses_b" && a.input.caret() == 0
+    a.fill_input("")
+    let _ = press(mut a, terminal.KEY_UP)
+    assert a.chat.sid == "ses_1"
+    // In the parent they do nothing.
+    let _ = press(mut a, terminal.KEY_RIGHT)
+    assert a.chat.sid == "ses_1"
+}
+
+test "a new session after a subagent's does not take over its agent and model" {
+    let a = family_chat()
+    a.chat.agent = "plan"
+    a.visit("ses_a")
+    assert a.chat.agent == "explore"
+    a.chat.model = "tiny"
+    let _ = a.run_slash("/new")
+    assert a.chat.sid.is_empty() && a.chat.agent == "plan" && a.chat.model != "tiny"
+    // Also when nothing else was open before.
+    let b = ready()
+    b.open_session("ses_b")
+    let _ = b.on(.Reply { tag: .Session, status: 200, about: "ses_b", body: r#"{"data":{"id":"ses_b","parentID":"ses_1","agent":"explore","model":{"id":"tiny","providerID":"p"}}}"# })
+    b.kids = Kids {}
+    let _ = b.run_slash("/new")
+    assert b.chat.agent == "build" && b.chat.model.is_empty()
+}
+
+test "a subagent that was opened by its ID knows its way back, and asks who is beside it" {
+    let a = ready()
+    a.open_session("ses_b")
+    let _ = a.on(.Reply { tag: .Session, status: 200, about: "ses_b", body: r#"{"data":{"id":"ses_b","parentID":"ses_1","title":"T"}}"# })
+    a.outbox.clear()
+    let _ = press(mut a, terminal.KEY_RIGHT)
+    assert a.chat.sid == "ses_b" && sent(a, .Children).contains("parentID=ses_1")
+    let _ = a.on(.Reply { tag: .Children, status: 200, body: r#"{"data":[{"id":"ses_b","parentID":"ses_1","time":{"created":2}},{"id":"ses_a","parentID":"ses_1","time":{"created":1}}]}"#, about: "ses_1" })
+    assert a.chat.sid == "ses_a"
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.chat.sid == "ses_1"
+}
+
+test "the conversation shows which subagent works, and what became of it" {
+    let a = running()
+    a.options.verbosity = "medium"
+    let _ = event(mut a, "session.step.started", r#"{"sessionID":"ses_1","assistantMessageID":"m","agent":"build","started":1}"#)
+    let _ = event(mut a, "session.tool.input.started", r#"{"sessionID":"ses_1","assistantMessageID":"m","id":"c","name":"subagent"}"#)
+    let _ = event(mut a, "session.created", r#"{"sessionID":"ses_a","parentID":"ses_1","title":"find it","agent":"explore"}"#)
+    let _ = event(mut a, "session.execution.started", r#"{"sessionID":"ses_a"}"#)
+    let _ = event(mut a, "session.tool.called", r#"{"sessionID":"ses_1","assistantMessageID":"m","id":"c","input":{"agent":"explore","description":"find it","prompt":"p"}}"#)
+    let _ = event(mut a, "session.tool.success", r#"{"sessionID":"ses_1","assistantMessageID":"m","id":"c","metadata":{"sessionID":"ses_a","status":"running"}}"#)
+    let _ = event(mut a, "session.step.ended", r#"{"sessionID":"ses_1","assistantMessageID":"m"}"#)
+    let _ = event(mut a, "session.execution.succeeded", r#"{"sessionID":"ses_1"}"#)
+    let _ = event(mut a, "session.renamed", r#"{"sessionID":"ses_a","title":"find it now"}"#)
+    assert screen(mut a, 100, 30).contains(" Explore Subagent — find it")
+    assert !screen(mut a, 100, 30).contains("✓ Explore")
+    let _ = event(mut a, "session.execution.succeeded", r#"{"sessionID":"ses_a"}"#)
+    assert screen(mut a, 100, 30).contains("✓ Explore Subagent — find it")
+    let said = quote("<background-result kind=\"subagent\" sessionID=\"ses_a\" state=\"completed\" description=\"find it\">\nIn a.txt\n</background-result>")
+    let _ = event(mut a, "session.inbox.enqueued", "{\"sessionID\":\"ses_1\",\"inboxID\":\"msg_r\",\"item\":{\"type\":\"synthetic\",\"payload\":{\"text\":$said,\"description\":\"find it\"}}}")
+    let _ = event(mut a, "session.execution.started", r#"{"sessionID":"ses_1"}"#)
+    let s = screen(mut a, 100, 30)
+    assert s.contains("↳ Explore finished · find it") && !s.contains("In a.txt") && !s.contains("background-result")
+    // Stored, as OpenCode's server has it, and one that failed.
+    let failed = said.replace("completed", "error")
+    a.outbox.clear()
+    let _ = a.on(listed(.History, "{\"data\":[{\"id\":\"r2\",\"type\":\"synthetic\",\"text\":$failed,\"description\":\"find it\",\"metadata\":{\"source\":\"subagent\",\"agent\":\"scout\"},\"time\":{\"created\":5}}]}", "ses_1"))
+    assert child_report(json_text("{\"text\":$failed,\"description\":\"d\",\"metadata\":{\"agent\":\"scout\"}}")) == .Some(ChildReport { child: "ses_a", state: "error", agent: "scout", about: "d" })
+    assert child_report(json_text(r#"{"text":"Hello > there","description":"d"}"#)).is_none()
+}
+
+test "a report that still waits for the next prompt is shown" {
+    let a = opened()
+    a.load_messages()
+    let said = quote("<background-result kind=\"subagent\" sessionID=\"ses_a\" state=\"cancelled\" description=\"find it\">\nx\n</background-result>")
+    let _ = a.on(listed(.Inbox, "{\"data\":[{\"id\":\"msg_r\",\"type\":\"synthetic\",\"payload\":{\"text\":$said,\"description\":\"find it\"}}]}", "ses_1"))
+    assert screen(mut a, 100, 30).contains("! Subagent cancelled · find it")
+}
+
+test "a session that is not open and waits for an answer is told about" {
+    let a = opened()
+    let _ = event(mut a, "session.created", r#"{"sessionID":"ses_kid","parentID":"ses_far"}"#)
+    let _ = event(mut a, "permission.asked", r#"{"id":"per_1","sessionID":"ses_kid","action":"shell","resources":["make"]}"#)
+    assert a.front() == .Prompt && screen(mut a, 110, 30).contains("△ another session waits for you")
+    // Also in a new chat, and no longer once it is answered.
+    a.visit("")
+    assert screen(mut a, 110, 30).contains("△ another session waits for you")
+    let _ = event(mut a, "permission.replied", r#"{"sessionID":"ses_kid","requestID":"per_1"}"#)
+    assert !screen(mut a, 110, 30).contains("waits for you")
+}
+
+test "a subagent can be told why it is refused" {
+    let a = opened()
+    let _ = event(mut a, "session.created", r#"{"sessionID":"ses_kid","parentID":"ses_1"}"#)
+    let _ = event(mut a, "permission.asked", r#"{"id":"per_1","sessionID":"ses_kid","action":"shell","resources":["make"]}"#)
+    let _ = screen(mut a, 100, 30)
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.outbox.is_empty()
+    let s = screen(mut a, 100, 30)
+    assert s.contains("Reject permission") && s.contains("Tell ocb what to do differently") && !s.contains("Allow once")
+    // Escape and Ctrl-C lead back to the question.
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert screen(mut a, 100, 30).contains("Allow once")
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    write(mut a, "no")
+    let _ = press(mut a, 'c', terminal.MOD_CTRL)
+    assert a.box.is_empty() && !screen(mut a, 100, 30).contains("Allow once")
+    write(mut a, "use \"ninja\"")
+    assert press(mut a, terminal.KEY_ENTER) == .Redraw
+    let r = a.outbox[a.outbox.len() - 1]
+    assert r.path == "/api/session/ses_kid/permission/per_1/reply" && r.body == r#"{"decision":"reject","message":"use \"ninja\""}"# && a.chat.asks.is_empty()
+    // The open session itself is refused at once.
+    let _ = event(mut a, "permission.asked", r#"{"id":"per_2","sessionID":"ses_1","action":"shell","resources":["make"]}"#)
+    let _ = screen(mut a, 100, 30)
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.outbox[a.outbox.len() - 1].body == r#"{"decision":"reject"}"#
+}
+
+test "a key in a menu does not close the program" {
+    let a = opened()
+    a.show(.Sessions)
+    assert press(mut a, 'd', terminal.MOD_CTRL) != .Quit
+    a.close_menu()
+    assert press(mut a, 'd', terminal.MOD_CTRL) == .Quit
+}

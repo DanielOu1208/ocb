@@ -1,0 +1,22 @@
+namespace engine
+
+test "the log says how things went, and nothing of what was said" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("log")?
+        defer std.test.TempDir.close_quiet(move t)
+        let file = "${t.path()}/log/ocb.log"
+        let l = Logbook.open(std.sys.EnvMap.empty(), t.path())
+        let failed = "{\"data\":{\"sessionID\":\"ses_1\",\"error\":{\"type\":\"provider.auth\",\"message\":\"Bad key sk-secret\"},\"text\":\"my secret\"}}"
+        assert l.event("session.execution.failed", failed).is_empty() && l.event("session.text.delta", "{\"data\":{\"delta\":\"secret\"}}").is_empty()
+        let _ = l.event("session.tool.called", "{\"data\":{\"sessionID\":\"ses_1\",\"input\":{\"command\":\"secret\"}}}")
+        let _ = l.write(.Info, "started", [("command", "session list")])
+        let lines = std.sys.Fs.read_text(file)?.trim().split("\n")
+        assert lines.len() == 2 && lines[0].ends_with("level=ERROR message=\"session.execution.failed\" sessionID=ses_1 error=provider.auth") && lines[1].ends_with("message=\"started\" command=\"session list\"")
+        assert !std.sys.Fs.read_text(file)?.contains("secret") && std.sys.Fs.stat(file)?.mode & 0o777 == 0o600
+        // The command line decides how much there is, and whether it is printed.
+        let all = Logbook.open(log_as(std.sys.EnvMap.empty(), "debug", true), t.path())
+        assert all.event("session.tool.called", "{\"data\":{\"sessionID\":\"ses_1\",\"input\":{\"command\":\"secret\"}}}").ends_with("message=\"session.tool.called\" sessionID=ses_1\n")
+        let none = Logbook.open(log_as(std.sys.EnvMap.empty(), "none", true), t.path())
+        assert none.event("session.execution.failed", failed).is_empty()
+    }
+}

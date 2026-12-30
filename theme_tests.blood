@@ -1,0 +1,283 @@
+namespace ocb
+
+// Whether every theme can be read. The screens are drawn once with a palette in which every colour is
+// another one. That tells which text really stands on what, and those pairs are then looked up in each
+// theme.
+
+/// Every colour of a palette with its name.
+priv fn named(p: Palette) -> Vec<(str, tui.Color)> {
+    let out = [
+        ("base", p.base), ("body", p.body), ("muted", p.muted), ("primary", p.primary), ("error", p.error), ("warn", p.warn), ("accent", p.accent),
+        ("code", p.code), ("keyword", p.keyword), ("ident", p.ident), ("operator", p.operator), ("number", p.number), ("kind", p.kind),
+        ("added", p.added), ("removed", p.removed), ("link", p.link), ("page", p.page), ("panel", p.panel), ("raised", p.raised),
+        ("added_ground", p.added_ground), ("removed_ground", p.removed_ground), ("picked", p.picked), ("on_picked", p.on_picked), ("on_warn", p.on_warn),
+        ("logo_dim", p.logo_dim), ("logo_dim_shade", p.logo_dim_shade), ("logo_bright", p.logo_bright), ("logo_bright_shade", p.logo_bright_shade),
+    ]
+    for i in 0u64..5 { out.push(("blood$i", p.blood[i])) }
+    out
+}
+
+/// A palette in which no two colours are the same, nor the same as another one of them that is dimmed.
+priv fn marked() -> Palette {
+    let c = [hex((i.to_u32() + 1) * 0x050300 + 0xee) for i in 0u64..33]
+    Palette {
+        name: "marked", base: c[0], body: c[1], muted: c[2], primary: c[3], error: c[4], warn: c[5], accent: c[6], code: c[7], keyword: c[8], ident: c[9],
+        operator: c[10], number: c[11], kind: c[12], added: c[13], removed: c[14], link: c[15], page: c[16], panel: c[17], raised: c[18],
+        added_ground: c[19], removed_ground: c[20], picked: c[21], on_picked: c[22], on_warn: c[23], logo_dim: c[24], logo_dim_shade: c[25],
+        logo_bright: c[26], logo_bright_shade: c[27], blood: [c[28], c[29], c[30], c[31], c[32]],
+    }
+}
+
+priv fn paint_of(c: terminal.Color) -> tui.Color { tui.Color.from_raw(terminal.pack_color(c)) }
+
+priv fn color_at(p: Palette, name: str) -> tui.Color {
+    for n in named(p) { if n.0 == name { return n.1 } }
+    tui.Color.default()
+}
+
+/// The names of the text colours on a screen, each with that of what it stands on and one of its letters.
+/// Blocks and lines that only draw a shape are left out, and so is what lies dimmed under a dialog.
+priv fn pairs_on(mut a: App, cols: u16, rows: u16, mut out: Vec<(str, str, str)>) {
+    a.colors = marked()
+    let t = tui.TestApp.new<Msg>(cols, rows)
+    t.draw { mut v => draw(mut a, mut v) }
+    let names = named(a.colors)
+    for y in 0..rows.to_u64() {
+        for x in 0..cols.to_u64() {
+            let c = terminal.cell_text(t.rt.grid, x, y)
+            if c.trim().is_empty() || ["█", "▀", "▄", "╹", "┃", "─", "│", "┼"].find_index({ s => s == c }).is_some() { continue }
+            let st = terminal.cell_style(t.rt.grid, x, y)
+            let (front, back) = ("", "")
+            for n in names {
+                if n.1 == paint_of(st.fg) { front = n.0.clone() }
+                if n.1 == paint_of(st.bg) { back = n.0.clone() }
+            }
+            if front.is_empty() || back.is_empty() {
+                // Under a dialog all colours are mixed with black.
+                assert a.menu != .None
+                continue
+            }
+            if !out.any({ p => p.0 == front && p.1 == back }) { out.push((front, back, c)) }
+        }
+    }
+}
+
+priv const EVERYTHING: str = """
+# A heading with `code`
+
+Text with *some* **words**, ~~gone~~, `inline` and [a link](https://example.com) or https://example.org.
+
+> A quote that says something
+
+- one
+- [x] two
+
+| Head | `x` |
+|---|---|
+| cell | 12 |
+
+```ts
+// a comment
+@decorate
+export class Map<T> extends Base { size: number = 16; get(key: string) { return this.items[key] ?? "none" + 0x1f } }
+```
+"""
+
+/// A chat with one of each thing that a chat can show.
+priv fn full_chat() -> App {
+    let a = opened()
+    a.chat.messages.clear()
+    a.chat.title = "Everything"
+    let change = Patch { file: "src/map.ts", patch: "@@ -1,4 +1,4 @@\n // why it is so\n import { hash } from './hash'\n-export const SIZE: number = 8 // old\n-export class Old<T> { get(key: string) { return key ?? \"none\" } }\n+export const SIZE: number = 16 // new\n+export class New<T> { get(key: string) { return key ?? \"none\" } }\n@@ -9,1 +9,1 @@\n }\nnot shown", added: 2, removed: 2 }
+    a.chat.messages = [
+        Message { id: "u1", role: .User, text: "Look at this", files: [FileNote { name: "a.png", mime: "image/png" }], created: 1 },
+        Message { id: "n1", role: .Note, text: "Explore the code" },
+        Message { id: "a1", role: .Assistant, agent: "build", model: "glm", created: 1, completed: 4, error: "It broke", parts: [
+            Part { kind: .Thought, key: "0", text: "First I **think**" },
+            Part { kind: .Tool, key: "1", tool: "shell", subject: "ls", output: "one\ntwo" },
+            Part { kind: .Tool, key: "2", tool: "read", subject: "a.txt", status: .Failed, error: "not there" },
+            Part { kind: .Text, key: "3", text: EVERYTHING },
+            Part { kind: .Tool, key: "4", tool: "edit", subject: "src/map.ts", patches: [change] },
+            Part { kind: .Tool, key: "5", tool: "shell", subject: "sleep 9", shell: "sh_1", background: true },
+            Part { kind: .Tool, key: "6", tool: "todowrite", todos: [Todo { text: "one", status: "in_progress" }, Todo { text: "two", status: "cancelled" }, Todo { text: "three", status: "pending" }] },
+        ] },
+        Message { id: "u2", role: .User, text: "And then", queued: true },
+    ]
+    a.options.verbosity = "high"
+    a.options.thinking = "show"
+    a.chat.rev += 1
+    a.chat.context = 14_200
+    a.tell(.Info, "Something to know")
+    a.servers.list = [ServerRow { name: "web", status: "connected" }, ServerRow { name: "broken", status: "failed" }, ServerRow { name: "shut", status: "needs_auth" }]
+    a
+}
+
+/// Tabs in every state there is.
+priv fn in_tabs(mut a: App) {
+    for (sid, title) in [("t1", "Idle"), ("t2", "Runs"), ("t3", "Done"), ("t4", "Broke"), ("t5", "Asks")] { a.add_tab(sid, title) }
+    for (sid, i) in [("t2", 0u64), ("t3", 1), ("t4", 2), ("t5", 3)] {
+        let at = a.book.note(sid)
+        a.book.list[at].busy = i == 0
+        a.book.list[at].news = if i == 1 { .Finished } else if i == 2 { .Failed } else { .Nothing }
+        a.book.list[at].waiting = if i == 3 { 1 } else { 0 }
+    }
+    a.follow_tabs()
+}
+
+priv const CHOICES: str = r#"{"key":"c","type":"string","title":"Which one","description":"It matters","required":true,"custom":true,"options":[{"value":"1","label":"One","description":"the first"},{"value":"2","label":"Two","description":"the second"}]},{"key":"ok","type":"boolean","title":"Sure?"}"#
+
+/// All pairs of colours on all screens.
+priv fn all_pairs() -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    let home = ready()
+    pairs_on(mut home, 110, 40, mut out)
+    in_tabs(mut home)
+    pairs_on(mut home, 150, 40, mut out)
+    home.tabs.numbers = true
+    pairs_on(mut home, 70, 40, mut out)
+    let chat = full_chat()
+    pairs_on(mut chat, 110, 120, mut out)
+    pairs_on(mut chat, 160, 160, mut out)
+    for tone in [Tone.Success, .Warning, .Error] { chat.forget_told(); chat.tell(tone, "How it went", title: "Said"); pairs_on(mut chat, 110, 40, mut out) }
+    chat.chat.revert = .Some(Reverted { message: "u2", files: [Patch { file: "a.ts", patch: "", added: 1, removed: 2 }] })
+    pairs_on(mut chat, 110, 40, mut out)
+    chat.chat.revert = .None
+    chat.open_review()
+    chat.read_replied("diff", true, "{\"data\":[{\"file\":\"src/map.ts\",\"patch\":${quote(chat.chat.messages[2].parts[4].patches[0].patch)},\"additions\":2,\"deletions\":2,\"status\":\"modified\"},{\"file\":\"a.ts\",\"patch\":\"\",\"additions\":0,\"deletions\":1,\"status\":\"deleted\"}]}", "1")
+    pairs_on(mut chat, 160, 40, mut out)
+    let _ = chat.review_run("diff.toggle_fullscreen")
+    pairs_on(mut chat, 160, 40, mut out)
+    let _ = chat.review_run("diff.help")
+    pairs_on(mut chat, 160, 40, mut out)
+    chat.close_menu()
+    let _ = chat.review_run("diff.close")
+    chat.show_output("sh_1", "sleep 9")
+    pairs_on(mut chat, 110, 40, mut out)
+    chat.close_menu()
+    in_tabs(mut chat)
+    chat.chat.running = true
+    pairs_on(mut chat, 150, 40, mut out)
+    // Menus: over the prompt, and in a box.
+    write(mut chat, "/")
+    pairs_on(mut chat, 110, 40, mut out)
+    for menu in [Menu.Commands, .Themes, .Models] {
+        chat.show(menu)
+        chat.looks.hint = "Something about it"
+        chat.unfit = "That is too long"
+        pairs_on(mut chat, 110, 40, mut out)
+    }
+    // A permission for a command and one for a change, with each answer highlighted.
+    for sort in ["shell", "edit"] {
+        let ask = opened()
+        let data = if sort == "shell" { "" } else { ",\"metadata\":{\"files\":[{\"file\":\"src/map.ts\",\"patch\":${quote(full_chat().chat.messages[2].parts[4].patches[0].patch)},\"additions\":2,\"deletions\":2}]}" }
+        in_tabs(mut ask)
+        let _ = event(mut ask, "permission.asked", "{\"id\":\"p\",\"sessionID\":\"ses_1\",\"action\":\"$sort\",\"resources\":[\"npm test\\n\\nls\"],\"save\":[\"npm *\"]$data}")
+        for _ in 0..3 {
+            pairs_on(mut ask, 110, 50, mut out)
+            pairs_on(mut ask, 60, 16, mut out)
+            let _ = press(mut ask, terminal.KEY_RIGHT)
+        }
+    }
+    // A question: choices, typing, what is wrong with the answer, and the review.
+    let form = asked(CHOICES)
+    for code in [terminal.KEY_DOWN, terminal.KEY_DOWN, terminal.KEY_ENTER, 'x', terminal.KEY_ENTER, terminal.KEY_ENTER] {
+        pairs_on(mut form, 110, 40, mut out)
+        let _ = press(mut form, code)
+    }
+    form.chat.forms[0].error = "Pick one"
+    pairs_on(mut form, 110, 40, mut out)
+    // The boxes that are no lists.
+    let own = by_itself()
+    let _ = hears(mut own, "project.settings.asked", ASKED)
+    pairs_on(mut own, 110, 40, mut out)
+    own.start_login("mcp:web", "Web")
+    own.signing.url = "https://example.com/a"
+    pairs_on(mut own, 110, 40, mut out)
+    own.signing.problem = "It was declined"
+    pairs_on(mut own, 110, 40, mut out)
+    out
+}
+
+/// What cannot be read of a palette, on a terminal with this background.
+priv fn unreadable(p: Palette, behind: u32, pairs: Vec<(str, str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (front, back, sample) in pairs {
+        let (f, b) = (color_at(p, front), color_at(p, back))
+        let sentences = ["base", "body", "on_picked", "on_warn"].find_index({ s => s == front }).is_some()
+        let c = contrast(f.raw & 0xffffff, if b.is_default() { behind } else { b.raw & 0xffffff })
+        if c < (if sentences { READS } else { SHOWS }) { out.push("${p.name}${if p.dark { "" } else { " (light)" }}: $front on $back, as \"$sample\": ${(c * 100.0).to_u64()}") }
+    }
+    out
+}
+
+test "the pairs that are looked at are those on the screen" {
+    let pairs = all_pairs()
+    let missing: Vec<str> = []
+    for p in [
+        "base on page", "body on page", "muted on page", "primary on page", "error on page", "warn on page", "accent on page", "code on page", "keyword on page",
+        "link on page", "base on raised", "muted on raised", "primary on raised", "warn on panel", "error on panel", "base on panel", "panel on accent",
+        "keyword on added_ground", "muted on removed_ground", "added on added_ground", "removed on removed_ground", "on_picked on picked", "on_warn on warn",
+        "warn on page", "warn on raised", "blood0 on page", "blood4 on page",
+    ] { if !pairs.any({ x => "${x.0} on ${x.1}" == p }) { missing.push(p.clone()) } }
+    assert missing.is_empty() || std.text.join(missing, ", ") == ""
+}
+
+test "every text in every theme can be read, dark and light" {
+    let pairs = all_pairs()
+    let bad: Vec<str> = []
+    for t in 0..THEMES.len() {
+        for m in 0u64..2 {
+            let at = (t * 2 + m) * ROW
+            // Where a theme leaves the page to the terminal, that can be anything.
+            let grounds: Vec<u32> = if is_clear(TABLE[at + 16]) { [0, 0x1e1e2e, 0x5a5a5a, 0x808080, 0xc0c0c0, 0xfdf6e3, 0xffffff] } else { [0] }
+            for behind in grounds {
+                bad.append_move(unreadable(Palette.of(THEMES[t], TABLE[at..at + ROW], behind), behind, pairs))
+            }
+        }
+    }
+    assert bad == []
+    // Its own palette is as it was approved. The word under the logo starts out faint on purpose.
+    let own = [x.split(",")[0].clone() for x in unreadable(Palette.blood(), 0, pairs)]
+    assert own == ["blood: blood0 on page", "blood: blood1 on page"]
+}
+
+test "a theme that can be read stays as it is" {
+    let p = Palette.of("tokyonight", TABLE[60 * ROW..61 * ROW], 0)
+    assert THEMES[30] == "tokyonight" && p.dark
+    assert p.base == hex(0xc8d3f5) && p.primary == hex(0x82aaff) && p.keyword == hex(TABLE[60 * ROW + 8]) && p.page == hex(0x1a1b26) && p.picked == p.primary && p.on_picked == p.page
+    let github = Palette.of("github", TABLE[23 * ROW..24 * ROW], 0)
+    assert THEMES[11] == "github" && !github.dark && github.base == hex(TABLE[23 * ROW]) && github.muted == hex(TABLE[23 * ROW + 2]) && github.code == hex(TABLE[23 * ROW + 7])
+    // Nor does any colour change more than it must: this one was at 2.4.
+    let light = Palette.of("tokyonight", TABLE[61 * ROW..62 * ROW], 0)
+    assert !light.dark && light.primary != hex(TABLE[61 * ROW + 3]) && contrast(light.primary.raw & 0xffffff, light.raised.raw & 0xffffff) < 3.4
+}
+
+test "colours mix, and contrast is counted as the W3C does" {
+    assert mix(0, 0xffffff, 255) == 0xffffff && mix(0x102030, 0xffffff, 0) == 0x102030 && mix(0, 0xffffff, 128) == 0x808080 && over(0x80ffffff, 0) == 0x7f7f7f
+    assert contrast(0, 0xffffff) > 20.99 && contrast(0xffffff, 0) < 21.01 && contrast(0x767676, 0xffffff) > 4.53 && contrast(0x767676, 0xffffff) < 4.55
+    assert is_dark(0) && is_dark(0x282a36) && !is_dark(0xffffff) && !is_dark(0xfdf6e3)
+}
+
+test "the wordmark and the word under it stand out on any page" {
+    for page in [0u32, 0x0f0f0f, 0x1e1e2e, 0x3f3f3f, 0x5a5a5a, 0x9a9a9a, 0xdce0e8, 0xfdf6e3, 0xffffff] {
+        let last = 0.0
+        for i in 0u64..5 {
+            let c = letter_on(page, i).raw & 0xffffff
+            let seen = contrast(c, page)
+            assert seen >= 3.0 && seen >= last
+            last = seen
+            // It stays red.
+            assert ((c >> 16) & 255) >= ((c >> 8) & 255) && ((c >> 16) & 255) >= (c & 255)
+        }
+    }
+}
+
+test "NO_COLOR takes no colours away" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("TERM", "xterm-ghostty")
+        std.sys.Env.Test.set("COLORTERM", "truecolor")
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        assert terminal.caps_from_env().color is .Mono
+        assert terminal_here().color is .Truecolor
+    }
+}

@@ -1,0 +1,93 @@
+namespace engine
+
+// What sessions used, added up.
+
+priv const DAY: u64 = 86_400_000
+/// 1 March 2026 at noon, in UTC.
+priv const NOON: u64 = 1_772_366_400_000
+
+priv fn asked_at(id: str, at: u64) -> Saved { Saved { id: id.clone(), kind: .User, text: "go", created: at } }
+
+priv fn step_at(id: str, at: u64, model: str, calls: Vec<(str, CallState, u64)>) -> Saved {
+    let pieces: Vec<Piece> = [.Text { text: "Well." }]
+    for (name, state, took) in calls { pieces.push(.Tool { id: "c", name: name.clone(), args: "{}", state, text: "", metadata: "{}", error: "", ran: if took == 0 { 0 } else { at }, ended: if took == 0 { 0 } else { at + took } }) }
+    Saved { id: id.clone(), kind: .Assistant, provider: "acme", model: model.clone(), pieces, finish: .Stop, created: at, completed: at + 9, cost: ocb.DOLLAR / 4, tokens: Tokens { input: 10, output: 2, reasoning: 1, cache_read: 30, cache_write: 4 } }
+}
+
+/// Keeps a session as `SessionInfo` says, with these messages.
+priv fn lay_out(data: str, info: SessionInfo, messages: Vec<Saved>) needs { std.sys.Fs } {
+    save_info(data, info) ?? ()
+    for m in messages { save_message(data, info.id, m) ?? () }
+}
+
+priv fn counted(data: str, c: Counted) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } { std.json.Value.parse(count_sessions(data, c).json(c)) ?? .Null }
+
+test "sessions, steps, tokens, tools, days and models are counted as OpenCode counts them" {
+    provide { std.sys.Host } {
+        let base = std.test.TempDir.with_prefix("ocb-stats")?
+        defer std.test.TempDir.close_quiet(move base)
+        let data = "${base.path()}/data"
+        lay_out(data, SessionInfo { id: "ses_a", directory: "/a", project: "/a", created: NOON }, [
+            asked_at("msg_1", NOON),
+            // Saved twice, as every step is, and only the last line counts.
+            step_at("msg_2", NOON, "m1", [("read", .Running, 0)]),
+            step_at("msg_2", NOON, "m1", [("read", .Done, 4), ("read", .Failed, 10), ("shell", .Done, 7)]),
+            Saved { id: "msg_3", kind: .Compaction, text: "So far", provider: "acme", model: "m1", created: NOON + 5, completed: NOON + 6, cost: ocb.DOLLAR, tokens: Tokens { input: 100 } },
+            Saved { id: "msg_4", kind: .Idle, note: "title", created: NOON + 6, completed: NOON + 6, cost: ocb.DOLLAR },
+            step_at("msg_5", NOON + DAY, "m2", [("shell", .Running, 0)]),
+            Saved { id: "msg_6", kind: .Report, text: "Found it", created: NOON + DAY },
+        ])
+        // A subagent, a copy with a message of its own, and one where the last prompt was taken back.
+        lay_out(data, SessionInfo { id: "ses_b", directory: "/a", project: "/a", parent: "ses_a", created: NOON }, [asked_at("msg_7", NOON), step_at("msg_8", NOON, "m1", [])])
+        lay_out(data, SessionInfo { id: "ses_c", directory: "/b", project: "/b", fork: "ses_a", created: NOON + 3 * DAY }, [asked_at("msg_1", NOON), step_at("msg_2", NOON, "m1", [("read", .Done, 4)]), asked_at("msg_9", NOON + 3 * DAY)])
+        lay_out(data, SessionInfo { id: "ses_d", directory: "/b", project: "/b", created: NOON }, [asked_at("msg_a", NOON + 1), step_at("msg_b", NOON + 1, "m1", [])])
+        cut_messages(data, "ses_d", "msg_a")?
+        lay_out(data, SessionInfo { id: "ses_e", directory: "/b", project: "/b", created: NOON }, [])
+
+        let all = counted(data, Counted { to: NOON + 9 * DAY, tools: .Detail })
+        let want = "{\"range\":{\"from\":$NOON,\"to\":${NOON + 9 * DAY}},\"sessions\":2,\"subagents\":1,\"prompts\":2,\"steps\":3,\"tokens\":{\"input\":130,\"output\":6,\"reasoning\":3,\"cache\":{\"read\":90,\"write\":12}},\"cost\":1.75,\"tools\":{\"mode\":\"detail\",\"totals\":{\"calls\":4,\"succeeded\":2,\"failed\":1,\"unfinished\":1},\"usage\":[{\"name\":\"read\",\"calls\":2,\"succeeded\":1,\"failed\":1,\"unfinished\":0,\"durationP50\":7},{\"name\":\"shell\",\"calls\":2,\"succeeded\":1,\"failed\":0,\"unfinished\":1,\"durationP50\":7}]},\"activeDays\":2,\"streak\":2,\"activity\":[{\"date\":\"2026-03-01\",\"steps\":2},{\"date\":\"2026-03-02\",\"steps\":1}],\"models\":[{\"model\":{\"id\":\"m1\",\"providerID\":\"acme\"},\"steps\":2,\"tokens\":{\"input\":20,\"output\":4,\"reasoning\":2,\"cache\":{\"read\":60,\"write\":8}},\"cost\":0.5},{\"model\":{\"id\":\"m2\",\"providerID\":\"acme\"},\"steps\":1,\"tokens\":{\"input\":10,\"output\":2,\"reasoning\":1,\"cache\":{\"read\":30,\"write\":4}},\"cost\":0.25}]}"
+        assert all.encode() == want
+        // A part of the time, and one project.
+        let late = counted(data, Counted { from: .Some(NOON + 1), to: NOON + 2 * DAY })
+        assert ocb.num_at(late, "steps") == 1 && ocb.num_at(late, "prompts") == 0 && ocb.num_at(late, "sessions") == 1 && ocb.num_at(late, "streak") == 1
+        assert ocb.num_at(late.get("tools")?.get("totals")?, "calls") == 1
+        let b = counted(data, Counted { to: NOON + 9 * DAY, project: "/b", tools: .Nothing })
+        assert ocb.num_at(b, "sessions") == 1 && ocb.num_at(b, "prompts") == 1 && ocb.num_at(b, "steps") == 0 && b.get("tools")?.encode() == "{\"mode\":\"none\"}"
+        let none = counted(data, Counted { to: NOON, project: "/nowhere" })
+        assert none.get("range")?.encode() == "{\"from\":$NOON,\"to\":$NOON}" && ocb.num_at(none, "activeDays") == 0
+        // A file that nobody wrote to since then is not even opened.
+        assert count_sessions(data, Counted { from: .Some(now_ms() + DAY), to: now_ms() + 2 * DAY }).sessions == 0
+        // The year 9999.
+        assert count_sessions(data, Counted { from: .Some(253_370_764_800_000), to: 253_402_300_800_000 }).sessions == 0
+    }
+}
+
+test "the middle of an even number of times is between two of them" {
+    assert middle([3]) == "3" && middle([9, 1]) == "5" && middle([4, 1, 2, 30]) == "3" && middle([2, 1]) == "1.5"
+}
+
+test "OpenCode's sessions are counted with those here, and a copied one only once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Live } {
+        assert trying(PLAIN, "") { y =>
+            assert lay_foreign(y, "create table event (id text, aggregate_id text, seq integer, created integer, type text, data text); insert into event values ('e1', '$OLD', 1, 1798530000009, 'session.usage.recorded.1', '{\"source\":\"compaction\",\"cost\":2,\"tokens\":{\"input\":1000,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}'), ('e2', '$OLD', 2, 1798530000009, 'session.usage.recorded.1', '{\"source\":\"title\",\"cost\":5}');") == ""
+            keep_session(y, "ses_a", [prompted("msg_1", "one"), step_at("msg_2", 1_798_530_000_000, "m1", [("read", .Done, 6)])]) ?? ()
+            perform(try_setup(y)) { mut p =>
+                let path = "/api/experimental/session/stats?tools=detail&to=1798540000000"
+                let (code, s) = p.tries("GET", path)
+                assert code == 200 && ocb.num_at(s, "sessions") == 3 && ocb.num_at(s, "prompts") == 4 && ocb.num_at(s, "steps") == 4
+                let tools = s.get("tools") ?? .Null
+                assert ocb.num_at(tools.get("totals") ?? .Null, "calls") == 3 && ocb.num_at(tools.get("totals") ?? .Null, "failed") == 1
+                let cost = ocb.money_at(s, "cost")
+                assert cost >= 2 * ocb.DOLLAR && cost < 3 * ocb.DOLLAR
+                // Those of one project, by its folder.
+                let mine = ocb.encoded(project_of(y.place.root).id)
+                assert ocb.num_at(p.tries("GET", "$path&project=$mine").1, "sessions") == 2
+                // Going on with one here copies it.
+                assert p.tries("GET", "/api/session/$OLD").0 == 200
+                let (_, again) = p.tries("GET", path)
+                assert ocb.num_at(again, "sessions") == 3 && ocb.num_at(again, "prompts") == 4 && ocb.num_at(again.get("tools") ?? .Null, "mode") == 0
+                assert p.tries("GET", "$path&from=1798540000000").0 == 400 && p.tries("GET", "/api/experimental/session/stats?tools=x").0 == 400 && p.tries("POST", path).0 == 404
+            }
+        }
+    }
+}

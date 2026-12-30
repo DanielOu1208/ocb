@@ -1,0 +1,278 @@
+namespace ocb
+
+// What the server or the engine is asked, and what its answers change.
+
+/// Percent-encodes a query value.
+pub fn encoded(s: str) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    for b in std.bytes.of_str(s) {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '/'
+        if plain && b < 128 { out.push_byte(b) } else {
+            let hi = (b / 16).to_u64()
+            let lo = (b % 16).to_u64()
+            out.push("%")
+            out.push(hex[hi..hi + 1])
+            out.push(hex[lo..lo + 1])
+        }
+    }
+    out
+}
+
+/// The same for a name that stands in a path, where a `/` of its own would end it.
+fn path_part(s: str) -> str { encoded(s).replace("/", "%2F") }
+
+/// Queues a request. `about` comes back with the reply.
+fn App.ask(mut a: App, tag: Tag, method: http.Method, move path: str, move body: str, move about: str = "") {
+    if method != .Get { a.owed.push((tag, about.clone())) }
+    a.outbox.push(Req { tag, method, path, body, about })
+}
+
+fn located(dir: str) -> str { "location%5Bdirectory%5D=${encoded(dir)}" }
+
+fn App.here(a: App) -> str { located(a.cwd) }
+
+/// Asks for one of the lists of the project directory. A server that is starting up can say that a
+/// list changed thousands of times, so while one is on its way it is only asked for once more.
+fn App.ask_list(mut a: App, tag: Tag) {
+    for l in mut a.lists {
+        if l.0 == tag {
+            l.1 = true
+            return
+        }
+    }
+    a.lists.push((tag, false))
+    let what = match tag { .Models => "model", .Providers => "provider", .Agents => "agent", _ => "command" }
+    let here = a.here()
+    a.ask(tag, .Get, "/api/$what?$here", "")
+}
+
+/// Notes that a list was answered, and asks again when it has changed since.
+fn App.list_answered(mut a: App, tag: Tag) {
+    let .Some(i) = a.lists.find_index({ l => l.0 == tag }) else { return }
+    let old = std.Vec.remove(mut a.lists, i) ?? return
+    if old.1 { a.ask_list(tag) }
+}
+
+/// Asks for everything a new connection needs.
+fn App.refresh(mut a: App) {
+    for tag in [Tag.Models, .Providers, .Agents, .Commands] { a.ask_list(tag) }
+    if a.own.is_some() { a.ask(.Links, .Get, "/api/integration", "") }
+    // OpenCode's server may have connected to its MCP servers long ago, and then says nothing about them.
+    else { a.ask_servers() }
+    // Look again at sessions that seemed to have no parent. The look may have failed.
+    a.chat.parents.retain({ p => !p.1.is_empty() })
+    if !a.chat.sid.is_empty() { a.load_chat() }
+    a.ask_tabs()
+    a.tell_news()
+}
+
+/// A folder the server has not opened before answers with empty lists, then says when each is
+/// ready. Reads the changed list again. False when `ev` is about something else.
+fn App.catalog_changed(mut a: App, ev: std.json.Value) -> bool {
+    let tag: Tag = match text_at(ev, "type") {
+        "model.updated" => .Models,
+        "provider.updated" => .Providers,
+        "agent.updated" => .Agents,
+        "command.updated" => .Commands,
+        "integration.updated" => {
+            if a.own.is_some() { a.ask(.Links, .Get, "/api/integration", "") }
+            return true
+        },
+        _ => return false,
+    }
+    if ev.get_view("location") is .Some(at) {
+        let dir = text_at(at, "directory")
+        if !dir.is_empty() && dir != a.cwd { return true }
+    }
+    a.ask_list(tag)
+    true
+}
+
+/// Asks for a part of the open chat. Until it is here, events are kept to be applied on top of it.
+fn App.load(mut a: App, tag: Tag, move path: str) {
+    let what = a.load_of(tag)
+    a.loads.push((tag, what.clone()))
+    a.ask(tag, .Get, path, "", what)
+}
+
+/// What a load is for: the open session. A page of earlier messages is also for the place it goes to.
+/// By the time a late one comes, the session may have been left, opened again and read from its end.
+fn App.load_of(a: App, tag: Tag) -> str { if tag == .Older { "${a.chat.sid} ${a.chat.older}" } else { a.chat.sid.clone() } }
+
+/// Asks what the open session is doing, and with which agent and model.
+fn App.load_state(mut a: App) { if !a.chat.sid.is_empty() { a.load(.Session, "/api/session/${a.chat.sid}") } }
+
+fn App.load_chat(mut a: App) {
+    a.load_state()
+    a.load_messages()
+    a.load_requests()
+}
+
+/// The inbox comes first: a prompt delivered in between is then in both lists, not in neither.
+fn App.load_messages(mut a: App) {
+    let sid = a.chat.sid.clone()
+    a.chat.stale = false
+    a.chat.lost.clear()
+    a.load(.Inbox, "/api/session/$sid/inbox")
+    a.load(.History, "/api/session/$sid/message?order=desc&limit=$PAGE_SIZE")
+}
+
+/// Asks for every request waiting in the session's directory. Subagents ask there too.
+fn App.load_requests(mut a: App) {
+    let at = located(a.work_dir())
+    a.load(.Asks, "/api/permission/request?$at")
+    a.load(.Forms, "/api/form?$at")
+    // A command that went to the background before the session was opened is only known from here.
+    if !a.chat.sid.is_empty() { a.ask_shells() }
+}
+
+fn App.loading(a: App, tag: Tag) -> bool {
+    let what = a.load_of(tag)
+    a.loads.any({ l => l.0 == tag && l.1 == what })
+}
+
+/// Whether any part of the open chat that events can change is still on its way.
+fn App.loading_any(a: App) -> bool { a.loads.any({ l => l.1 == a.chat.sid }) }
+
+/// Notes that a load was answered.
+fn App.loaded(mut a: App, tag: Tag, about: str) {
+    if a.loads.find_index({ l => l.0 == tag && l.1 == about }) is .Some(i) { let _ = std.Vec.remove(mut a.loads, i) ?? return }
+}
+
+/// Reads the messages again when they were rewritten or some of them were missed.
+fn App.freshen(mut a: App) {
+    if !a.loading(.History) && a.chat.outdated() { a.load_messages() }
+}
+
+/// Finds out whose subagent an unknown session with a waiting request is.
+fn App.trace(mut a: App) {
+    let asking: Vec<str> = []
+    for k in a.chat.asks { asking.push(k.sid.clone()) }
+    for f in a.chat.forms { asking.push(f.sid.clone()) }
+    for sid in asking {
+        let top = a.chat.top_of(sid)
+        if top == a.chat.sid || !top.starts_with("ses") || a.chat.parent_of(top).is_some() { continue }
+        // Counts as nobody's until the reply says otherwise, which also keeps this from asking twice.
+        a.chat.set_parent(top, "")
+        a.ask(.Parent, .Get, "/api/session/$top", "", top)
+    }
+}
+
+/// Does what had to wait for a reply.
+fn App.catch_up(mut a: App) {
+    // Only now: the last reply also had to be brought up to date.
+    if !a.loading_any() { a.chat.missed.clear() }
+    a.mark_children()
+    a.trace()
+    a.freshen()
+}
+
+/// Says why a request failed, and undoes what was done in the hope that it would not.
+fn App.failed(mut a: App, tag: Tag, body: str, about: str) {
+    a.tell(.Error, why_of(body))
+    match tag {
+        .Created => {
+            let s = std.Vec.remove(mut a.starts, 0) ?? return
+            a.give_back(std.text.join(s.prompts, "\n\n"))
+        },
+        .Sent => {
+            a.give_back(about)
+            // A new session counts as running from the start. Nothing arrived, so nothing runs.
+            if a.chat.messages.is_empty() { a.chat.running = false }
+            a.load_state()
+        },
+        // The agent or model on screen is then not the one the session uses.
+        .Switched => { if about == a.chat.sid { a.load_state() } },
+        .Keyed => a.key_refused(why_of(body)),
+        .Answered => {
+            let why = why_of(body)
+            for f in mut a.chat.forms {
+                if f.id == about {
+                    f.sent = false
+                    f.error = why.clone()
+                }
+            }
+            // The request may still be waiting, so ask what is.
+            a.load_requests()
+        },
+        _ => {},
+    }
+}
+
+fn App.replied(mut a: App, tag: Tag, status: u16, body: str, about: str) {
+    if a.owed.find_index({ o => o.0 == tag }) is .Some(i) { let _ = std.Vec.remove(mut a.owed, i) ?? return }
+    a.list_answered(tag)
+    if tag == .Tab { a.tab_told(status, body, about); return }
+    if tag.is_load() {
+        a.loaded(tag, about)
+        // The chat may have changed while this was on its way.
+        if about != a.load_of(tag) { return }
+    }
+    if tag is .Project | .Mcp | .Plugins | .Login | .Files | .Children | .Area { a.part_replied(tag, status >= 200 && status < 300, body, about) }
+    if status < 200 || status > 299 {
+        if !(tag is .Parent | .Default | .Files | .Area) { a.failed(tag, body, about) }
+        return
+    }
+    match tag {
+        .Answered => a.chat.forms.retain({ f => f.id != about }),
+        .Keyed => a.key_taken(about),
+        .Created | .Session | .Parent | .Default => {
+            let v = std.json.Value.parse(body) ?? std.json.Value.Null
+            let known = if v.get_view("data") is .Some(data) { a.told(tag, data, about) } else { false }
+            if !known && !(tag is .Parent | .Default) { a.failed(tag, "The server's answer makes no sense", about) }
+        },
+        _ => {},
+    }
+}
+
+/// Takes in one thing the server was asked about. False when `data` does not say what it should.
+fn App.told(mut a: App, tag: Tag, data: std.json.Value, about: str) -> bool {
+    match tag {
+        .Created => {
+            let sid = text_at(data, "id")
+            if sid.is_empty() { return false }
+            let s = std.Vec.remove(mut a.starts, 0) ?? return true
+            if s.shown {
+                a.chat.sid = sid.clone()
+                a.chat.title = text_at(data, "title")
+                a.chat.running = true
+            } else { a.add_tab(sid, text_at(data, "title")) }
+            for text in s.prompts { a.send(sid.clone(), text) }
+        },
+        .Session => a.read_session(data),
+        .Parent => a.chat.set_parent(about, text_at(data, "parentID")),
+        .Default => a.usual = .Some((text_at(data, "providerID"), text_at(data, "id"))),
+        _ => {},
+    }
+    true
+}
+
+fn App.read_session(mut a: App, data: std.json.Value) {
+    if text_at(data, "id") != a.chat.sid { return }
+    if !text_at(data, "parentID").is_empty() { a.chat.set_parent(a.chat.sid.clone(), text_at(data, "parentID")) }
+    a.chat.title = text_at(data, "title")
+    a.chat.read_info(data)
+    if data.get_view("time") is .Some(t) { a.chat.running = num_at(t, "busy") > num_at(t, "idle") }
+    if flag_at(data, "elsewhere") { a.tell(.Warning, "Another window of ocb is working on this session. Open it again later to see what came of it") }
+    let agent = text_at(data, "agent")
+    if !agent.is_empty() && !a.chat.chose_agent {
+        a.chat.agent = agent
+        a.chat.told_agent = true
+    }
+    if data.get_view("model") is .Some(m) && !a.chat.chose_model {
+        a.chat.model = text_at(m, "id")
+        a.chat.provider = text_at(m, "providerID")
+        a.chat.told_model = true
+    }
+    a.chat.rev += 1
+    a.chat.replay("session.")
+    // A session opened by its ID can belong to another directory, and its requests wait there.
+    let dir = if data.get_view("location") is .Some(at) { text_at(at, "directory") } else { "" }
+    if dir.is_empty() || dir == a.cwd || dir == a.chat.dir { return }
+    a.chat.dir = dir
+    // The rows name files from there on.
+    a.chat.touched = 0
+    a.chat.rev += 1
+    a.load_requests()
+}

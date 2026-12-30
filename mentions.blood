@@ -1,0 +1,431 @@
+namespace ocb
+
+// Files, folders and agents named with `@` in the prompt, and pictures that go with it. `chips.blood`
+// has what stands for them in the text, and `pasting.blood` looks at what was pasted.
+
+/// What goes with the prompt that is being written.
+pub struct Mentions {
+    pub chips: Chips = Chips {}
+    /// ocb's data folder, where in it this program keeps what was pasted, and the program that reads the
+    /// clipboard, or nothing where it must not be read.
+    pub data: str = ""
+    pub store: str = ""
+    pub clipboard: str = ""
+    /// The files found, for which words, in which folder, and whether more may turn up.
+    found: Vec<str> = []
+    found_for: str = ""
+    root: str = ""
+    scanning: bool = false
+    cut: bool = false
+    failed: bool = false
+    /// What is in a reference that is being typed, as names behind its own, and for which words that was asked.
+    listed: Vec<str> = []
+    listed_for: str = ""
+    listing: str = ""
+    /// Whether an answer is on its way, and whether the word has changed since it was asked for.
+    waiting: bool = false
+    again: bool = false
+    /// Pastes that are being looked at, and how many ever were.
+    pub looks: Vec<Pending> = []
+    pub looked: u64 = 0
+    /// Whether the prompt is to be sent as soon as they are here.
+    pub sends: bool = false
+}
+
+/// Called whenever the prompt's text has changed.
+fn App.mentions_edited(mut a: App) {
+    a.follow_edit()
+    // A skill can be meant that was never picked from a list.
+    if a.input.text().contains("@") { a.ask_named() }
+    if a.menu == .Slash { return }
+    if a.word_at_caret().is_none() {
+        if a.menu == .Files { a.menu = .None }
+        return
+    }
+    if a.menu != .Files { a.mentions.found = [] }
+    a.menu = .Files
+    a.at = 0
+    a.look_for()
+    a.fill()
+}
+
+/// `,"files":[…],"agents":[…],"skills":[…]` for the request that sends `text`, or nothing. They stay known after
+/// that, for Up and for when the server refuses it.
+fn App.mention_fields(a: App, text: str) -> str {
+    let chips = a.mentions.chips.recall(text)
+    let out = if chips.is_empty() { "" } else { chip_fields(chips, text, a.own.is_none(), a.mentions.store) }
+    let skills: Vec<str> = []
+    for (id, at) in a.skills_named(text, chips) {
+        let end = at + id.len() + 1
+        let (from, to) = if a.own.is_none() { (utf16_len(text[..at]), utf16_len(text[..end])) } else { (at, end) }
+        skills.push("{\"id\":${quote(id)},\"mention\":{\"start\":$from,\"end\":$to,\"text\":${quote(text[at..end])}}}")
+    }
+    if !skills.is_empty() { out.push(",\"skills\":[${std.text.join(skills, ",")}]") }
+    out
+}
+
+/// The skills that a prompt names, each once, with where: those picked from a list, and words like `@review` that are
+/// the name of one. A sign behind such a word does not belong to it.
+fn App.skills_named(a: App, text: str, chips: Vec<Chip>) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for c in chips { if c.what is .Skill { id } { if !out.any({ o => o.0 == id }) { out.push((id.clone(), c.at)) } } }
+    let b: [u8] = text
+    for at in 0..b.len() {
+        if b[at] != '@' || !follows_blank(b, at) || chips.any({ c => c.at <= at && at < c.end() }) { continue }
+        let end = at + 1
+        while end < b.len() && b[end] > ' ' { end += 1 }
+        let id = text[at + 1..end].clone()
+        if !a.words.skills.any({ s => s.id == id }) { while !id.is_empty() && ".,;:!?)]}'\"".contains(id[id.floor_char_boundary(id.len() - 1)..]) { id = id[..id.len() - 1].clone() } }
+        if a.words.skills.any({ s => s.id == id }) && !out.any({ o => o.0 == id }) { out.push((id, at)) }
+    }
+    out
+}
+
+/// Puts a skill where the caret is, as `/skills` does it. One that is there already is not put in again.
+fn App.put_skill(mut a: App, id: str) {
+    if a.mentions.chips.list.any({ c => c.what is .Skill { id: old } && old == id }) { return }
+    let at = a.input.caret()
+    if !a.input.replace_range(at, at, "@${tidy(id)} ") { return }
+    a.follow_edit()
+    a.mentions.chips.list.push(Chip { at, text: "@${tidy(id)}", what: .Skill { id: id.clone() } })
+}
+
+// --- References ---
+
+/// The reference whose name is typed, with what follows the `/` behind it. `None` for the second is that nothing does.
+priv fn App.reference_typed(a: App) -> Option<(ReferenceRow, Option<str>)> {
+    let (_, word) = a.word_at_caret()?
+    let (base, _) = split_lines(word)
+    let best: Option<ReferenceRow> = .None
+    for r in a.words.references {
+        if r.hidden { continue }
+        if r.name == base { return .Some((r.clone(), .None)) }
+        if base.starts_with("${r.name}/") && (if best is .Some(b) { b.name.len() < r.name.len() } else { true }) { best = .Some(r.clone()) }
+    }
+    let r = best?
+    .Some((r.clone(), .Some(base[r.name.len() + 1..].clone())))
+}
+
+/// Asks for what fits the word that is typed: files of the project, or what is in a reference.
+fn App.look_for(mut a: App) {
+    let .Some((r, below)) = a.reference_typed() else { a.find_files(); return }
+    let .Some(rest) = below else { return }
+    let cut = if (try rest.rfind("/")).ok() is .Some(i) { i } else { 0 }
+    let folder = rest[..cut].clone()
+    // Nothing above the reference is a part of it.
+    if folder.starts_with("/") || folder.split("/").any({ p => p == ".." }) { a.mentions.listed = []; a.mentions.listed_for = ""; return }
+    let path = if folder.is_empty() { r.path.clone() } else { "${r.path}/$folder" }
+    let about = "${r.name}/${if folder.is_empty() { "" } else { "$folder/" }}"
+    if a.mentions.listing == about || a.mentions.listed_for == about { return }
+    a.mentions.listing = about.clone()
+    let dir = a.work_dir()
+    a.ask_part(.Words, .Get, "/api/fs/list?path=${encoded(path)}&${located(dir)}", "", "listed", about)
+}
+
+/// What is in a folder of a reference. The paths are relative to the folder of the project, but only the names count.
+fn App.reference_listed(mut a: App, ok: bool, body: str, about: str) {
+    if a.mentions.listing != about { return }
+    a.mentions.listing = ""
+    a.mentions.listed_for = about.clone()
+    a.mentions.listed = []
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    if ok && v.get_view("data") is .Some(list) { for i in 0..(if list.is_array() { list.len() } else { 0 }) {
+        let .Some(f) = list.at_view(i) else { continue }
+        let path = text_at(f, "path")
+        while path.ends_with("/") { path = path[..path.len() - 1].clone() }
+        let name = engine.leaf_of(path)
+        if !name.is_empty() && name != ".." { a.mentions.listed.push("$about$name${if text_at(f, "type") == "directory" { "/" } else { "" }}") }
+    } }
+    if a.menu == .Files { a.look_for(); a.refill() }
+}
+
+// --- Finding files ---
+
+/// Whether a blank ends before `at`: also a wide one, which Japanese keyboards type.
+priv fn follows_blank(b: [u8], at: u64) -> bool { at == 0 || b[at - 1] <= ' ' || b[..at].ends_with("\u{3000}") || b[..at].ends_with("\u{a0}") }
+
+/// The word with an `@` in front that the caret is in or behind, as far as the caret: where it starts,
+/// and what follows the `@`. Not one that already stands for something.
+fn App.word_at_caret(a: App) -> Option<(u64, str)> {
+    let at = a.input.caret()
+    if a.input.is_empty() || at == 0 { return .None }
+    let text = a.input.text()
+    let b: [u8] = text
+    let from = at
+    // No path is longer.
+    while !follows_blank(b, from) && at - from < 4_096 { from -= 1 }
+    if from == at || b[from] != '@' || a.chip_after(from).is_some() { return .None }
+    .Some((from, text[from + 1..at].clone()))
+}
+
+/// The lines asked for behind a path, as in `src/a.ts#7-20`: `#7` is one line, and `#7-` goes on to the
+/// end. An end of 0 is the end of the file.
+@derive(Copy)
+pub struct Lines { pub first: u64, pub last: u64 }
+
+/// How they are written behind a path.
+fn Lines.show(l: Lines) -> str { if l.last == l.first { "#${l.first}" } else if l.last == 0 { "#${l.first}-" } else { "#${l.first}-${l.last}" } }
+
+/// Takes the lines off the end of what was typed.
+pub fn split_lines(query: str) -> (str, Option<Lines>) {
+    let i = query.rfind("#") ?? return (query.clone(), .None)
+    if i == 0 { return (query.clone(), .None) }
+    let base = query[..i].clone()
+    let rest = query[i + 1..].clone()
+    // Whoever has typed the `#` is about to type a line.
+    if rest.is_empty() { return (base, .None) }
+    let dash = rest.find("-") ?? rest.len()
+    let first = whole_number(rest[..dash]) ?? return (query.clone(), .None)
+    if dash == rest.len() { return (base, .Some(Lines { first, last: first })) }
+    if dash + 1 == rest.len() { return (base, .Some(Lines { first, last: 0 })) }
+    let last = whole_number(rest[dash + 1..]) ?? return (query.clone(), .None)
+    (base, .Some(Lines { first, last: if last >= first { last } else { 0 } }))
+}
+
+/// A number from 1 on that is written with digits only.
+priv fn whole_number(s: str) -> Option<u64> {
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return .None } }
+    let n = std.text.parse_u64(s) ?? return .None
+    if n == 0 { .None } else { .Some(n) }
+}
+
+/// Asks for the files that fit the word. While an answer is on its way it is only noted that the word
+/// has changed, so fast typing does not pile up questions.
+fn App.find_files(mut a: App) {
+    if a.mentions.waiting { a.mentions.again = true; return }
+    let .Some((_, word)) = a.word_at_caret() else { return }
+    let (query, _) = split_lines(word)
+    let dir = a.work_dir()
+    a.mentions.waiting = true
+    a.mentions.again = false
+    a.ask(.Files, .Get, "/api/fs/find?query=${encoded(query)}&limit=20&${located(dir)}", "", "$FOUND$query")
+}
+
+/// What a reply is about: files that fit these words, or else the number of a paste.
+priv const FOUND: str = "find "
+
+/// Whether the letters of `want` are in a path in this order. Until the answer for the newest letters is
+/// here, this tells which of the paths found for fewer or more of them still fit.
+priv fn still_fits(path: str, want: str) -> bool {
+    let p = lower(path)
+    let at: u64 = 0
+    for c in std.bytes.of_str(want) {
+        at = std.bytes.find_byte(p, at, p.len(), c) + 1
+        if at > p.len() { return false }
+    }
+    true
+}
+
+fn App.files_found(mut a: App, ok: bool, body: str, about: str) {
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    if !about.starts_with(FOUND) { a.looked_at(ok, v, about); return }
+    a.mentions.waiting = false
+    a.mentions.failed = !ok
+    if ok {
+        a.mentions.found_for = about[FOUND.len()..].clone()
+        a.mentions.root = if v.get_view("location") is .Some(l) { text_at(l, "directory") } else { "" }
+        a.mentions.scanning = flag_at(v, "scanning")
+        a.mentions.cut = flag_at(v, "cut")
+        a.mentions.found.clear()
+        if v.get_view("data") is .Some(list) { for i in 0..(if list.is_array() { list.len() } else { 0 }) {
+            let .Some(f) = list.at_view(i) else { continue }
+            let path = text_at(f, "path")
+            if text_at(f, "type") == "directory" && !path.ends_with("/") { path.push("/") }
+            if !path.is_empty() { a.mentions.found.push(path) }
+        } }
+    }
+    if a.menu != .Files { return }
+    if a.mentions.again { a.find_files() }
+    a.refill()
+}
+
+/// The engine has listed more files, or listed them again.
+fn App.files_indexed(mut a: App) { if a.menu == .Files { a.look_for() } }
+
+/// The entries of the list that opens above the prompt, `Menu.Files`: what fits the word being typed.
+/// It works as the slash menu does: `mentions_edited` opens it and `App.fill` asks for its entries.
+fn App.file_items(a: App) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let .Some((_, word)) = a.word_at_caret() else { return out }
+    let (query, lines) = split_lines(word)
+    let want = lower(query)
+    if a.reference_typed() is .Some((r, below)) {
+        let .Some(rest) = below else { return [reference_item(r)] }
+        let leaf = lower(engine.leaf_of(rest))
+        for p in a.mentions.listed {
+            let whole = if p.ends_with("/") { p[..p.len() - 1].clone() } else { p.clone() }
+            if out.len() == 20 { break }
+            if lower(engine.leaf_of(whole)).contains(leaf) { out.push(Item { key: "beside:$p", label: ui.tokens.fit_with("${tidy(p)}${lines_for(p, word, lines)}", a.room, .Middle, .Unicode) }) }
+        }
+        if out.is_empty() { out.push(Item { key: "", label: if a.mentions.listing.is_empty() { NOTHING_FOUND } else { "Searching…" } }) }
+        return out
+    }
+    out = a.named_items(query)
+    let old = a.mentions.found_for.clone()
+    for p in a.mentions.found {
+        if old != query && !((query.starts_with(old) || old.starts_with(query)) && still_fits(p, want)) { continue }
+        out.push(Item { key: "file:$p", label: ui.tokens.fit_with("${tidy(p)}${lines_for(p, word, lines)}", a.room, .Middle, .Unicode) })
+    }
+    if !query.is_empty() { out.truncate(10) }
+    if out.is_empty() {
+        let why = if a.mentions.failed { "Could not search files. Keep typing to try again." }
+            else if a.mentions.waiting || a.mentions.scanning { "Searching…" }
+            else if a.mentions.cut { "No matching files or agents among the first 100,000 files" }
+            else { NOTHING_FOUND }
+        out.push(Item { key: "", label: why })
+    }
+    out
+}
+
+priv const NOTHING_FOUND: str = "No matching files, agents, or references"
+
+priv fn reference_item(r: ReferenceRow) -> Item { Item { key: "reference:${r.name}", label: "@${tidy(r.name)}", note: tidy(if r.repository.is_empty() { r.path } else { r.repository }), end: "reference" } }
+
+/// The skills, references and agents that fit what is typed behind an `@`, the best first.
+priv fn App.named_items(a: App, query: str) -> Vec<Item> {
+    let all = [Item { key: "skill:${s.id}", label: "@${tidy(s.id)}", note: tidy(s.about), end: "skill" } for s in a.words.skills]
+    for r in a.words.references { if !r.hidden { all.push(reference_item(r)) } }
+    for g in a.helpers { all.push(Item { key: "agent:${g.id}", label: "@${tidy(g.id)}", end: "agent" }) }
+    fit_named(all, query)
+}
+
+/// The lines asked for, as they are written behind this path. A folder has none, and the name of a file
+/// can end in what looks like them.
+priv fn lines_for(path: str, word: str, lines: Option<Lines>) -> str {
+    let .Some(l) = lines else { return "" }
+    let typed = word[(word.rfind("#") ?? 0)..].clone()
+    if path.ends_with("/") || path.ends_with(typed) { "" } else { l.show() }
+}
+
+fn App.file_picked(mut a: App, key: str) {
+    let .Some((from, word)) = a.word_at_caret() else { return }
+    let at = a.input.caret()
+    if key.starts_with("agent:") {
+        let name = key[6..].clone()
+        a.put_chip(from, at, "@${tidy(name)}", .Agent { name })
+    }
+    if key.starts_with("skill:") {
+        let id = key[6..].clone()
+        if a.mentions.chips.list.any({ c => c.what is .Skill { id: old } && old == id }) { return }
+        a.put_chip(from, at, "@${tidy(id)}", .Skill { id })
+    }
+    if key.starts_with("reference:") {
+        for r in a.words.references { if r.name == key[10..] { a.put_chip(from, at, "@${tidy(r.name)}", .File { uri: "file://${encoded(r.path)}", name: r.name.clone() }); return } }
+    }
+    if key.starts_with("beside:") {
+        let path = key[7..].clone()
+        let (_, lines) = split_lines(word)
+        let behind = lines_for(path, word, lines)
+        for r in a.words.references {
+            if !path.starts_with("${r.name}/") { continue }
+            let uri = "file://${encoded("${r.path}${path[r.name.len()..]}")}"
+            if lines is .Some(l) && !behind.is_empty() { uri.push("?start=${l.first}${if l.last > 0 { "&end=${l.last}" } else { "" }}") }
+            a.put_chip(from, at, "@${tidy(path)}$behind", .File { uri, name: "${tidy(path)}$behind" })
+            return
+        }
+    }
+    if key.starts_with("file:") {
+        let path = key[5..].clone()
+        let (_, lines) = split_lines(word)
+        let behind = lines_for(path, word, lines)
+        let uri = "file://${encoded(std.path.join(a.mentions.root, path))}"
+        if lines is .Some(l) && !behind.is_empty() { uri.push("?start=${l.first}${if l.last > 0 { "&end=${l.last}" } else { "" }}") }
+        let name = "${tidy(path)}$behind"
+        a.put_chip(from, at, "@$name", .File { uri, name })
+    }
+}
+
+/// Goes into the highlighted folder instead of picking it. False when it is not one, or when a blank in
+/// its name would end the word.
+fn App.open_folder(mut a: App) -> bool {
+    if a.at >= a.items.len() { return false }
+    let key = a.items[a.at].key.clone()
+    let from: u64 = if key.starts_with("file:") { 5 } else if key.starts_with("beside:") { 7 } else { 0 }
+    if from == 0 || !key.ends_with("/") { return false }
+    let .Some((start, _)) = a.word_at_caret() else { return false }
+    let at = a.input.caret()
+    let path = tidy(key[from..].clone())
+    if path.contains(" ") || !a.input.replace_range(start, at, "@$path") { return false }
+    a.after_edit()
+    true
+}
+
+// --- Pastes ---
+
+/// A paste that is being looked at, and where it goes in the prompt.
+@derive(Copy)
+pub struct Pending { pub id: u64, pub at: u64 }
+
+/// A paste into the prompt. True when it was taken as a file or a picture and is not to be typed. It is
+/// empty when the clipboard holds something else than text.
+fn App.paste_file(mut a: App, text: str) -> bool {
+    if !text.is_empty() && !may_name_files(text) { return false }
+    a.look_at(text)
+    true
+}
+
+/// Has a paste looked at, or the clipboard when there is no text. That takes files and programs, so
+/// it happens beside the screen, and what it is comes back as a reply.
+fn App.look_at(mut a: App, text: str) {
+    a.mentions.looked += 1
+    let id = a.mentions.looked
+    a.mentions.looks.push(Pending { id, at: a.input.caret() })
+    a.ask(.Files, .Get, LOOK.clone(), "{\"text\":${quote(text)},\"dir\":${quote(a.cwd)},\"data\":${quote(a.mentions.data)},\"clipboard\":${quote(a.mentions.clipboard)}}", "$id")
+}
+
+/// Puts what a paste turned out to be where it was pasted.
+fn App.looked_at(mut a: App, ok: bool, v: std.json.Value, about: str) {
+    let id = std.text.parse_u64(about) ?? 0
+    let .Some(i) = a.mentions.looks.find_index({ l => l.id == id }) else {
+        a.tell(.Warning, "The prompt changed before the paste was read, so it was dropped")
+        return
+    }
+    let at = a.mentions.looks[i].at
+    let _ = std.Vec.remove(mut a.mentions.looks, i) ?? Pending { id, at }
+    at = a.type_at(at, text_at(v, "text"), id)
+    if v.get_view("files") is .Some(files) {
+        for k in 0..files.len() {
+            let .Some(f) = files.at_view(k) else { continue }
+            let what: Thing = .Pasted { hash: text_at(f, "hash"), mime: text_at(f, "mime"), name: text_at(f, "name"), path: text_at(f, "path") }
+            let label = a.label_for(what)
+            let next = a.type_at(at, "$label ", id)
+            a.mentions.chips.list.push(Chip { at, text: label, what })
+            at = next
+        }
+    }
+    a.forget_told()
+    a.tell(.Warning, tidy(if ok { text_at(v, "note") } else { "The paste could not be read" }))
+    // A list that this opens must not take the keys from a dialog or a question that came up meanwhile.
+    if (a.menu == .None || a.menu.is_inline()) && a.front() == .Prompt { a.after_edit() }
+    if a.mentions.sends && a.mentions.looks.is_empty() {
+        a.mentions.sends = false
+        // A program is not left with a paste, so the answer whether to quit is of no interest.
+        let _ = a.submit()
+    }
+}
+
+/// Types what paste `id` was into the prompt at its place, and gives the place behind it. The caret
+/// stays with what was typed since, and later pastes come later.
+fn App.type_at(mut a: App, at: u64, text: str, id: u64) -> u64 {
+    if text.is_empty() { return at }
+    let caret = a.input.caret()
+    if !a.input.replace_range(at, at, text) { return at }
+    a.follow_edit()
+    for l in mut a.mentions.looks { if l.at == at && l.id > id { l.at += text.len() } }
+    if caret != at { go_to(mut a.input, if caret > at { caret + text.len() } else { caret }) }
+    at + text.len()
+}
+
+/// What stands for a pasted thing in the text, as in OpenCode: pictures and PDFs are counted, and the
+/// same picture twice has one number.
+fn App.label_for(a: App, what: Thing) -> str {
+    let .Pasted { hash, mime, name, .. } = what else { return "" }
+    if mime == "image/svg+xml" { return "[SVG: ${tidy(name)}]" }
+    let sort = if mime == "application/pdf" { "PDF" } else { "Image" }
+    let most: u64 = 0
+    for m in a.mentions.chips.list {
+        if m.what is .Pasted { hash: h, name: n, .. } && h == hash && n == name { return m.text.clone() }
+        if m.text.starts_with("[$sort ") { most = std.num.max(most, std.text.parse_u64(m.text[sort.len() + 2..m.text.len() - 1]) ?? 0) }
+    }
+    "[$sort ${most + 1}]"
+}

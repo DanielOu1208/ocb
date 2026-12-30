@@ -1,0 +1,188 @@
+namespace ocb
+
+// The worktrees of the project, and going on in one of them.
+
+/// A folder of the project. The main one cannot be removed.
+@derive(Eq, Show)
+pub struct TreeRow { pub dir: str, pub main: bool }
+
+pub struct TreesState {
+    /// The project that the list is of, and the folder that it was opened in.
+    pub project: str = ""
+    pub here: str = ""
+    pub list: Vec<TreeRow> = []
+    /// Whether an answer is on its way, why there is no list, and whether git was asked for others yet.
+    pub loading: bool = false
+    pub fault: str = ""
+    pub looked: bool = false
+    /// The one that a second press removes, and the one that is being removed.
+    pub doomed: str = ""
+    pub removing: str = ""
+    /// Said below the prompt while a new one is made.
+    pub making: str = ""
+    /// A name to offer.
+    pub idea: str = ""
+}
+
+fn TreesState.waits(t: TreesState) -> bool { t.loading && t.list.is_empty() || !t.removing.is_empty() }
+
+fn App.trees_opened(mut a: App) {
+    let here = a.work_dir()
+    if a.past.trees.here != here { a.past.trees = TreesState { here: here.clone() } }
+    a.past.trees.doomed = ""
+    a.past.trees.looked = false
+    a.past.trees.loading = true
+    if !a.past.trees.project.is_empty() { a.load_trees() } else if a.own.is_some() {
+        // Here any folder of it stands for the project.
+        a.past.trees.project = here.clone()
+        a.load_trees()
+    } else {
+        a.ask_part(.Past, .Get, "/api/location?${located(here)}", "", "location")
+    }
+}
+
+fn App.load_trees(mut a: App) {
+    a.past.trees.loading = true
+    a.ask_part(.Past, .Get, "/api/worktree?projectID=${encoded(a.past.trees.project)}", "", "trees", a.past.trees.project.clone())
+}
+
+fn App.refresh_trees(mut a: App) { a.ask_part(.Past, .Post, "/api/worktree/refresh", "{\"projectID\":${quote(a.past.trees.project)}}", "refreshed") }
+
+fn App.trees_look(a: App) -> ListLook {
+    let t = a.past.trees
+    let foot = if !t.fault.is_empty() { "Close and reopen Worktrees to try again." } else {
+        "${if a.chat.sid.is_empty() { "" } else { "move ${a.shown_keys("dialog.move_session.move")}   " }}new ${a.shown_keys("dialog.move_session.new")}   refresh ${a.shown_keys("dialog.move_session.refresh")}   delete ${a.shown_keys("dialog.move_session.delete")}"
+    }
+    ListLook {
+        title: "Worktrees", wide: 116, groups: true, ranked: false, current: a.tree_here(), foot,
+        empty: if !t.fault.is_empty() { "Could not load worktrees: ${t.fault}" } else if t.loading { "Loading worktrees…" } else if a.filter.is_empty() { "No worktrees available" } else { "No worktrees found" },
+    }
+}
+
+/// The worktree that the open folder is in.
+fn App.tree_here(a: App) -> str {
+    let best = ""
+    for r in a.past.trees.list { if (a.past.trees.here == r.dir || a.past.trees.here.starts_with("${r.dir}/")) && r.dir.len() > best.len() { best = r.dir.clone() } }
+    best
+}
+
+/// The one that is open first, then the main one, then the others.
+fn App.tree_items(a: App) -> Vec<Item> {
+    let t = a.past.trees
+    let here = a.tree_here()
+    let rows = [r.clone() for r in t.list if r.dir == here]
+    for r in t.list { if r.main && r.dir != here { rows.push(r.clone()) } }
+    for r in t.list { if !r.main && r.dir != here { rows.push(r.clone()) } }
+    [{
+        let short = short_path(r.dir, a.home)
+        let label = if r.dir == t.removing { "Deleting ${r.dir}" } else if r.dir == t.doomed { "Press ${a.shown_keys("dialog.move_session.delete")} again to confirm" } else { ui.tokens.fit_with(tidy(short), std.num.clamp(a.room, 20, 112) - 10, .Left, .Unicode) }
+        Item { key: r.dir.clone(), label, group: if r.dir == here { "Current" } else { "Other" }, search: "$short ${r.dir}", danger: r.dir == t.doomed || r.dir == t.removing }
+    } for r in rows]
+}
+
+fn App.make_tree(mut a: App, typed: str) {
+    let name = slug_of(typed)
+    a.past.trees.making = "Creating worktree"
+    a.ask_part(.Past, .Post, "/api/worktree", "{\"projectID\":${quote(a.past.trees.project)}${if name.is_empty() { "" } else { ",\"name\":${quote(name)}" }}}", "made")
+}
+
+/// The highlighted worktree.
+fn App.tree_at(a: App) -> Option<TreeRow> {
+    if a.at >= a.items.len() { return .None }
+    let key = a.items[a.at].key.clone()
+    for r in a.past.trees.list { if r.dir == key { return .Some(r.clone()) } }
+    .None
+}
+
+fn App.move_to_tree(mut a: App) -> tui.Action {
+    let .Some(r) = a.tree_at() else { return .Redraw }
+    a.menu = .None
+    a.ask_part(.Past, .Post, "/api/session/${a.chat.sid}/move", "{\"directory\":${quote(r.dir)}}", "moved", r.dir)
+    .Redraw
+}
+
+fn App.delete_tree(mut a: App) {
+    let .Some(r) = a.tree_at() else { return }
+    if r.main { return }
+    if a.past.trees.doomed != r.dir { a.past.trees.doomed = r.dir.clone(); a.refill(); return }
+    a.past.trees.removing = r.dir.clone()
+    a.delete_tree_now(false)
+}
+
+fn App.delete_tree_now(mut a: App, force: bool) {
+    let dir = a.past.trees.removing.clone()
+    a.past.trees.doomed = ""
+    if a.menu != .Worktrees { a.menu = .Worktrees; a.filter.clear() }
+    a.refill()
+    a.ask_part(.Past, .Delete, "/api/worktree", "{\"projectID\":${quote(a.past.trees.project)},\"directory\":${quote(dir)},\"force\":$force}", "removed", dir)
+}
+
+fn App.tree_replied(mut a: App, what: str, ok: bool, body: str, about: str) {
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    match what {
+        "location" => {
+            let id = if v.get_view("project") is .Some(p) { text_at(p, "id") } else { "" }
+            if id.is_empty() { a.past.trees.loading = false; a.menu = .None; a.tell(.Error, "Unable to determine current project"); return }
+            a.past.trees.project = id
+            a.load_trees()
+        },
+        "trees" => {
+            if about != a.past.trees.project { return }
+            a.past.trees.loading = false
+            // A list that is there stays when asking again fails.
+            a.past.trees.fault = if ok || !a.past.trees.list.is_empty() { "" } else { why_of(body) }
+            if ok { a.past.trees.list = [TreeRow { dir: text_at(v.at(i) ?? std.json.Value.Null, "directory"), main: text_at(v.at(i) ?? std.json.Value.Null, "strategy").is_empty() } for i in 0..(if v.is_array() { v.len() } else { 0 })] }
+            if a.menu == .Worktrees { a.refill() }
+            // OpenCode only knows of worktrees that somebody else made once it looked for them.
+            if ok && !a.past.trees.looked { a.past.trees.looked = true; if a.own.is_none() { a.refresh_trees() } }
+        },
+        "refreshed" => if ok { a.load_trees() } else { a.tell(.Error, why_of(body)) },
+        "made" => {
+            a.past.trees.making = ""
+            let dir = text_at(v, "directory")
+            if ok && !dir.is_empty() { a.go_to_folder(dir) } else { a.tell(.Error, why_of(body), title: "Creating workspace failed") }
+        },
+        "moved" => if ok { a.tell(.Success, "Session moved to ${about}") } else { a.tell(.Error, why_of(body)) },
+        "removed" => {
+            let forced = if v.get_view("data") is .Some(d) { d.get_view("forceRequired").is_some() } else { false }
+            if forced { a.ask_part(.Past, .Get, "/api/vcs/status?${located(about)}", "", "dirty", about); return }
+            a.past.trees.removing = ""
+            if !ok { a.tell(.Error, why_of(body), title: "Failed to delete worktree"); a.refill(); return }
+            let gone = a.tree_here() == about
+            a.past.trees.list.retain { r => r.dir != about }
+            if a.menu == .Worktrees { a.refill() }
+            if !gone { return }
+            // Not here, where there is nothing any more.
+            let left = a.past.trees.list.find_index({ r => r.main }) ?? return
+            a.menu = .None
+            let next = a.past.trees.list[left].dir.clone()
+            a.go_to_folder(next)
+        },
+        "dirty" => {
+            let names: Vec<str> = []
+            if v.get_view("data") is .Some(list) { for i in 0..(if list.is_array() { list.len() } else { 0 }) { if list.at_view(i) is .Some(f) { names.push("${match text_at(f, "status") { "added" => "A", "deleted" => "D", _ => "M" }} ${text_at(f, "file")}") } } }
+            a.past.sure = Sure { what: "delete worktree", about: about.clone(), title: "Delete worktree?", text: "This worktree has file changes. Do you want to delete it anyway?", names, key: "d", does: "delete" }
+            a.show(.Sure)
+        },
+        _ => {},
+    }
+}
+
+/// A name as a folder has it: small letters, digits, and dashes in between.
+pub fn slug_of(text: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(lower(text)) {
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { out.push(std.text.from_utf8_lossy([b])) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    if out.ends_with("-") { out[..out.len() - 1].clone() } else { out }
+}
+
+// OpenCode's words for names.
+priv const SLUG_FIRST: [str; 29] = ["brave", "calm", "clever", "cosmic", "crisp", "curious", "eager", "gentle", "glowing", "happy", "hidden", "jolly", "kind", "lucky", "mighty", "misty", "neon", "nimble", "playful", "proud", "quick", "quiet", "shiny", "silent", "stellar", "sunny", "swift", "tidy", "witty"]
+priv const SLUG_LAST: [str; 31] = ["cabin", "cactus", "canyon", "circuit", "comet", "eagle", "engine", "falcon", "forest", "garden", "harbor", "island", "knight", "lagoon", "meadow", "moon", "mountain", "nebula", "orchid", "otter", "panda", "pixel", "planet", "river", "rocket", "sailor", "squid", "star", "tiger", "wizard", "wolf"]
+
+/// A name such as `quiet-otter`, picked by a number that is another one each time.
+pub fn new_slug(seed: u64) -> str {
+    let n = seed / 1_000
+    "${SLUG_FIRST[n % 29]}-${SLUG_LAST[n / 29 % 31]}"
+}

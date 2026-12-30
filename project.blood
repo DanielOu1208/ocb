@@ -1,0 +1,166 @@
+namespace ocb
+
+// The settings of the project: what was read, what is wrong with it, and whether the project's own
+// may run programs and use keys. The question is asked once for each project, and /project changes
+// the answer. Only the engine in this program asks it.
+
+/// The settings, as the engine tells them.
+pub struct ProjectView {
+    pub place: str = ""
+    /// `off` when nobody wants to be asked, otherwise `nothing`, `open`, `yes` or `no`.
+    pub trust: str = ""
+    pub wants: Vec<str> = []
+    /// Which of these are not what was allowed before, and what a yes to all of them has to name.
+    pub news: Vec<str> = []
+    pub print: str = ""
+    pub files: Vec<str> = []
+    pub faults: Vec<str> = []
+    pub unused: Vec<str> = []
+    /// Which answer is highlighted: 0 is to leave them out.
+    pub at: u64 = 0
+    /// Rows scrolled down, and whether every row has been on the screen.
+    pub down: u64 = 0
+    pub seen: bool = false
+    /// Whether something was typed since it came up.
+    pub typing: bool = false
+}
+
+priv fn view_of(d: std.json.Value) -> ProjectView {
+    ProjectView {
+        place: text_at(d, "directory"), trust: text_at(d, "trust"), wants: texts_at(d, "wants"), news: texts_at(d, "news"), print: text_at(d, "print"), files: texts_at(d, "files"),
+        faults: texts_at(d, "faults"), unused: texts_at(d, "unused"),
+    }
+}
+
+fn App.project_opened(mut a: App) { a.ask(.Project, .Get, "/api/project/settings", "") }
+
+fn App.project_replied(mut a: App, ok: bool, body: str) {
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    if ok && v.get_view("data") is .Some(d) { a.project = view_of(d) }
+}
+
+fn App.project_event(mut a: App, kind: str, d: std.json.Value) {
+    a.project = view_of(d)
+    if kind != "project.settings.asked" { return }
+    // Something else may be open, or being typed. Then the note under the prompt has to do. The list of
+    // plugins is where code that changed is loaded again, and this is why it was not.
+    if (a.menu is .None | .Plugins) && a.input.is_empty() { a.menu = .Project }
+}
+
+fn App.project_note(a: App) -> Option<Note> {
+    if a.project.trust == "open" { return .Some(Note { text: if a.project.news.is_empty() { "/project settings left out" } else { "/project settings changed" }, ink: .Warn }) }
+    if a.project.trust != "" && !a.project.faults.is_empty() { .Some(Note { text: "/project settings have faults", ink: .Warn }) } else { .None }
+}
+
+fn App.on_project_key(mut a: App, code: u32, mods: u8) -> tui.Action {
+    let p = a.project
+    let asks = !p.wants.is_empty()
+    // Whoever types did not see the question come up, and has not answered it with the next Enter. What they
+    // type is in the prompt behind it.
+    if types(code, mods) {
+        if is_text_key(code, mods) { a.project.typing = true }
+        a.type_behind(tui.KeyEvent { code, mods, kind: 0 })
+        return .None
+    }
+    if code == terminal.KEY_ESCAPE { a.menu = .None; a.greet_later() }
+    else if code == terminal.KEY_UP { a.project.down -= std.num.min(1, p.down) }
+    else if code == terminal.KEY_DOWN { a.project.down += 1 }
+    else if asks && (code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT || code == terminal.KEY_TAB) { a.project.at = 1 - a.project.at }
+    else if code == terminal.KEY_ENTER {
+        if std.mem.replace(mut a.project.typing, false) { return .Redraw }
+        a.answer_project()
+    } else { return .None }
+    .Redraw
+}
+
+/// Someone without a provider is asked to connect one at the start, once this is out of the way.
+fn App.greet_later(mut a: App) { if a.own is .Some(o) { if !o.greeted { a.ask(.Links, .Get, "/api/integration", "") } } }
+
+/// A paste goes there too.
+fn App.project_paste(mut a: App, text: str, over: bool) {
+    a.project.typing = true
+    if over { a.tell(.Warning, "That paste is too large: ${size_of_paste(MAX_PASTE)} is the most"); return }
+    if a.input.insert(text) { a.follow_edit() }
+}
+
+fn App.answer_project(mut a: App) {
+    let p = a.project
+    let yes = p.at == 1
+    if yes && !p.seen { a.tell(.Warning, "Look at all of it first: ↓ shows the rest"); return }
+    a.menu = .None
+    // Nothing to answer, or the same answer again.
+    if p.wants.is_empty() || (yes && p.trust == "yes") || (!yes && p.trust == "no") { a.greet_later(); return }
+    a.ask(.Project, .Post, "/api/project/settings", if yes { "{\"allow\":true,\"print\":${quote(p.print)}}" } else { "{\"allow\":false}" })
+}
+
+priv fn put_wants(wants: Vec<str>, width: u64, mut out: Page) {
+    for w in wants { wrap(styled("• ${clean(engine.spelled_out(w).replace("\n", " ⏎ "))}", .Body), Frame { width, hang: 2 }, mut out) }
+}
+
+priv fn project_lines(p: ProjectView, idle: Vec<str>, width: u64) -> Page {
+    let out = Page.new()
+    let new = [w.clone() for w in p.wants if p.news.contains(w)]
+    let rest = [w.clone() for w in p.wants if !p.news.contains(w)]
+    if !new.is_empty() {
+        wrap(styled("The settings in this project have changed since you allowed them. New or changed:", .Base), Frame { width }, mut out)
+        put_wants(new, width, mut out)
+        if !rest.is_empty() { out.blank(PLAIN) }
+    }
+    if !rest.is_empty() {
+        wrap(styled(if !new.is_empty() { "As before:" } else if p.trust == "yes" { "You allowed the settings in this project to:" } else { "The settings in this project want to:" }, .Base), Frame { width }, mut out)
+        put_wants(rest, width, mut out)
+    }
+    if !p.wants.is_empty() {
+        out.blank(PLAIN)
+        wrap(styled("${if p.trust == "yes" { "" } else { "Allow this only when you know who wrote them. " }}You are asked again when they want anything else.", .Muted), Frame { width }, mut out)
+    } else if p.trust != "off" { wrap(styled("The settings in this project want nothing that needs your leave.", .Base), Frame { width }, mut out) }
+    else if p.files.is_empty() && p.faults.is_empty() { wrap(styled("There are no settings files.", .Base), Frame { width }, mut out) }
+    let unused = p.unused.clone()
+    unused.append_cloned(idle)
+    for (title, lines, ink) in [("Not in order", p.faults.clone(), Ink.Error), ("Read", p.files.clone(), .Muted), ("Not used by this program", unused, .Muted)] {
+        if lines.is_empty() { continue }
+        if out.len() > 0 { out.blank(PLAIN) }
+        wrap(styled(title, .Base), Frame { width }, mut out)
+        for l in lines { wrap(styled("• ${tidy(l)}", ink), Frame { width, hang: 2 }, mut out) }
+    }
+    out
+}
+
+fn App.draw_project(mut a: App, cols: u64, rows: u64, mut v: tui.View<Msg>) {
+    let wide = std.num.min(84, if cols > 4 { cols - 4 } else { cols })
+    let lines = project_lines(a.project, a.options.without_use(), if wide > 6 { wide - 6 } else { 1 })
+    let room = std.num.max(3, if rows > 12 { rows - 12 } else { 3 })
+    let shown = std.num.min(lines.len(), room)
+    a.project.down = std.num.min(a.project.down, lines.len() - shown)
+    if a.project.down + shown >= lines.len() { a.project.seen = true }
+    let from = a.project.down
+    let asks = !a.project.wants.is_empty()
+    v.overlay("project", tui.Overlay { width: cells(wide), background: a.colors.panel, padding: .xy(2, 1), backdrop_alpha: a.colors.veil() }) { mut v =>
+        v.row(tui.Box { width: .Fill }) { mut v =>
+            v.text("Project settings", .{ foreground: a.colors.ink(.Base), bold: true })
+            v.spacer(.Fill, .Hug)
+            v.text("esc", .{ foreground: a.colors.ink(.Muted) })
+        }
+        v.text(tidy(a.project.place), .{ foreground: a.colors.ink(.Muted) })
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        for i in from..from + shown {
+            let l = lines.line(i)
+            v.rich(.{ width: .Fill, height: .Fixed { cells: 1 }, background: a.colors.panel }) { mut v => draw_runs(a, l, l.indent, mut v) }
+        }
+        if shown < lines.len() { v.text("Rows ${from + 1} to ${from + shown} of ${lines.len()}. ↑↓ shows the rest", .{ foreground: a.colors.ink(.Warn) }) }
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 1 }) { mut v =>
+            if asks {
+                for i in 0u64..2 {
+                    let on = i == a.project.at
+                    v.row_keyed("project$i", tui.Box { background: if on { a.colors.picked } else { a.colors.raised }, padding: .x(1) }) { mut v =>
+                        v.text(if i == 0 { "Leave them out" } else { "Allow" }, .{ foreground: if on { a.colors.on_picked } else { a.colors.ink(.Muted) } })
+                    }
+                }
+                v.spacer(.Fill, .Hug)
+                draw_hint(a.colors, "⇆", "select  ", mut v)
+            } else { v.spacer(.Fill, .Hug) }
+            draw_hint(a.colors, "enter", if asks { "confirm" } else { "close" }, mut v)
+        }
+    }
+}

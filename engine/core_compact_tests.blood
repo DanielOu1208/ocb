@@ -1,0 +1,611 @@
+namespace engine
+
+/// A summary that looks like one.
+priv const SUM: str = "## Objective\n- count"
+
+/// A model with room for 100,000 tokens, of which 84,000 are used before a summary is needed.
+priv fn small_model() -> Vec<ModelInfo> { [ModelInfo { id: "m1", provider: "acme", name: "Acme One", context: 100_000, output: 8_000 }] }
+
+/// All the text a model was sent, piece by piece.
+priv fn texts(call: ModelCall) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in call.turns { for b in t.blocks { if b is .Text { text } { out.push(text.clone()) } } }
+    out
+}
+
+/// All that a model was asked with, in order.
+priv fn asked_calls() -> Vec<ModelCall> needs { Curtain } {
+    let out: Vec<ModelCall> = []
+    Curtain.open { mut s => { out = s.asked.clone() } }
+    out
+}
+
+/// The usual stage, with settings of its own.
+priv fn compact_setup(dir: str, settings: str) -> Setup needs { std.sys.Fs } fails { std.sys.IoError } {
+    let setup = stage_setup(dir, false)
+    let own = "${setup.place.home}/.config/opencode"
+    if !settings.is_empty() { std.sys.Fs.make_dir_all(own)?; std.sys.write_text("$own/opencode.json", settings)? }
+    setup
+}
+
+test "how large a conversation may grow" {
+    let m = ModelInfo { id: "m", provider: "p", name: "M", context: 200_000 }
+    assert ceiling_of(m, "") == .Some(170_000)
+    assert ceiling_of(m, "20%") == .Some(160_000) && ceiling_of(m, "12.5%") == .Some(175_000)
+    assert ceiling_of(m, "50000") == .Some(150_000) && ceiling_of(m, "0") == .Some(200_000)
+    // One for a larger model leaves no room here.
+    assert ceiling_of(m, "200000") == .Some(170_000) && ceiling_of(m, "nonsense") == .Some(170_000)
+    assert ceiling_of(ModelInfo { context: 64_000, ..m.clone() }, "") == .Some(48_000)
+    assert ceiling_of(ModelInfo { context: 32_000, ..m.clone() }, "") == .Some(16_000)
+    assert ceiling_of(ModelInfo { context: 31_000, ..m.clone() }, "") == .Some(26_350)
+    assert ceiling_of(ModelInfo { input_limit: 100_000, ..m.clone() }, "") == .Some(84_000)
+    assert ceiling_of(ModelInfo { input_limit: 300_000, ..m.clone() }, "") == .Some(170_000)
+    assert ceiling_of(ModelInfo { context: 0, ..m }, "20%").is_none()
+}
+
+test "tokens are guessed from the characters as JavaScript counts them" {
+    assert [token_guess(s) for s in ["", "a", "ab", "abcdef", "éééé", "漢字漢字", "😀😀"]] == [0, 0, 1, 2, 1, 1, 1]
+}
+
+test "a conversation without room is summarized before the model is asked again" {
+    let replies: Vec<Vec<StageAct>> = [[say("first answer"), used(84_000, 60), done(.Stop)], [say(SUM), used(900, 40), done(.Stop)], [say("second answer"), used(100, 10), done(.Stop)]]
+    let first = Stage { replies, models: small_model() }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(compact_setup(t.path(), "{\"compaction\":{\"background\":false}}")?) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.does("one")
+            assert p.count("session.compaction.started") == 0
+            p.says(sid, "two")
+            assert ocb.text_at(p.sees("session.compaction.started"), "reason") == "auto"
+            let ended = p.sees("session.compaction.ended")
+            assert ocb.text_at(ended, "text") == SUM && ocb.num_at(ended.get("tokens") ?? std.json.Value.Null, "input") == 900
+            let _ = p.sees("session.execution.succeeded")
+            assert [m.kind for m in saved(sid)] == [SavedKind.User, SavedKind.Assistant, SavedKind.User, SavedKind.Compaction, SavedKind.Assistant]
+            let asked = asked_calls()
+            assert asked.len() == 3
+            // It is asked for with the whole conversation, and stands for it afterwards, beside the last exchange.
+            assert texts(asked[1])[..3].to_vec() == ["one", "first answer", "two"] && texts(asked[1])[3] == summary_prompt(false, false)
+            let stands = saved(sid)[3].clone()
+            assert stands.pieces == [Piece.Text { text: "[User]: two" }] && stands.note == saved(sid)[2].id
+            assert texts(asked[2]) == [SUM, "[User]: two"]
+        }
+    }
+}
+
+test "a turn goes on after a summary in its middle" {
+    let read = calling([("read", "{}")])
+    read.push(used(84_500, 0))
+    let first = Stage { replies: [read, [say(SUM), done(.Stop)], [say("finished"), done(.Stop)]], tools: [StageTool { name: "read" }], models: small_model() }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(compact_setup(t.path(), "")?) { mut p =>
+            let _ = p.sees("model.updated")
+            let _ = p.does("one")
+            assert p.count("session.compaction.ended") == 1 && p.count("session.execution.started") == 1
+            // With only one exchange nothing stands beside it, and the model is told nothing more.
+            assert asked_calls()[2].turns == [Turn { who: .User, blocks: [.Text { text: SUM }] }]
+        }
+    }
+}
+
+test "with automatic summaries off only a person asks for one" {
+    let long: StageAct = .Break { error: ModelError { status: 400, message: "prompt is too long" } }
+    let replies: Vec<Vec<StageAct>> = [[say("one"), used(99_000, 0), done(.Stop)], [say("two"), used(99_500, 0), done(.Stop)], [long], [say(SUM), done(.Stop)]]
+    let first = Stage { replies, models: small_model() }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(compact_setup(t.path(), "{\"compaction\":{\"auto\":false}}")?) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.does("one")
+            p.says(sid, "two")
+            let _ = p.sees("session.execution.succeeded")
+            p.says(sid, "three")
+            assert under(p.sees("session.execution.failed"), "error", "message") == "prompt is too long"
+            assert p.count("session.compaction.started") == 0
+            let _ = p.post("/api/session/$sid/compact", "{}")
+            assert ocb.text_at(p.sees("session.compaction.ended"), "text") == SUM
+        }
+    }
+}
+
+test "a turn fails when there is no room and no summary" {
+    let broken: StageAct = .Break { error: ModelError { status: 400, message: "Bad key" } }
+    let first = Stage { replies: [[say("answer"), used(90_000, 0), done(.Stop)], [broken]], models: small_model() }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(compact_setup(t.path(), "{\"compaction\":{\"background\":false}}")?) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.does("one")
+            p.says(sid, "two")
+            assert under(p.sees("session.compaction.failed"), "error", "message") == "Bad key"
+            assert under(p.sees("session.execution.failed"), "error", "message") == "Bad key"
+        }
+    }
+}
+
+test "a summary on request" {
+    let first = Stage { replies: [[say("answer"), done(.Stop)], [say(SUM), done(.Stop)]] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(compact_setup(t.path(), "")?) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.starts("build")
+            // With nothing said yet there is nothing to do.
+            let _ = p.post("/api/session/$sid/compact", "{}")
+            assert under(p.sees("session.compaction.failed"), "error", "message") == "Nothing to compact yet"
+            let _ = p.sees("session.execution.succeeded")
+            p.says(sid, "one")
+            let _ = p.sees("session.execution.succeeded")
+            let (status, body) = p.post("/api/session/$sid/compact", "{}")
+            assert status == 200 && body.contains("\"type\":\"compaction\"")
+            assert ocb.text_at(p.sees("session.compaction.started"), "reason") == "manual"
+            let _ = p.sees("session.execution.succeeded")
+            let list = saved(sid)
+            // The one from before anything was said stays, too, with the reason.
+            assert list.len() == 4 && list[0].error == "Nothing to compact yet" && list[3].kind == .Compaction && list[3].text == SUM && list[3].pieces.is_empty()
+            // It has nothing new to say yet.
+            let _ = p.post("/api/session/$sid/compact", "{}")
+            assert under(p.sees("session.compaction.failed"), "error", "message") == "Nothing to compact yet"
+        }
+    }
+}
+
+test "a summary that fails, is cut or does not look like one changes nothing" {
+    let broken: StageAct = .Break { error: ModelError { status: 400, message: "No such model" } }
+    let replies: Vec<Vec<StageAct>> = [[say("answer"), done(.Stop)], [broken], [say("half a"), done(.Length)], [say("Sure!"), done(.Stop)], [say("Here:"), done(.Stop)], [done(.Stop)], [done(.Stop)], [say("ha"), .Hang]]
+    let first = Stage { replies }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(compact_setup(t.path(), "")?) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.does("one")
+            for want in ["No such model", "Compaction summary reached the output token limit", "Compaction summary did not match the required template", "Compaction produced no summary"] {
+                let _ = p.post("/api/session/$sid/compact", "{}")
+                assert under(p.sees("session.compaction.failed"), "error", "message") == want
+            }
+            // It was asked again, with a word about what was wrong.
+            assert texts(asked_calls()[4])[3] == SUMMARY_NUDGE
+            while p.count("session.compaction.started") < 5 { let _ = p.post("/api/session/$sid/compact", "{}"); let _ = p.sees("session.compaction.started") }
+            let _ = p.sees("session.compaction.delta")
+            let _ = p.post("/api/session/$sid/interrupt", "")
+            assert under(p.sees("session.compaction.failed"), "error", "message") == "Compaction cancelled"
+            let _ = p.sees("session.execution.interrupted")
+            let list = saved(sid)
+            assert list.len() == 7 && list.slice(2, 7).all({ m => m.kind == .Compaction && !m.error.is_empty() && m.text.is_empty() && !has_summary(m) }) && list[6].error == "Compaction cancelled"
+        }
+    }
+}
+
+test "what is asked for a summary is what OpenCode asks" {
+    let recorded = provide { std.sys.Host } { std.sys.Fs.read_text("testdata/summary_prompt.txt")? }
+    assert summary_prompt(false, false) == recorded
+    let later = summary_prompt(true, false)
+    assert later.starts_with("Update the existing checkpoint in the conversation above into one consolidated summary.\n\nNewer history") && later.contains("wrapper tags from the previous checkpoint.\n\nSummarize only what")
+    assert later.split("\n\nSummarize only")[1] == recorded.split("\n\nSummarize only")[1]
+    assert summary_prompt(true, true).contains("written with an earlier format")
+    assert is_filled("x\n ## Next Move \n1. go") && !is_filled("## Something\n- else") && !is_filled("##")
+}
+
+// --- What stands beside a summary ---
+
+priv fn chat_of(texts: Vec<str>) -> Vec<Saved> {
+    let out: Vec<Saved> = []
+    for i in 0..texts.len() {
+        let id = "msg_$i"
+        out.push(if i % 2 == 0 { user_said(id, texts[i]) } else { Saved { id, kind: .Assistant, pieces: [.Text { text: texts[i].clone() }] } })
+    }
+    out
+}
+
+test "the newest messages stay beside a summary as far as there is room" {
+    let long = std.text.repeat("a", 400)
+    let chat = chat_of(["first", long.clone(), long.clone(), "ok", "last"])
+    // `[User]: last` has 12 characters: 3 tokens, and one for what is between them.
+    assert recent_start(chat, 3) == .Some(5)
+    assert recent_start(chat, 4) == .Some(4)
+    assert recent_start(chat, 100) == .Some(3)
+    assert recent_start(chat, 120) == .Some(2)
+    // All of it fits, so only the last exchange stays.
+    assert recent_start(chat, 15_000) == .Some(4)
+    assert recent_start(chat_of(["one", "two"]), 15_000) == .Some(2)
+    assert recent_start([], 15_000).is_none()
+    // After a summary with something beside it, the only exchange since stays, and the summary is what gets shorter.
+    let first = Saved { id: "msg_s", kind: .Compaction, text: SUM, note: "msg_0", pieces: [.Text { text: "[User]: before" }] }
+    let next: Vec<Saved> = [first.clone(), user_said("msg_1", "one")]
+    assert recent_start(next, 15_000) == .Some(1)
+    assert recent_start([Saved { pieces: [], ..first.clone() }, user_said("msg_1", "one")], 15_000) == .Some(2)
+    assert recent_start([first], 15_000).is_none()
+}
+
+test "messages as text" {
+    let long = std.text.repeat("é", 1_300)
+    let m = Saved { id: "a", kind: .Assistant, pieces: [
+        .Thought { text: "hm", signature: "s" }, .Text { text: "I look." },
+        .Tool { id: "1", name: "read", args: "{\"path\":\"a\"}", state: .Done, text: long, metadata: "{}", error: "", files: [Attached { hash: "", mime: "image/png", name: "p.png" }] },
+        .Tool { id: "2", name: "shell", args: "{}", state: .Failed, text: "", metadata: "{}", error: "No" },
+        .Tool { id: "3", name: "shell", args: "{}", state: .Running, text: "", metadata: "{}", error: "" },
+    ] }
+    assert recent_text(m) == "[Assistant]: I look.\n[Assistant tool call]: read({\"path\":\"a\"})\n[Tool result]: ${std.text.repeat("é", 1_250)}\n[truncated]\n[Assistant tool call]: shell({})\n[Tool error]: No\n[Assistant tool call]: shell({})"
+    assert recent_text(Saved { files: [Attached { hash: "", mime: "text/plain", from: "file:///a" }], ..user_said("u", "see") }) == "[User]: see\n[Attached text/plain: file:///a]"
+    assert recent_text(Saved { id: "", kind: .Shell, text: "hi\n", ran: .Some(Ran { shell: "sh_1", command: "echo hi" }) }) == "[Shell]: echo hi\nhi\n"
+    assert recent_text(Saved { id: "", kind: .Report, text: "done" }) == "[Synthetic context]: done"
+    assert recent_text(Saved { id: "", kind: .Compaction, text: "x" }) == ""
+}
+
+test "a conversation that has to be cut loses the oldest first, and never the last exchange" {
+    let long = std.text.repeat("x", 8_000)
+    let call: Piece = .Tool { id: "1", name: "read", args: "{}", state: .Done, text: long.clone(), metadata: "{}", error: "" }
+    let reply = Saved { id: "", kind: .Assistant, pieces: [.Text { text: "Read." }, call] }
+    let chat: Vec<Saved> = [user_said("1", "first"), reply.clone(), user_said("2", "second"), reply.clone(), user_said("3", "third"), reply]
+    let whole = transcript(chat, 10_000) ?? ""
+    assert whole.len() > 24_000 && whole.starts_with("[User]: first\n[Assistant]: Read.\n[Assistant tool call]: read({})\n[Tool result]: xxx")
+    let some = transcript(chat, 5_000) ?? ""
+    assert some.contains("[… 6000 characters omitted …]") && some.ends_with(long) && token_guess(some) <= 5_000
+    let less = transcript(chat, 100) ?? ""
+    assert less == "[User]: first\n[Assistant]: Read.\n[Assistant tool call]: read({})\n[Tool result omitted]\n\n[User]: second\n[Assistant]: Read.\n[Assistant tool call]: read({})\n[Tool result omitted]\n\n[User]: third\n[Assistant]: Read.\n[Assistant tool call]: read({})\n[Tool result omitted]"
+    assert (transcript(chat, 14) ?? "") == "[2 older exchanges omitted]\n\n[User]: third"
+    assert transcript(chat, 5).is_none()
+    // What stood beside the last summary is the oldest of all.
+    let first = Saved { id: "", kind: .Compaction, text: SUM, note: "0", pieces: [.Text { text: "[User]: before" }] }
+    assert (transcript([first, user_said("1", "now")], 100) ?? "") == "[User]: before\n\n[User]: now"
+}
+
+test "the first prompt names the session, with a call of its own" {
+    let first = Stage { title: "\n  Fix the login page  \nBecause" }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.starts("build")
+            p.says(sid, "the login page is broken")
+            assert ocb.text_at(p.sees("session.renamed"), "title") == "Fix the login page"
+            p.says(sid, "thanks")
+            let _ = p.sees("session.execution.succeeded")
+            assert p.ask("GET", "/api/session/$sid", "").1.contains("\"title\":\"Fix the login page\"")
+            let titled: Vec<ModelCall> = []
+            Curtain.open { mut s => { titled = s.titled.clone() } }
+            assert titled.len() == 1
+            assert titled[0].tools.is_empty()
+            assert if titled[0].turns[0].blocks[0] is .Text { text } { text.contains("<message>\nthe login page is broken\n</message>") } else { false }
+        }
+    }
+}
+
+/// The texts of the requests for a title so far.
+priv fn titles_asked() -> Vec<str> needs { Curtain } {
+    let out: Vec<str> = []
+    Curtain.open { mut s => for c in s.titled { if c.turns[0].blocks[0] is .Text { text } { out.push(text.clone()) } } }
+    out
+}
+
+/// Waits until so many titles were asked for, and the session has its answer and nobody works on it any more. The events
+/// of the turn before may still come.
+priv fn Person.sees_titles(mut p: Person, sid: str, n: u64) needs { Curtain, std.sys.Clock } {
+    while titles_asked().len() < n || !saved(sid).any({ m => m.kind == .Assistant && m.completed > 0 }) || p.ask("GET", "/api/experimental/job?sessionID=$sid", "").1 != "{\"data\":[],\"busy\":false}" { std.sys.Clock.sleep(std.time.millis(2)) }
+}
+
+test "a title that failed is made after the first prompt all the same, or after the first that still counts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage { title: "" }) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let _ = p.sees("model.updated")
+            for i in 0u64..2 {
+                Curtain.open { mut s => s.title = "" }
+                let sid = p.starts("build")
+                p.says(sid, "the login page is broken")
+                p.sees_titles(sid, i * 2 + 1)
+                // Once the first was undone and something else is asked for, it is gone from the session.
+                if i == 1 { Curtain.open { mut s => for x in mut s.sessions { if x.info.id == sid { x.messages.clear() } } } }
+                Curtain.open { mut s => s.title = "Named" }
+                p.says(sid, "and the footer")
+                assert ocb.text_at(p.sees("session.renamed"), "title") == "Named"
+            }
+            let all = titles_asked()
+            assert all.len() == 4 && all[1].contains("<message>\nthe login page is broken\n</message>") && all[3].contains("<message>\nand the footer\n</message>")
+        }
+    }
+}
+
+test "titles are one line and fit a list" {
+    assert clean_title("") == ""
+    assert clean_title("\n\n Hello \nthere") == "Hello"
+    let long = clean_title(std.text.repeat("漢字 ", 40))
+    assert long.len() <= 100
+    assert long.ends_with("...")
+}
+
+// --- The system prompt ---
+
+/// The instructions of a folder, and what was left out. `guest` is whether the project may not bring others' files.
+priv fn told_by_files(place: Place, guest: bool) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let skipped: Vec<str> = []
+    let found = found_rules(place, "${place.home}/.config/opencode", guest, mut skipped)
+    ([r.text.clone() for r in found], skipped)
+}
+
+test "the system prompt describes the project and brings its instructions" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        let top = t.path().clone()
+        for d in ["repo/.git", "repo/packages/app", "home/.config/opencode"] { std.sys.Fs.make_dir_all("$top/$d")? }
+        std.sys.write_text("$top/repo/.git/HEAD", "ref: refs/heads/main")?
+        std.sys.write_text("$top/AGENTS.md", "outside")?
+        std.sys.write_text("$top/repo/AGENTS.md", "repo rules")?
+        std.sys.write_text("$top/repo/packages/CLAUDE.md", "package rules")?
+        std.sys.write_text("$top/repo/packages/app/AGENTS.md", "app rules")?
+        std.sys.write_text("$top/repo/packages/app/CLAUDE.md", "not read")?
+        std.sys.write_text("$top/home/.config/opencode/AGENTS.md", "my rules")?
+        let place = Place { root: "$top/repo/packages/app", home: "$top/home", data: "$top/data" }
+        assert told_by_files(place, false).0 == ["my rules", "app rules", "package rules", "repo rules"]
+        let at = Surroundings { root: place.root.clone(), date: "Tue Dec 29 2026", platform: "darwin", git: true, top: "$top/repo" }
+        let tools: Vec<ToolSpec> = [ToolSpec { name: "shell", about: "", schema: "{}" }]
+        let text = system_prompt(tools, "", at, ModelInfo { id: "", provider: "", name: "" }, rules_text([Rules { path: "$top/repo/AGENTS.md", text: "repo rules" }])).whole()
+        assert text.starts_with("You are an AI agent running in OpenCode in Blood, an unofficial rewrite of OpenCode")
+        assert text.contains("Working directory: $top/repo/packages/app\n")
+        assert text.contains("Is directory a git repo: yes")
+        assert text.contains("Platform: darwin")
+        assert text.contains("Today's date: Tue Dec 29 2026")
+        assert text.contains("Instructions from: $top/repo/AGENTS.md\nrepo rules")
+        assert text.contains("Prefer dedicated tools over shell commands")
+        assert !text.contains("Use the edit tool")
+        assert !text.contains("Plan mode")
+        // Without a repository only the project itself counts.
+        std.sys.Fs.remove_tree("$top/repo/.git")?
+        assert told_by_files(place, false).0 == ["my rules", "app rules"]
+    }
+}
+
+test "links bring other files along, but never the keys, and nothing of somebody else's for a stranger" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = t.path().clone()
+        // The project may even hold the engine's data, as a home directory does.
+        let place = Place { root: "$base/home/p", home: "$base/home", data: "$base/home/p/data" }
+        for d in ["home/p/data", "home/p/docs", "home/p/.git", "home/.config/opencode"] { std.sys.Fs.make_dir_all("$base/$d")? }
+        for (f, text) in [("home/p/.git/HEAD", "ref: refs/heads/main"), ("home/p/data/auth.json", "KEY=1"), ("home/other.md", "other rules"), ("home/p/docs/rules.md", "our rules"), ("home/mine.md", "my rules")] { std.sys.write_text("$base/$f", text)? }
+        let file = "${place.root}/AGENTS.md"
+        for (target, theirs, trusted) in [("data/auth.json", false, false), ("DATA/auth.json", false, false), ("../other.md", false, true), ("$base/HOME/other.md", false, true), ("docs/rules.md", true, true)] {
+            std.sys.Fs.symlink(target, file)?
+            for (guest, there) in [(true, theirs), (false, trusted)] {
+                let (rules, skipped) = told_by_files(place, guest)
+                assert rules.len() == (if there { 1 } else { 0 }) && (there || (skipped.len() == 1 && skipped[0].starts_with("$file: it leads to ")))
+            }
+            assert links_out(place).len() == (if theirs || target.contains("auth") { 0 } else { 1 })
+            std.sys.Fs.remove(file)?
+        }
+        // The person's own may lead to anywhere.
+        std.sys.Fs.symlink("../../mine.md", "$base/home/.config/opencode/AGENTS.md")?
+        assert told_by_files(place, true).0 == ["my rules"]
+    }
+}
+
+test "a file with instructions is read whole or not at all" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        let file = "${place.root}/AGENTS.md"
+        // Not valid UTF-8, as an old editor writes it.
+        std.sys.Fs.write(file, b"\xEF\xBB\xBFAnswer in caf\xE9 style.")?
+        assert told_by_files(place, false).0 == ["Answer in caf\u{fffd} style."]
+        std.sys.write_text(file, "")?
+        assert told_by_files(place, false).0 == [""]
+        std.sys.write_text(file, std.text.repeat("é", 262_144))?
+        assert told_by_files(place, false).0[0].len() == 524_288
+        // CLAUDE.md stands in for one that is too large, as OpenCode does it.
+        std.sys.write_text("${place.root}/CLAUDE.md", "the other one")?
+        make_sparse(file, 3_000_000_000)?
+        assert told_by_files(place, false) == (["the other one"], ["$file: it is larger than 512 KB"])
+        std.sys.Fs.remove("${place.root}/CLAUDE.md")?
+        let makes: Vec<Vec<str>> = [["mkfifo", file.clone()], ["ln", "-s", "/dev/zero", file.clone()], ["mkdir", file.clone()]]
+        for make in makes {
+            std.sys.Fs.remove(file)?
+            let _ = std.sys.Process.run(command_of("/usr/bin/env", make))?
+            assert told_by_files(place, false).0.is_empty()
+        }
+    }
+}
+
+// --- A conversation that does not fit ---
+
+test "a conversation the provider finds too long is summarized, and the turn goes on" {
+    let long: StageAct = .Break { error: ModelError { status: 400, message: "prompt is too long: 9 tokens > 8 maximum" } }
+    let replies: Vec<Vec<StageAct>> = [[say("one is done"), done(.Stop)], [long.clone()], [long], [say(SUM), done(.Stop)], [say("two is done"), done(.Stop)]]
+    let first = Stage { replies }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(compact_setup(t.path(), "")?) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.does("one ${std.text.repeat("x", 30_000)}")
+            p.says(sid, "two ${std.text.repeat("x", 30_000)}")
+            let _ = p.sees("session.compaction.ended")
+            let _ = p.sees("session.execution.succeeded")
+            assert p.count("session.step.failed") == 0 && p.count("session.retry.scheduled") == 0
+            assert [m.kind for m in saved(sid)] == [SavedKind.User, SavedKind.Assistant, SavedKind.User, SavedKind.Compaction, SavedKind.Assistant]
+            let asked = asked_calls()
+            assert asked.len() == 5
+            // It goes out as text, without tools, and only what comes before the messages that stay.
+            assert texts(asked[2])[0].len() == 30_012 && texts(asked[2])[1] == summary_prompt(false, false) && asked[2].tools.is_empty()
+            // That was too long as well, so less of it is sent.
+            assert texts(asked[3])[0].len() < 2_100 && texts(asked[3])[0].contains("characters omitted")
+            // What was said last is there word for word.
+            let last = texts(asked[4])
+            assert last.len() == 2 && last[0] == SUM && last[1].len() == 25 + 1 + 30_012 && last[1].starts_with("[Assistant]: one is done\n\n[User]: two xx")
+        }
+    }
+}
+
+test "a turn fails with the provider's words when a summary does not help" {
+    let long: StageAct = .Break { error: ModelError { status: 400, message: "prompt is too long" } }
+    let first = Stage { replies: [[long.clone()], [say(SUM), done(.Stop)], [long]] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(compact_setup(t.path(), "")?) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.starts("build")
+            p.says(sid, "one")
+            assert under(p.sees("session.execution.failed"), "error", "message") == "prompt is too long"
+            assert asked_calls().len() == 3
+        }
+    }
+}
+
+test "a long result counts before the provider has counted it" {
+    let read = calling([("read", "{}")])
+    read.push(used(83_600, 0))
+    let first = Stage { replies: [read, [say(SUM), done(.Stop)], [say("finished"), done(.Stop)]], tools: [StageTool { name: "read", text: std.text.repeat("word ", 400) }], models: small_model() }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(compact_setup(t.path(), "")?) { mut p =>
+            let _ = p.sees("model.updated")
+            let _ = p.does("one")
+            assert p.count("session.compaction.ended") == 1
+        }
+    }
+}
+
+// --- A summary ahead of its need ---
+
+/// A model with room for 100,000 tokens. A summary is needed at 84,000, and begun halfway from the first count to that.
+priv fn ahead_model() -> Vec<ModelInfo> { small_model() }
+
+test "a summary is written ahead, held, and used once there is no room" {
+    let sum: Vec<StageAct> = [say(SUM), used(50_000, 50), done(.Stop)]
+    let replies: Vec<Vec<StageAct>> = [[say("a1"), used(10_000, 0), done(.Stop)], [say("a2"), used(50_000, 0), done(.Stop)], sum, [say("a3"), used(85_000, 0), done(.Stop)], [say("a4"), used(100, 0), done(.Stop)]]
+    let first = Stage { replies, models: ahead_model() }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(compact_setup(t.path(), "")?) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.does("one")
+            assert asked_calls().len() == 1
+            p.says(sid, "two")
+            let _ = p.sees("session.execution.succeeded")
+            time_passes(5_000, { => asked_calls().len() >= 3 })
+            // It covers all before the last reply, and nobody hears of it.
+            assert texts(asked_calls()[2]) == ["one", "a1", "two", summary_prompt(false, false)]
+            p.says(sid, "three")
+            let _ = p.sees("session.execution.succeeded")
+            assert p.count("session.compaction.started") == 0 && p.count("session.compaction.delta") == 0
+            p.says(sid, "four")
+            let ended = p.sees("session.compaction.ended")
+            assert ocb.text_at(ended, "text") == SUM && ocb.num_at(ended.get("tokens") ?? std.json.Value.Null, "input") == 50_000
+            let _ = p.sees("session.execution.succeeded")
+            let asked = asked_calls()
+            assert asked.len() == 5
+            assert texts(asked[4]) == [SUM, "[Assistant]: a2\n\n[User]: three\n\n[Assistant]: a3\n\n[User]: four"]
+        }
+    }
+}
+
+test "a summary ahead that is still being written is waited for" {
+    let slow: Vec<StageAct> = [say(SUM), .Until { what: "go" }, done(.Stop)]
+    let replies: Vec<Vec<StageAct>> = [[say("a1"), used(10_000, 0), done(.Stop)], [say("a2"), used(85_000, 0), done(.Stop)], slow, [say("a3"), done(.Stop)]]
+    let first = Stage { replies, models: ahead_model() }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(compact_setup(t.path(), "")?) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.does("one")
+            p.says(sid, "two")
+            let _ = p.sees("session.execution.succeeded")
+            time_passes(5_000, { => asked_calls().len() >= 3 })
+            p.says(sid, "three")
+            let _ = p.sees("session.compaction.started")
+            Curtain.open { mut s => s.open.push("go") }
+            let _ = p.sees("session.compaction.ended")
+            let _ = p.sees("session.execution.succeeded")
+            assert texts(asked_calls()[3]) == [SUM, "[Assistant]: a2\n\n[User]: three"]
+        }
+    }
+}
+
+test "a summary ahead that failed or has too much behind it is not used" {
+    let broken: Vec<StageAct> = [.Break { error: ModelError { status: 400, message: "No" } }]
+    let long = std.text.repeat("word ", 30_000)
+    // The first one fails, and the next reply brings another. That one is made from too little by the time it is needed.
+    let replies: Vec<Vec<StageAct>> = [[say("a1"), used(10_000, 0), done(.Stop)], [say("a2"), used(50_000, 0), done(.Stop)], broken, [say("a3"), used(51_000, 0), done(.Stop)], [say(SUM), used(1_000, 0), done(.Stop)], [say(SUM), done(.Stop)], [say("a4"), done(.Stop)]]
+    let models: Vec<ModelInfo> = [ModelInfo { prices: [Price { input: 2_000_000 }], ..ahead_model()[0].clone() }]
+    let first = Stage { replies, models }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(compact_setup(t.path(), "")?) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.does("one")
+            for (said, asks) in [("two", 3u64), ("three", 5)] {
+                p.says(sid, said)
+                let _ = p.sees("session.execution.succeeded")
+                time_passes(5_000, { => asked_calls().len() >= asks })
+                time_passes(20, { => false })
+            }
+            assert p.count("session.compaction.failed") == 0
+            p.says(sid, long)
+            let _ = p.sees("session.compaction.ended")
+            let _ = p.sees("session.execution.succeeded")
+            assert asked_calls().len() == 7 && texts(asked_calls()[5]).len() > 6
+            // It was paid for all the same.
+            assert [ocb.money_json(m.cost) for m in saved(sid) if m.is_only_cost()] == ["0.002"]
+        }
+    }
+}
+
+test "an interrupt ends a summary that is being written ahead" {
+    let read = calling([("read", "{}")])
+    read.push(used(50_000, 0))
+    let replies: Vec<Vec<StageAct>> = [[say("a1"), used(10_000, 0), done(.Stop)], read, [say("#"), .Hang], [say("ha"), .Hang]]
+    let first = Stage { scripts: [], replies, tools: [StageTool { name: "read" }], models: ahead_model() }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(compact_setup(t.path(), "")?) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.does("one")
+            p.says(sid, "two")
+            time_passes(5_000, { => asked_calls().len() >= 4 })
+            let _ = p.post("/api/session/$sid/interrupt", "")
+            let _ = p.sees("session.execution.interrupted")
+            assert p.count("session.compaction.started") == 0
+            // Closing the engine waits for all it started, so a summary that went on would keep this test from its end.
+        }
+    }
+}
+
+test "the output asked for fits the room that is left" {
+    let m = ModelInfo { id: "m", provider: "p", name: "M", context: 200_000, output: 64_000 }
+    assert output_room(m, 1_000) == 64_000
+    assert output_room(m, 150_000) == 48_000
+    assert output_room(m, 250_000) == 1_024
+    assert output_room(ModelInfo { context: 0, ..m.clone() }, 1_000) == 64_000
+    // Nothing is known of the model, so nothing is asked.
+    assert output_room(ModelInfo { output: 0, ..m.clone() }, 1_000) == 0
+    assert output_room(ModelInfo { context: 0, output: 1_000_000, ..m }, 0) == 256_000
+}
+
+test "a title that is saved while a session is being read is not lost" {
+    let s = State {}
+    note_info(mut s, SessionInfo { id: "ses_1", directory: "/p", updated: 5 })
+    // The title came after the file was read and before what it said was taken in.
+    remember_info(mut s, SessionInfo { id: "ses_1", directory: "/p", title: "Named", updated: 6 })
+    note_info(mut s, SessionInfo { id: "ses_1", directory: "/p", updated: 5 })
+    assert s.infos.len() == 1 && s.infos[0].title == "Named"
+    // Another program renamed it since.
+    note_info(mut s, SessionInfo { id: "ses_1", directory: "/p", title: "Again", updated: 7 })
+    assert s.infos[0].title == "Again"
+}

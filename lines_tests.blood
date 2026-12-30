@@ -1,0 +1,66 @@
+namespace ocb
+
+test "wrap keeps styles on both sides of a break" {
+    let s = Styled {}
+    s.push("hello ", Pen {})
+    s.push("brave new", Pen { ink: .Code })
+    s.push(" world", Pen {})
+    let out = Page.new()
+    wrap(s, Frame { width: 12, indent: 0 }, mut out)
+    assert out.len() == 2
+    assert out.line(0).text == "hello brave"
+    assert out.line(0).runs[1].ink == .Code
+    assert out.line(1).text == "new world"
+    assert out.line(1).runs[0].ink == .Code
+    assert out.line(1).runs[1].ink == .Body
+}
+
+test "each newline starts a row, and list rows hang" {
+    let out = Page.new()
+    wrap(styled("- one two three\nfour", .Body), Frame { width: 10, indent: 2, hang: 2 }, mut out)
+    assert out.line(0).indent == 2
+    assert out.line(1).indent == 4
+    assert out.line(out.len() - 1).text == "four"
+}
+
+test "wrapping never splits a wide character" (seed: u64, mut random: std.Tape) {
+    let s = ""
+    for i in 0..random.pick(40) {
+        s.push(match random.pick(4) { 0 => "a", 1 => " ", 2 => "漢", _ => "é" })
+    }
+    let w = random.pick(12) + 2
+    let out = Page.new()
+    wrap(styled(s, .Body), Frame { width: w }, mut out)
+    for i in 0..out.len() { assert width_of(out.line(i).text) <= w }
+}
+
+test "cutting a page forgets the groups that went" {
+    let p = Page.new()
+    for i in 0u64..6 {
+        let at = p.len()
+        wrap(styled("one\ntwo", .Body), Frame { width: 9 }, mut p)
+        if i % 2 == 1 { p.toggle_from(at, "g$i") }
+    }
+    assert p.keys.len() == 3
+    // Row 6 is the first of the second group, row 7 its last.
+    p.truncate(7)
+    assert p.keys.len() == 2
+    assert p.line(6).toggles == "g3"
+    p.truncate(6)
+    assert p.keys.len() == 1
+    wrap(styled("new", .Body), Frame { width: 9 }, mut p)
+    p.toggle_from(6, "g9")
+    assert p.line(6).toggles == "g9"
+    assert p.line(3).toggles == "g1"
+    p.clear()
+    assert p.keys.is_empty()
+}
+
+test "a page that was big lets go of its memory" {
+    let p = Page.new()
+    p.after = true
+    wrap(styled(std.text.repeat("word ", 400_000), .Base), Frame { width: 80 }, mut p)
+    assert p.len() > 20_000
+    p.truncate(0)
+    assert p.len() == 0 && p.text.cap() == 0 && p.after
+}

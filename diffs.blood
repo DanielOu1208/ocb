@@ -1,0 +1,221 @@
+namespace ocb
+
+// A change to a file as rows: numbers, signs and coloured code, in one column or with both sides next to each other.
+
+priv fn extension(path: str) -> str {
+    let at = path.rfind(".") ?? return ""
+    path[at + 1..path.len()].clone()
+}
+
+priv fn pad_left(n: u64, cols: u64) -> str {
+    let digits = "$n"
+    if digits.len() >= cols { return digits }
+    "${std.text.repeat(" ", cols - digits.len())}$digits"
+}
+
+/// Reads the number after `sign` in a hunk header such as `@@ -12,3 +14,5 @@`.
+priv fn hunk_start(header: str, sign: str) -> u64 {
+    let at = header.find(sign) ?? return 1
+    let n: u64 = 0
+    for i in at + 1..header.len() {
+        let b = header.byte(i)
+        if b < '0' || b > '9' { break }
+        n = n * 10 + (b - '0').to_u64()
+        if n > 100_000_000 { break }
+    }
+    n
+}
+
+/// A line of a change: `+`, `-` or a blank, its number in the old and in the new file, and its text. A header
+/// between two pieces has the sign `@`, and what is no part of a change has `?`.
+priv struct DiffLine { sign: u8, old: u64 = 0, new: u64 = 0, text: str }
+
+priv fn changes_in(patch: str) -> Vec<DiffLine> {
+    let out: Vec<DiffLine> = []
+    let (old, new): (u64, u64) = (1, 1)
+    let inside = false
+    // A request shows this too, so nothing may be left out but the carriage returns of a Windows file.
+    let text = clean(engine.spelled_out(patch.replace("\r\n", "\n"), false))
+    for line in text.split("\n") {
+        if line.starts_with("@@") {
+            old = hunk_start(line, "-")
+            new = hunk_start(line, "+")
+            if inside { out.push(DiffLine { sign: '@', text: line.clone() }) }
+            inside = true
+            continue
+        }
+        if !inside || line.is_empty() || line.starts_with("\\") { continue }
+        let sign = line.byte(0)
+        // Such as a note that the rest was cut.
+        if sign != '+' && sign != '-' && sign != ' ' { out.push(DiffLine { sign: '?', text: line.clone() }); continue }
+        out.push(DiffLine { sign, old, new, text: line[1..line.len()].clone() })
+        if sign != '+' { old += 1 }
+        if sign != '-' { new += 1 }
+    }
+    out
+}
+
+/// How a change is laid out: how wide, after how many columns, and whether both sides stand next to each other.
+@derive(Copy)
+pub struct DiffLook {
+    pub width: u64
+    pub indent: u64 = 0
+    pub split: bool = false
+    /// Whether long lines go on in the next row. Otherwise they are cut.
+    pub wrap: bool = true
+    pub ground: Ground = .Panel
+    pub edge: Edge = .None
+}
+
+/// The part `from..to` of a text, with a shade behind it.
+priv fn piece_of(s: Styled, from: u64, to: u64, shade: Shade, mut out: Styled) {
+    for r in s.runs {
+        let (a, b) = (std.num.max(r.start, from), std.num.min(r.end, to))
+        if a < b { out.push(s.text[a..b], Pen { shade, ..r.pen() }) }
+    }
+}
+
+/// Where the rows of a line of code start and end in it.
+priv fn cuts(s: Styled, room: u64, wrap: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let pos: u64 = 0
+    while true {
+        let b = ui.tokens.wrap_break_with(s.text, pos, s.text.len(), std.num.max(room, 1), .Unicode)
+        out.push((pos, b.end))
+        let next = if b.next > pos { b.next } else { s.text.len() }
+        if !wrap || next >= s.text.len() { break }
+        pos = next
+    }
+    out
+}
+
+/// One side of a row: a number, a sign and code, filled up to `wide` columns.
+priv struct Half { number: str, sign: str, ink: Ink, shade: Shade, code: Styled, cuts: Vec<(u64, u64)> }
+
+priv fn Half.put(h: Half, row: u64, digits: u64, wide: u64, mut out: Styled) {
+    let blank = std.text.repeat(" ", digits)
+    let shade = h.shade
+    out.push(" ${if row == 0 { h.number } else { blank }} ", Pen { ink: .Muted, drawn: true, shade })
+    out.push("${if row == 0 { h.sign } else { " " }} ", Pen { ink: h.ink, drawn: true, shade })
+    let used = digits + 4
+    if row < h.cuts.len() {
+        let (from, to) = h.cuts[row]
+        piece_of(h.code, from, to, shade, mut out)
+        used += width_of(h.code.text[from..to])
+    }
+    if used < wide { out.push(std.text.repeat(" ", wide - used), Pen { drawn: true, shade }) }
+}
+
+/// Draws a change with numbers and signs, `look.width` columns wide.
+pub fn put_diff(change: Patch, look: DiffLook, mut out: Page) {
+    let lines = changes_in(change.patch)
+    let most: u64 = 1
+    for l in lines { most = std.num.max(most, std.num.max(l.old, l.new)) }
+    let digits = "$most".len()
+    let inner = if look.width > look.indent { look.width - look.indent } else { 1 }
+    let f = Frame { width: look.width, indent: look.indent, ground: look.ground, edge: look.edge }
+    let side = if look.split { inner / 2 } else { inner }
+    let room = if side > digits + 4 { side - digits - 4 } else { 1 }
+    // The two sides are different texts, so each has colours of its own.
+    let (before, after) = (syntax.start(extension(change.file)), syntax.start(extension(change.file)))
+    let i: u64 = 0
+    while i < lines.len() {
+        let l = lines[i]
+        if l.sign == '@' || l.sign == '?' {
+            out.push_row(styled(fit(" ${l.text}", inner), .Muted), f)
+            i += 1
+            continue
+        }
+        if !look.split || l.sign == ' ' {
+            let code = Styled {}
+            if l.sign == '-' { push_code(mut before, l.text, mut code) } else {
+                // Nearly always both sides read a line that is in both in the same way.
+                let alike = l.sign == ' ' && before == after
+                push_code(mut after, l.text, mut code)
+                if alike { before = after } else if l.sign == ' ' { let unused = Styled {}; push_code(mut before, l.text, mut unused) }
+            }
+            let left = half_of(l, code, if l.sign == '-' || look.split { l.old } else { l.new }, digits, room, look.wrap)
+            for row in 0..left.cuts.len() {
+                let s = Styled {}
+                left.put(row, digits, side, mut s)
+                if look.split { left.number = pad_left(l.new, digits); left.put(row, digits, inner - side, mut s); left.number = pad_left(l.old, digits) }
+                out.push_row(s, f)
+                if row > 0 { out.go_on(left.cuts[row].0 - left.cuts[row - 1].1) }
+            }
+            i += 1
+            continue
+        }
+        // What was taken away stands beside what came in its place.
+        let first = i
+        while i < lines.len() && lines[i].sign == '-' { i += 1 }
+        let middle = i
+        while i < lines.len() && lines[i].sign == '+' { i += 1 }
+        for k in 0..std.num.max(middle - first, i - middle) {
+            let gone = if first + k < middle { let s = Styled {}; push_code(mut before, lines[first + k].text, mut s); half_of(lines[first + k], s, lines[first + k].old, digits, room, look.wrap) } else { no_half() }
+            let came = if middle + k < i { let s = Styled {}; push_code(mut after, lines[middle + k].text, mut s); half_of(lines[middle + k], s, lines[middle + k].new, digits, room, look.wrap) } else { no_half() }
+            for row in 0..std.num.max(gone.cuts.len(), came.cuts.len()) {
+                let s = Styled {}
+                gone.put(row, digits, side, mut s)
+                came.put(row, digits, inner - side, mut s)
+                out.push_row(s, f)
+                if row > 0 { out.go_on(0) }
+            }
+        }
+    }
+}
+
+priv fn half_of(l: DiffLine, move code: Styled, number: u64, digits: u64, room: u64, wrap: bool) -> Half {
+    let (ink, shade): (Ink, Shade) = match l.sign { '+' => (.Added, .Added), '-' => (.Removed, .Removed), _ => (.Muted, .Row) }
+    let at = cuts(code, room, wrap)
+    Half { number: pad_left(number, digits), sign: std.text.from_scalar(l.sign.to_u32()), ink, shade, code, cuts: at }
+}
+
+/// The side that has no line there.
+priv fn no_half() -> Half { Half { number: "", sign: " ", ink: .Muted, shade: .Row, code: Styled {}, cuts: [] } }
+
+/// What a file says after a change that made all of it, with the number of each line.
+pub fn put_written(change: Patch, f: Frame, mut out: Page) {
+    let lexer = syntax.start(extension(change.file))
+    let lines = changes_in(change.patch)
+    let most: u64 = 1
+    for l in lines { most = std.num.max(most, l.new) }
+    // An editor shows an empty line after the last line break.
+    let ended = !change.patch.contains("\\ No newline")
+    let digits = std.num.max("$most".len(), 2)
+    let last: u64 = 0
+    for l in lines {
+        if l.sign == '-' { continue }
+        if l.sign == '@' || l.sign == '?' { out.push_row(styled(fit(" ${l.text}", if f.width > f.indent { f.width - f.indent } else { 1 }), .Muted), f); continue }
+        let s = Styled {}
+        s.push("${pad_left(l.new, digits)} ", Pen { ink: .Muted, drawn: true })
+        push_code(mut lexer, l.text, mut s)
+        wrap(s, Frame { hang: digits + 1, ..f }, mut out)
+        last = l.new
+    }
+    if ended && last > 0 && last == most { let s = Styled {}; s.push(pad_left(last + 1, digits), Pen { ink: .Muted, drawn: true }); wrap(s, f, mut out) }
+}
+
+// --- In a permission request ---
+
+pub fn put_patch(change: Patch, verb: str, width: u64, indent: u64, mut out: Page) {
+    let s = Styled {}
+    s.push("← $verb ${plainly(change.file)} ", Pen { ink: .Muted })
+    s.push(" +${change.added}", Pen { ink: .Added })
+    s.push(" -${change.removed}", Pen { ink: .Removed })
+    wrap(s, Frame { width, indent }, mut out)
+    diff_lines(change, width, indent, mut out)
+}
+
+pub fn diff_lines(change: Patch, width: u64, indent: u64, mut out: Page) {
+    let lexer = syntax.start(extension(change.file))
+    for l in changes_in(change.patch) {
+        if l.sign == '@' { wrap(styled("     ⋯", .Muted), Frame { width, indent }, mut out); continue }
+        if l.sign == '?' { wrap(styled("     ${l.text}", .Muted), Frame { width, indent, hang: 7 }, mut out); continue }
+        let (surface, ink): (Ground, Ink) = match l.sign { '+' => (.Added, .Added), '-' => (.Removed, .Removed), _ => (.Panel, .Muted) }
+        let s = Styled {}
+        s.push("${pad_left(if l.sign == '-' { l.old } else { l.new }, 4)} ", Pen { ink: .Muted, drawn: true })
+        s.push(if l.sign == '+' { "+ " } else if l.sign == '-' { "- " } else { "  " }, Pen { ink, drawn: true })
+        push_code(mut lexer, l.text, mut s)
+        wrap(s, Frame { width, indent, hang: 7, ground: surface }, mut out)
+    }
+}

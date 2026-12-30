@@ -1,0 +1,189 @@
+namespace ocb
+
+// The sidebar: the session's title, how full its context is and what it cost, the MCP servers, the list of things to
+// do, and at the bottom the folder with its branch. It is made from what the chat has, each time it is drawn.
+
+/// How much darker the conversation gets behind it, of 255.
+priv const SHADE: u8 = 70
+
+/// Columns for text in it, without the space at both sides and the one a longer list needs.
+priv const SIDE_TEXT: u64 = SIDE_COLS - 5
+
+/// What a click on a heading of the sidebar folds, and what one on a server opens.
+priv const FOLD_MCP: str = "side:mcp"
+priv const FOLD_TODO: str = "side:todo"
+fn server_key(name: str) -> str { "server:$name" }
+
+/// A number with commas, such as 24,900.
+fn with_commas(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// How much of what was sent came from the cache, as OpenCode says it: whole numbers, and near the end tenths.
+fn cached_share(read: u64, sent: u64) -> str {
+    if read < sent && read * 100 >= sent * 99 { let t = read * 1000 / sent; return if t % 10 == 0 { "${t / 10}%" } else { "${t / 10}.${t % 10}%" } }
+    "${(read * 100 + sent / 2) / sent}%"
+}
+
+/// The same in the sidebar.
+fn cached_words(read: u64, sent: u64) -> str { if sent == 0 { "" } else if read == 0 { "cold start · 0% cached" } else { "${cached_share(read, sent)} cached" } }
+
+/// The list of the newest call of `todowrite` that ended well, before what was taken back.
+fn App.todos_now(a: App) -> Vec<Todo> {
+    let i = a.chat.shown_to()
+    while i > 0 {
+        i -= 1
+        let k = a.chat.messages[i].parts.len()
+        while k > 0 {
+            k -= 1
+            let p = a.chat.messages[i].parts[k]
+            if p.tool == "todowrite" && p.status == .Done { return p.todos.clone() }
+        }
+    }
+    []
+}
+
+priv fn side_frame() -> Frame { Frame { width: SIDE_TEXT, ground: .Panel } }
+
+priv fn heading(name: str, more: str) -> Styled {
+    let s = Styled {}
+    s.push(name, Pen { ink: .Base, bold: true })
+    s.push(more, Pen { ink: .Muted })
+    s
+}
+
+/// Everything between the title and the folder, with a blank row between the parts.
+fn App.side_rows(a: App) -> Page {
+    let (out, f) = (Page.new(), side_frame())
+    let spent = a.chat.cost
+    let kids = a.kids_cost()
+    if a.chat.context > 0 || spent + kids > 0 {
+        wrap(heading("Context", ""), f, mut out)
+        if a.chat.context > 0 {
+            wrap(styled("${with_commas(a.chat.context)} tokens", .Muted), f, mut out)
+            for m in a.models { if m.id == a.chat.model && m.provider == a.chat.provider && m.limit > 0 { wrap(styled("${(a.chat.context * 100 + m.limit / 2) / m.limit}% used", .Muted), f, mut out); break } }
+            // Whoever never used a cache does not hear that it is cold.
+            if a.chat.prompted > 0 && (a.chat.cached > 0 || a.read.cached) { wrap(styled(cached_words(a.chat.cached, a.chat.prompted), .Muted), f, mut out) }
+        }
+        if spent + kids > 0 { wrap(styled("${dollars(spent + kids)} spent", .Muted), f, mut out) }
+        if kids > 0 { wrap(styled("${dollars(kids)} subagents", .Muted), f, mut out) }
+    }
+    if !a.servers.list.is_empty() { a.side_servers(f, mut out) }
+    let todos = a.todos_now()
+    if !todos.is_empty() {
+        if out.len() > 0 { out.blank(f) }
+        let (many, shut) = (todos.len() > 2, todos.len() > 2 && a.read.todo_shut)
+        let left: u64 = 0
+        for t in todos { if t.status == "pending" || t.status == "in_progress" { left += 1 } }
+        let at = out.len()
+        wrap(heading("${if many { if shut { "▶ " } else { "▼ " } } else { "" }}Todo", if shut { " ($left remaining)" } else { "" }), f, mut out)
+        if many { out.toggle_from(at, FOLD_TODO) }
+        if !shut { for t in todos { put_todo(t, f, mut out) } }
+    }
+    out
+}
+
+priv fn App.side_servers(a: App, f: Frame, mut out: Page) {
+    if out.len() > 0 { out.blank(f) }
+    let list = a.servers.list
+    let (many, shut) = (list.len() > 2, list.len() > 2 && a.read.mcp_shut)
+    let (on, bad): (u64, u64) = (0, 0)
+    for s in list { if s.status == "connected" { on += 1 }; if s.status == "failed" || s.status == "needs_auth" { bad += 1 } }
+    let at = out.len()
+    let errors = if bad == 0 { "" } else { ", $bad error${if bad > 1 { "s" } else { "" }}" }
+    wrap(heading("${if many { if shut { "▶ " } else { "▼ " } } else { "" }}MCP", if shut { " ($on active$errors)" } else { "" }), f, mut out)
+    if many { out.toggle_from(at, FOLD_MCP) }
+    if shut { return }
+    for s in list {
+        let (ink, words): (Ink, str) = match s.status {
+            "connected" => (.Added, "Connected"),
+            "pending" => (.Muted, "Connecting"),
+            "failed" => (.Error, "Error"),
+            "disabled" => (.Muted, "Disabled"),
+            "needs_auth" => (.Warn, "Sign in"),
+            _ => (.Muted, tidy(s.status)),
+        }
+        let room = SIDE_TEXT - std.num.min(width_of(words) + 3, SIDE_TEXT)
+        let name = fit(tidy(s.name), room)
+        let r = Styled {}
+        r.push("• ", Pen { ink })
+        r.push(name, Pen { ink: .Base, bold: true })
+        r.push("${std.text.repeat(" ", room - width_of(name))} $words", Pen { ink: if s.status == "failed" { .Error } else { .Muted } })
+        let row = out.len()
+        out.push_row(r, f)
+        out.toggle_from(row, server_key(s.name))
+    }
+}
+
+/// The folder of the session, and the branch when it is known. The end of a long one is what tells folders apart.
+fn App.side_place(a: App) -> str {
+    ui.tokens.fit_with(a.place_shown(), SIDE_COLS - 4, .Left, .Unicode)
+}
+
+/// Draws the sidebar in its columns, `rows` high.
+fn App.draw_side_rows(mut a: App, x: u64, strip: u64, whole: u64, mut v: tui.View<Msg>) {
+    // Without tabs the title of the conversation is there, and the sidebar begins beside what is below it.
+    let above: u64 = if strip == 0 && a.tabs.rail.cols == 0 && whole > 20 { 1 } else { 0 }
+    let (y, rows) = (strip + above, whole - above)
+    if a.chat.cached > 0 { a.read.cached = true }
+    let p = a.colors
+    let title = Page.new()
+    wrap(styled(tidy(if a.chat.title.is_empty() { "New session" } else { a.chat.title }), .Base), side_frame(), mut title)
+    if title.len() > 3 { title.truncate(3) }
+    let body = a.side_rows()
+    // A blank row at both ends, one below the title and one above the folder.
+    let head = title.len() + 2
+    let room = if rows > head + 3 { rows - head - 3 } else { 0 }
+    a.read.side_up = std.num.min(a.read.side_up, body.len() - std.num.min(body.len(), room))
+    let from = a.read.side_up
+    a.read.side = SideBox { x, y: y + head, rows: std.num.min(room, body.len() - from), room, keys: [body.key_at(from + i) for i in 0..std.num.min(room, body.len() - from)] }
+    v.col(tui.Box { width: cells(SIDE_COLS), height: cells(whole), background: p.panel, padding: .{ top: (1 + above).to_u8(), bottom: 1, left: 2, right: 2 }, clip: true }) { mut v =>
+        for i in 0..title.len() { v.text(title.line(i).text, .{ foreground: p.ink(.Base), background: p.panel, bold: true, width: .Fill }) }
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        v.col(tui.Box { width: .Fill, height: cells(room) }) { mut v => for i in from..std.num.min(from + room, body.len()) { draw_line(a, body.line(i), SIDE_TEXT + 1, mut v) } }
+        if rows > head + 3 {
+            v.spacer(.Hug, .Fixed { cells: 1 })
+            v.text(a.side_place(), .{ foreground: p.ink(.Muted), background: p.panel, width: .Fill })
+        }
+    }
+}
+
+/// Where the parts of the sidebar are that can be clicked, for the frame on the screen.
+pub struct SideBox { pub x: u64 = 0, pub y: u64 = 0, pub rows: u64 = 0, pub room: u64 = 0, pub keys: Vec<str> = [] }
+
+/// Draws the sidebar in its `sp.side` columns.
+fn App.draw_side(mut a: App, sp: Space, mut v: tui.View<Msg>) { a.draw_side_rows(sp.cols - sp.side, sp.strip, sp.rows - sp.strip, mut v) }
+
+/// Draws the sidebar over the conversation, which gets darker behind it.
+fn App.draw_side_over(mut a: App, sp: Space, mut v: tui.View<Msg>) {
+    let wide = std.num.min(SIDE_COLS, sp.cols)
+    v.overlay("side", tui.Overlay { anchor: .Absolute, offset_x: (a.tabs.rail.cols + sp.cols - wide).to_i16(), offset_y: sp.strip.to_i16(), width: cells(wide), height: cells(sp.rows - sp.strip), background: a.colors.panel, backdrop_alpha: if a.colors.veil() == 0 { 0 } else { SHADE }, trap_focus: false }) { mut v =>
+        a.draw_side_rows(sp.cols - wide, sp.strip, sp.rows - sp.strip, mut v)
+    }
+}
+
+/// Whether a column belongs to the sidebar.
+fn App.over_side(a: App, col: u64) -> bool { a.wants_side(a.read.cols) && col + SIDE_COLS >= a.read.cols }
+
+/// What a click at a place in the sidebar is about.
+fn App.side_key(a: App, col: u64, row: u64) -> str {
+    let s = a.read.side
+    if !a.over_side(col) || row < s.y || row >= s.y + s.rows { "" } else { s.keys[row - s.y].clone() }
+}
+
+/// Folds a list of the sidebar, or opens the box of its server. False for any other key.
+fn App.side_clicked(mut a: App, key: str) -> bool {
+    if key == FOLD_MCP { a.read.mcp_shut = !a.read.mcp_shut; return true }
+    if key == FOLD_TODO { a.read.todo_shut = !a.read.todo_shut; return true }
+    if !key.starts_with("server:") { return false }
+    a.show(.Mcp)
+    let name = key[7..].clone()
+    a.at = a.items.find_index({ i => i.key == name }) ?? a.at
+    true
+}

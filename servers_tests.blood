@@ -1,0 +1,70 @@
+namespace ocb
+
+priv const LISTED: str = "{\"data\":[{\"name\":\"files\",\"status\":{\"status\":\"connected\"},\"leftOut\":[]},{\"name\":\"old\",\"status\":{\"status\":\"failed\",\"error\":\"It ended with exit code 1: no \\u001b[31mluck\"}},{\"name\":\"web\",\"status\":{\"status\":\"needs_auth\",\"error\":\"It wants a sign-in\"},\"integrationID\":\"mcp:web\"}]}"
+
+priv fn lists(mut a: App, body: str) { let _ = a.on(.Reply { tag: .Mcp, status: 200, body: body.clone(), about: "list" }) }
+
+test "the list of servers is asked for when something changed, once at a time" {
+    let a = by_itself()
+    assert a.mcp_note().is_none()
+    for _ in 0..3 { let _ = hears(mut a, "mcp.status.changed", "{\"server\":\"files\"}") }
+    assert a.outbox.len() == 1 && a.outbox[0].path == "/api/mcp?location%5Bdirectory%5D=/p"
+    lists(mut a, LISTED)
+    assert a.outbox.len() == 2 && a.servers.list.len() == 3
+    lists(mut a, LISTED)
+    assert a.outbox.len() == 2
+}
+
+test "what is wrong with a server is told once, and stays below the prompt" {
+    let a = by_itself()
+    lists(mut a, LISTED)
+    assert a.told_last().contains("/mcps") && on_screen(mut a, 110, 30).contains("1 MCP failed /mcps")
+    a.forget_told()
+    lists(mut a, LISTED)
+    assert a.told_last().is_empty()
+    lists(mut a, "{\"data\":[{\"name\":\"files\",\"status\":{\"status\":\"connected\"}},{\"name\":\"off\",\"status\":{\"status\":\"disabled\"}}]}")
+    assert on_screen(mut a, 110, 30).contains("⊙ 1 MCP /mcps")
+    // In a session only trouble is worth the room.
+    a.chat.sid = "ses_a"
+    assert a.mcp_note().is_none()
+    let _ = hears(mut a, "mcp.status.changed", "{\"server\":\"files\",\"note\":\"It asked for input\"}")
+    assert a.told_last() == "It asked for input" && a.outbox.is_empty()
+}
+
+test "space switches a server, and Enter signs in where that is wanted" {
+    let a = by_itself()
+    assert a.run_slash("/mcps").is_some() && a.menu == .Mcp && a.outbox.len() == 1
+    lists(mut a, LISTED)
+    let seen = on_screen(mut a, 110, 30)
+    assert seen.contains("Connected ✓") && seen.contains("Failed !") && seen.contains("Sign in required →") && seen.contains("space disconnect")
+    let _ = a.on_key(' ', 0, 0)
+    assert a.outbox[1].method == .Post && a.outbox[1].path.starts_with("/api/experimental/mcp/files/disconnect?") && a.menu == .Mcp
+    assert on_screen(mut a, 110, 30).contains("Disabled ○")
+    let _ = pressed(mut a, terminal.KEY_DOWN)
+    // Nothing of what a server says can steer the terminal.
+    assert a.mcp_foot() == "It ended with exit code 1: no \u{1b}[31mluck · space retry" && on_screen(mut a, 110, 30).contains("no luck · space retry")
+    let _ = pressed(mut a, terminal.KEY_ENTER)
+    assert a.outbox.len() == 2 && a.menu == .Mcp
+    let _ = a.on_key(' ', 0, 0)
+    assert a.outbox[2].path.contains("/old/connect?") && on_screen(mut a, 110, 30).contains("Connecting …")
+    let _ = pressed(mut a, terminal.KEY_DOWN)
+    let _ = pressed(mut a, terminal.KEY_ENTER)
+    assert a.menu == .Login && a.outbox[3].path == "/api/integration/mcp%3Aweb/connect/oauth"
+}
+
+test "with OpenCode's server the list is there from the start, and its questions show" {
+    let a = App.new("/p", "/home/me")
+    let _ = a.on(.Online)
+    assert a.outbox.any({ r => r.path.starts_with("/api/mcp?") })
+    lists(mut a, LISTED)
+    a.show(.Mcp)
+    a.at = 2
+    let _ = pressed(mut a, terminal.KEY_ENTER)
+    assert a.menu == .None && a.told_last() == "Sign in with this command: opencode mcp auth web"
+    a.chat.sid = "ses_a"
+    a.outbox.clear()
+    let _ = hears(mut a, "form.created", "{\"form\":{\"id\":\"frm_1\",\"sessionID\":\"global\",\"title\":\"files is requesting input\",\"fields\":[{\"key\":\"a\",\"type\":\"boolean\",\"title\":\"Sure?\"}]}}")
+    assert a.front() == .Form { at: 0 } && on_screen(mut a, 100, 30).contains("files is requesting input")
+    a.answer_form(0)
+    assert a.outbox[0].path == "/api/session/global/form/frm_1/reply?location%5Bdirectory%5D=/p"
+}

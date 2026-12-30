@@ -1,0 +1,213 @@
+namespace ocb
+
+// Markdown that is easy to get wrong while it is only half there.
+const TRICKY: [str; 33] = [
+    "# Title\n\nPlain text over\ntwo lines.\n\n",
+    "Setext one\n===\n\nSetext two\n---\nafter\n",
+    "- a\n- b\n  - deep\n    more\n\n  loose\n- c\n\n",
+    "3. three\n4. four\n   1. one\n\n   text\n\n",
+    "- [ ] todo\n- [x] done\n* other list\n+ third\n\n",
+    "> quote **bold\n> still** on\nlazy\n> > deeper\n> - item\n\n",
+    "```rs\nfn x() { a[0]: 1 }\n\n[key]: value\n```\n",
+    "```ts\n/* a comment\nlet over = lines */ let a = `text\nlet \u{24}{b} more\nlet` + 1\n\n```\n",
+    "~~~\n[k: string]: V\n~~~\n",
+    "````md\n```\nnot closed\n```\n````\n",
+    "- ```ts\n  let [a]: b = 1\n  ```\n- next\n",
+    "    indented [code]: here\n    more\n\n",
+    "| a | b |\n|---|:-:|\n| `1` | 2 \\| 3 |\n| é | 漢字 |\n\n",
+    "text\n| h |\n|--|\n| x |\nafter\n\n",
+    "[guide] and [text][guide] and [link](http://x.y)\n\n",
+    "[guide]: /start 'A title'\n\n",
+    "> [quoted]: /q\n\n- [listed]: /l\n\n",
+    "[quoted] [listed] [two\nlines] arr[i] `b[j]`\n\n",
+    "[two\nlines]:\n/url\n'title\nover'\n\n",
+    "[es\\]caped]: /e\n[es\\]caped]\n\n",
+    "[br\\[acket] here\n\n[br\\[acket]: /b\n\n",
+    "-\n- x\n-\n\nafter an empty item\n\n1.\n\n",
+    "***\n---\n- - -\n_ _ _\n",
+    "**bold *both* ~~gone~~** `co``de` <http://a.b> www.c.d\\\nhard  \nbreak\n\n",
+    "<div>\nraw *html*\n</div>\n\n<!-- [no]: /pe\n\nstill -->\n",
+    "a\tb\r\n\u{200e}[guide]\u{200e}:\t/bidi\n\n",
+    "\u{1b}[31mred\u{1b}[0m \u{1b}]0;title\u{7} &amp; &copy;\n\n",
+    "\n\n\n  \n",
+    "1986\\. year\n1986. list\n\n#no heading\n####### seven\n## two ##\n",
+    "- tabs\n\t- [in]: one\n\t\t- deep\n\t[tab\tbed]: /t\n\n[tab\tbed]\n\n```go\nif ok {\n\tgo()\n}\n```\n",
+    "one\ttwo\n\n```go\nif ok {\n\tgo()\n\t\tdeeper()\n}\n```\n",
+    "1. ```sh\n   npm i\n   ```\n2. # Head\n3. - inner\n4. > said\n5.\n6. | a |\n   |---|\n   | b |\n\nend\n",
+    "[**a** b](/c 't') ![pic](/p.png) [![i](/j) k](/l) [same](same) [x]( /y ) [&#x202e;z](/w&#x1b;)\n\n",
+]
+
+/// Fails unless `Flow` shows the rows `markdown` gives for the same text.
+priv fn check_flow(f: Flow, src: str, width: u64) {
+    let want = Page.new()
+    markdown(clean(src), answer_frame(width), mut want)
+    assert f.shown == want.len()
+    for i in 0..want.len() { assert f.rows.line(i) == want.line(i) }
+}
+
+test "text that arrives in pieces looks like text that was always there" (seed: u64, mut random: std.Tape) {
+    let full = ""
+    for _ in 0..random.pick(7) + 1 { full.push(TRICKY[random.pick(TRICKY.len())]) }
+    let width = [1u64, 7, 20, 80][random.pick(4)]
+    let most = [1u64, 3, 12, 60][random.pick(4)]
+    let f = Flow.new(answer_frame(width))
+    let at: u64 = 0
+    while at < full.len() {
+        let to = std.num.min(full.len(), at + 1 + random.pick(most))
+        while !full.is_char_boundary(to) { to += 1 }
+        let sofar = full[0..to].clone()
+        f.grow(sofar)
+        check_flow(f, sofar, width)
+        at = to
+    }
+    assert at == full.len()
+}
+
+priv fn session_event(kind: str, data: str) -> str {
+    "{\"type\":\"session.$kind\",\"created\":5000,\"data\":{\"sessionID\":\"s\",$data}}"
+}
+
+/// One thing a server might say next. `step` names the assistant message, `n` the part and `u` the
+/// prompt.
+priv fn said(pick: u64, step: u64, n: u64, u: u64, text: str) -> str {
+    let of = "\"assistantMessageID\":\"m$step\""
+    let part = "$of,\"ordinal\":$n"
+    match pick {
+        0 => session_event("inbox.enqueued", "\"inboxID\":\"u$u\",\"item\":{\"type\":\"user\",\"payload\":{\"text\":${quote(text)}}}"),
+        1 => session_event("execution.started", "\"x\":0"),
+        2 => session_event("step.started", "$of,\"agent\":\"build\",\"started\":1000"),
+        3 => session_event("step.ended", of),
+        4 => session_event("execution.succeeded", "\"x\":0"),
+        5 => session_event("execution.interrupted", "\"x\":0"),
+        6 => session_event("step.failed", "$of,\"error\":{\"message\":\"no\"}"),
+        7 => session_event("text.started", part),
+        8 => session_event("text.ended", "$part,\"text\":${quote(text)}"),
+        9 => session_event("reasoning.started", part),
+        10 => session_event("reasoning.ended", part),
+        11 => session_event("tool.called", "$of,\"id\":\"t$n\",\"input\":{\"path\":\"a.ts\"}"),
+        12 => session_event("tool.success", "$of,\"id\":\"t$n\",\"metadata\":{\"files\":[{\"file\":\"a.ts\",\"patch\":\"@@ -1 +1 @@\\n-a\\n+b\"}]}"),
+        13 | 14 => session_event("inbox.delivered", "\"inboxID\":\"u$u\""),
+        15 => session_event("inbox.cancelled", "\"inboxID\":\"u$u\""),
+        16 => session_event("execution.failed", "\"error\":{\"message\":\"no credit\"}"),
+        x if x < 21 => session_event("reasoning.delta", "$part,\"delta\":${quote(text)}"),
+        _ => session_event("text.delta", "$part,\"delta\":${quote(text)}"),
+    }
+}
+
+/// A page of the messages up to `step`, newest first, as a reload would bring it.
+priv fn stored(step: u64, text: str) -> Past fails { std.json.Bad } {
+    let out = Past {}
+    for i in 0..std.num.min(step, 4) {
+        let of = step - i
+        if of % 3 == 0 { out.add(std.json.Value.parse("{\"id\":\"i$of\",\"type\":\"idle\",\"outcome\":\"failed\",\"error\":{\"message\":\"no\"}}")?) }
+        out.add(std.json.Value.parse("{\"id\":\"m$of\",\"type\":\"assistant\",\"agent\":\"build\",\"model\":{\"id\":\"x\"},\"content\":[{\"type\":\"text\",\"text\":${quote(text)}}],\"time\":{\"created\":$of,\"completed\":${of % 2 * 9}}}")?)
+        if of % 2 == 0 { out.add(std.json.Value.parse("{\"id\":\"u$of\",\"type\":\"user\",\"text\":\"ask $of\",\"time\":{\"created\":$of}}")?) }
+    }
+    out
+}
+
+test "a link defined right after code is noticed however many tabs came before" {
+    let full = "[guide]\n\na\tb\tc\td\te\n\n> ```\n> x\n> ```\n> [guide]: /start\n"
+    let f = Flow.new(answer_frame(40))
+    for at in 1..full.len() + 1 {
+        f.grow(full[0..at].clone())
+        check_flow(f, full[0..at].clone(), 40)
+    }
+    assert f.rows.line(0).text == "guide (/start)"
+}
+
+/// Fails unless rows `from..to` of the chat are the ones a fresh layout gives.
+priv fn check_rows(mut a: App, want: Page, from: u64, to: u64) {
+    a.bring(from, to)
+    for i in from..to { assert row_at(a.rows, i) == want.line(i) }
+}
+
+test "rows kept from before match a fresh layout after every event" (seed: u64, mut random: std.Tape) {
+    let a = App.new("/w", "")
+    a.chat.sid = "s"
+    a.chat.running = true
+    let step: u64 = 0
+    let n: u64 = 0
+    let u: u64 = 0
+    let width: u64 = 40
+    for _ in 0..random.pick(60) + 20 {
+        // Mostly more text, now and then something else.
+        let pick = if random.pick(4) > 0 { 17 + random.pick(20) } else { random.pick(17) }
+        if pick == 0 { u += 1 }
+        if pick == 2 { step += 1 }
+        if pick is 7 | 9 | 11 { n += 1 }
+        let text = TRICKY[random.pick(TRICKY.len())].clone()
+        let from = text.floor_char_boundary(random.pick(text.len()))
+        let to = text.floor_char_boundary(from + random.pick(text.len() + 1 - from))
+        let which = if pick == 0 { u } else { u - random.pick(std.num.min(u, 3) + 1) }
+        let _ = a.chat.apply(std.json.Value.parse(said(pick, step, n, which, text[from..to].clone()))?)
+        if random.pick(30) == 0 { width = 1 + random.pick(80) }
+        if random.pick(30) == 0 {
+            let _ = a.open.insert("m$step/$n")
+            a.opened += 1
+        }
+        if random.pick(40) == 0 {
+            let past = stored(step, text)?
+            a.chat.reload(mut past)
+        }
+        if random.pick(40) == 0 { a.take_models([Model { id: "x", provider: "p", name: "Model $n", limit: 0 }]) }
+        if random.pick(20) == 0 { a.up = random.pick(30) }
+        // Some events arrive together and are drawn once.
+        if random.pick(4) == 0 { continue }
+        let rows = a.lay_out(width)
+        let want = Page.new()
+        transcript(a.chat, 0, a.chat.messages.len(), a.look(width), mut want)
+        assert rows == want.len()
+        // Someone may be reading further up, whatever happens to what is read.
+        let room = random.pick(30) + 1
+        let first = a.top_row(rows, room)
+        assert first + std.num.min(room, rows) <= rows && a.up == rows - std.num.min(rows, first + room)
+        if !a.rows.hold.id.is_empty() { assert a.rows.hold.at < rows }
+        // Sometimes all of it, sometimes only what a screen would show.
+        let top = if random.pick(3) == 0 { 0 } else { random.pick(rows + 1) }
+        check_rows(mut a, want, top, if top == 0 { rows } else { std.num.min(rows, top + random.pick(40)) })
+    }
+}
+
+test "a prompt taken back joins the answers around it" {
+    let a = App.new("/w", "")
+    a.chat.sid = "s"
+    a.chat.messages = [
+        Message { id: "m1", role: .Assistant, agent: "build", parts: [Part { kind: .Text, key: "0", text: "one" }] },
+        Message { id: "u1", role: .User, text: "stop" },
+        Message { id: "m2", role: .Assistant, agent: "build", parts: [Part { kind: .Text, key: "0", text: "two" }] },
+    ]
+    let _ = a.lay_out(40)
+    // Both arrive before the next frame.
+    let _ = a.chat.apply(std.json.Value.parse(session_event("inbox.enqueued", "\"inboxID\":\"u2\",\"item\":{\"type\":\"user\",\"payload\":{\"text\":\"go\"}}"))?)
+    let _ = a.chat.apply(std.json.Value.parse(session_event("inbox.cancelled", "\"inboxID\":\"u1\""))?)
+    let want = Page.new()
+    transcript(a.chat, 0, 3, a.look(40), mut want)
+    let rows = a.lay_out(40)
+    assert rows == want.len()
+    check_rows(mut a, want, 0, rows)
+}
+
+test "a table that grows looks like one that was always there, also when a column becomes wider" {
+    for width in [24u64, 60, 200] {
+        let full = "Before.\n\n- in a list\n\n  | Name | What it `does` | Cost |\n  |:--|:-:|--:|\n"
+        for i in 0u64..12 { full.push("  | [item $i](http://x.y/$i) | ${std.text.repeat("so **much** ", [1u64, 2, 1, 5][i % 4])} | ${i * 7_777_777} |\n") }
+        full.push("  | cut | off\n\nAfter.\n\n| a |\n|---|\n| b |\n\nEnd")
+        let f = Flow.new(answer_frame(width))
+        for at in 1..full.len() + 1 {
+            f.grow(full[0..at].clone())
+            check_flow(f, full[0..at].clone(), width)
+        }
+    }
+}
+
+test "a list whose numbers become wider while it grows is pushed in as one that was always there" {
+    let full = ""
+    for i in 1u64..13 { full.push("$i. item $i\n   - in it\n") }
+    let f = Flow.new(answer_frame(40))
+    for at in 1..full.len() + 1 {
+        f.grow(full[0..at].clone())
+        check_flow(f, full[0..at].clone(), 40)
+    }
+    assert f.rows.line(0).text == " 1. item 1"
+}

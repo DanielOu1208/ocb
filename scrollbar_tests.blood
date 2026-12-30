@@ -1,0 +1,75 @@
+namespace ocb
+
+test "the grip of the bar is as long as what is seen, and stands where that is" {
+    // Seen with OpenCode 2.6.6: 27 rows of 81, at the end and 22 rows above it.
+    assert grip_of(26, 81, 55) == (36, 16)
+    assert grip_of(10, 10, 0) == (0, 20) && grip_of(10, 5, 0) == (0, 20)
+    assert grip_of(10, 100, 0) == (0, 2) && grip_of(10, 100, 90) == (18, 2) && grip_of(10, 100, 45) == (9, 2)
+    // However long the conversation is there is something to hold.
+    assert grip_of(10, 100_000, 99_990) == (19, 1) && grip_of(0, 5, 0) == (0, 0)
+}
+
+/// An app with a conversation that is longer than the screen, and the bar.
+priv fn barred_app() -> App {
+    let a = opened()
+    a.set_option("session.scrollbar", .Bool(true))
+    a.chat.messages.push(Message { id: "long", role: .Assistant, completed: 3, parts: [Part { kind: .Text, key: "long.0", text: std.text.join(["Row ${i}" for i in 0..60], "\n\n"), status: .Done }] })
+    a.chat.rev += 1
+    a.rows = Rows.new()
+    a
+}
+
+/// The rows of the screen that have the grip, by the sign in them.
+priv fn grip_seen(s: str) -> (u64, u64) {
+    let (first, n): (u64, u64) = (99, 0)
+    let rows = s.split("\n")
+    for i in 0..rows.len() { if rows[i].trim_end().ends_with("█") || rows[i].trim_end().ends_with("▄") { first = std.num.min(first, i); n += 1 } }
+    (first, n)
+}
+
+test "the bar follows the conversation, and the conversation its grip" {
+    let a = barred_app()
+    let s = screen(mut a, 100, 30)
+    let w = a.read.window
+    assert w.bar && w.cols == 93 && w.total > w.rows && w.from + w.rows == w.total
+    let at = grip_seen(s)
+    assert at.1 > 0 && at.0 + at.1 == w.y + w.rows
+    // Pulled to the top, and let go of there.
+    let x = (w.x + w.wide() - 1)
+    rail_mouse(mut a, terminal.MOUSE_PRESS, x, at.0 + 1)
+    rail_mouse(mut a, terminal.MOUSE_DRAG, x + 3, 0)
+    let t = screen(mut a, 100, 30)
+    assert a.read.window.from == 0 && grip_seen(t).0 == w.y
+    rail_mouse(mut a, terminal.MOUSE_RELEASE, x + 3, 0)
+    assert a.read.grip.is_none()
+    // Beside the grip it comes to the mouse, and the end is the end.
+    rail_mouse(mut a, terminal.MOUSE_PRESS, x, w.y + w.rows - 1)
+    rail_mouse(mut a, terminal.MOUSE_RELEASE, x, w.y + w.rows - 1)
+    assert a.up == 0
+    // Nothing there is selected or clicked, and without the setting there is no bar.
+    assert !a.read.select.held
+    let _ = a.read_run("session.toggle.scrollbar", "")
+    let _ = screen(mut a, 100, 30)
+    assert !a.read.window.bar && a.read.window.cols == 96
+}
+
+test "less than a row of the wheel counts for the next turn" {
+    let w = Wheel {}
+    assert [w.turn(0.25, false) for _ in 0..8] == [0, 0, 0, 1, 0, 0, 0, 1]
+    assert [w.turn(1.5, true) for _ in 0..4] == [1, 2, 1, 2]
+    let _ = w.turn(0.5, false)
+    assert w.turn(1.0, true) == 0 && w.turn(1.0, true) == 1 && w.turn(3.0, false) == 2
+}
+
+test "with acceleration the wheel goes further the faster it turns" {
+    let w = Wheel {}
+    assert w.hurry(1_000) == 1.0
+    // A hundred milliseconds between two turns make 1.3 of one, and thirty nearly two and a half.
+    let slow = w.hurry(1_100)
+    assert slow > 1.31 && slow < 1.32
+    for t in [1_130u64, 1_160, 1_190] { let _ = w.hurry(t) }
+    let fast = w.hurry(1_220)
+    assert fast > 2.6 && fast < 2.7
+    for i in 0..10 { let _ = w.hurry(1_230 + 10 * i) }
+    assert w.hurry(1_330) == 6.0 && w.hurry(1_333) == 1.0 && w.hurry(1_700) == 1.0 && w.gaps.is_empty()
+}

@@ -1,0 +1,43 @@
+namespace ocb
+
+// Leaving the terminal to someone else for a while: to the shell, with Ctrl+Z, or to a program such as an
+// editor. The screen closes as it does at the end, and opens again.
+
+/// Who has the terminal once `tui.run` has ended. Set `App.away` and return `.Quit`.
+pub enum Away {
+    /// Nobody: the app ends.
+    None
+    /// The shell, until it wakes this program again.
+    Asleep
+    /// A program. The part `then` gets its end as a reply to `away`: whether it ended well, and with what.
+    Program { words: Vec<str>, dir: str, then: Area }
+}
+
+/// How often to look whether the program has ended, while nothing else happens.
+priv const LOOK_FOR_END_NS: u64 = 50_000_000
+
+/// Stops this program, with all that the shell started along with it. Goes on when the shell says so.
+fn fall_asleep() needs { Itself } {
+    // SIGTSTP has another number on Linux, where this was never tried.
+    if std.os.target() is .MacOs { let _ = Itself.send_signal(0, 18) }
+}
+
+/// Runs a program in the terminal. Whatever happens meanwhile goes to `hear`, so that a session goes on.
+fn run_in_terminal(words: Vec<str>, dir: str, inbox: std.sync.Channel<Msg>, mut a: App, hear: (mut App, move Msg) -> ()) -> str needs { std.sys.Process } {
+    if words.is_empty() { return "There is no program to start" }
+    let cmd = std.sys.argv_command(words)
+    cmd.cwd = dir.clone()
+    let how = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let child = std.sys.spawn_io(cmd, how) catch { e => return "${tidy(words[0])} cannot be started: ${engine.io_text(e)}" }
+    let ended: Option<std.sys.Exit> = .None
+    while ended.is_none() {
+        ended = child.try_wait() ?? break
+        if ended.is_some() { break }
+        // Ctrl-C is for the program that has the terminal.
+        if std.sync.Channel.recv_timeout(inbox, LOOK_FOR_END_NS) is .Ok(m) { if !(m is .Hurry) { hear(mut a, m.clone()) } }
+    }
+    let end = std.sys.IoChild.close_exit(move child) catch { e => return "${tidy(words[0])}: ${engine.io_text(e)}" }
+    match end { .Code { code } => if code == 0 { "" } else { "${tidy(words[0])} ended with $code" }, _ => "${tidy(words[0])} was stopped" }
+}

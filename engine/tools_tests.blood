@@ -1,0 +1,51 @@
+namespace engine
+
+/// Runs a call as if it had been allowed whatever it needs.
+priv fn run_tool(name: str, args: std.json.Value, place: Place, stop: std.sync.Atomic<bool>, progress: (str) -> ()) -> Outcome needs { Io } {
+    dispatch(name, args, place, .None, stop, progress)
+}
+
+test "every tool is described by a schema whose required arguments exist" {
+    let names = ""
+    for s in tool_specs() {
+        names.push("${s.name} ")
+        let schema = std.json.Value.parse(s.schema)?
+        assert ocb.text_at(schema, "type") == "object"
+        let properties = schema.get("properties")?
+        let required = schema.get("required")?
+        assert required.len() > 0
+        for i in 0..required.len() { assert properties.get_view(required.at(i)?.as_str() ?? "?").is_some() }
+        // Parts this engine lacks are not mentioned to the model.
+        for word in ["skill", "subagent"] { assert !s.about.contains(word) && !s.schema.contains(word) }
+    }
+    assert names == "read write edit shell glob grep todowrite "
+}
+
+test "todowrite sums up the plan and keeps it in the metadata" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let place = Place { root: "/nowhere", home: "", data: "" }
+        let o = call("todowrite", r#"{"todos":[{"content":"a","status":"completed"},{"content":"b \"q\"","status":"in_progress"},{"content":"c","status":"pending"},{"content":"d","status":"cancelled"}]}"#, place)
+        assert o.text == "Todos updated: 1/4 completed, 1 in progress, 1 pending, 1 cancelled. In progress: \"b \\\"q\\\"\""
+        let todos = json_of(o.metadata).get("todos")?
+        assert todos.len() == 4 && ocb.text_at(todos.at(1)?, "content") == "b \"q\"" && ocb.text_at(todos.at(3)?, "status") == "cancelled"
+        assert text_from("todowrite", r#"{"todos":[]}"#, place) == "Todos cleared"
+        assert refusal("todowrite", r#"{"todos":[{"content":"a","status":"done"}]}"#, place).contains("must be pending, in_progress, completed or cancelled")
+        assert refusal("todowrite", r#"{"todos":"a"}"#, place).starts_with("Invalid arguments for todowrite")
+        assert refusal("todowrite", r#"{"todos":[1]}"#, place).starts_with("Invalid arguments for todowrite")
+    }
+}
+
+test "an unknown tool and arguments that are not an object are answered, not dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let place = Place { root: "/nowhere", home: "", data: "" }
+        assert refusal("fly", "{}", place) == "Unknown tool: fly"
+        assert refusal("read", "[]", place) == "Invalid arguments for read: expected a JSON object"
+    }
+}
+
+test "numbers and flags are also read from text" {
+    let args = json_of(r#"{"a":3,"b":"4","c":5.0,"d":"x","e":true,"f":"true","g":"no"}"#)
+    assert arg_int(args, "a") == .Some(3) && arg_int(args, "b") == .Some(4) && arg_int(args, "c") == .Some(5)
+    assert arg_int(args, "d").is_none() && arg_int(args, "z").is_none()
+    assert arg_flag(args, "e") && arg_flag(args, "f") && !arg_flag(args, "g") && !arg_flag(args, "z")
+}

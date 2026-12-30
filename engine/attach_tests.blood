@@ -1,0 +1,233 @@
+namespace engine
+
+priv fn uri_of(path: str) -> str { "file://${ocb.encoded(path)}" }
+
+/// Attaches a file as a prompt does, and gives it with what was kept of it.
+priv fn kept(data: str, uri: str) -> (Attached, str) needs { std.sys.Host } fails { AttachFault } {
+    let a = attach_file(data, uri, "", ["sk-secret-0123456789"])?
+    (a.clone(), held(data, a.hash))
+}
+
+/// What is kept under a hash.
+priv fn held(data: str, hash: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(read_blob(data, hash) ?? b"gone".to_vec()) }
+
+/// Why a file is not attached.
+priv fn unfit(data: str, uri: str) -> str needs { std.sys.Host } {
+    let got: Result<Attached, AttachFault> = try attach_file(data, uri, "", [])
+    if got is .Err(e) { e.text.clone() } else { "it was" }
+}
+
+test "an address names a path with any sign in it, and lines" {
+    let odd = "/a b/#1?x=2 + 100%/it's \"漢字\" @me.txt"
+    assert path_of_uri(uri_of(odd)) == odd
+    assert path_of_uri("${uri_of(odd)}?start=7&end=20") == odd && lines_of_uri("${uri_of(odd)}?start=7&end=20") == (7, 20)
+    // As OpenCode writes them.
+    assert path_of_uri("file:///p/a+b%20c.txt") == "/p/a+b c.txt"
+    assert lines_of_uri("file:///a") == (0, 0) && lines_of_uri("file:///a?start=3") == (3, 0) && lines_of_uri("file:///a?start=x&end=-1") == (0, 0)
+}
+
+test "lines are cut out by number" {
+    let text = "one\ntwo\nthree\n\nfive"
+    assert cut_lines(text, 1, 0) == text
+    assert cut_lines(text, 2, 2) == "two" && cut_lines(text, 2, 3) == "two\nthree" && cut_lines(text, 3, 4) == "three\n"
+    assert cut_lines(text, 5, 99) == "five" && cut_lines(text, 4, 0) == "\nfive"
+    assert cut_lines(text, 9, 12) == "" && cut_lines(text, 9, 0) == "" && cut_lines("", 1, 1) == ""
+    assert cut_lines("a\r\nb\r\n", 1, 1) == "a\r"
+    // The end of a file with a last line break is an empty line.
+    assert cut_lines("a\n", 2, 2) == "" && cut_lines("a\n", 1, 5) == "a\n"
+}
+
+test "files, lines and folders are kept as OpenCode sends them" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("attach")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (dir, data) = (std.sys.Fs.resolve(t.path())?, "${t.path()}/data")
+        std.sys.Fs.make_dir_all("$dir/p/b dir")?
+        std.sys.write_text("$dir/p/Two.txt", "x")?
+        std.sys.write_text("$dir/p/#1 漢字 @x.txt", "one\nkey=sk-secret-0123456789\nthree\n")?
+        std.sys.Fs.symlink("$dir/p", "$dir/p/round")?
+        let odd = uri_of("$dir/p/#1 漢字 @x.txt")
+        let (a, text) = kept(data, odd)?
+        // A key of a provider is not told to another one.
+        assert text == "one\nkey=[key]\nthree\n"
+        let hash = a.hash.clone()
+        assert a == Attached { hash, mime: "text/plain", name: "#1 漢字 @x.txt", size: text.len(), from: odd.clone() }
+        assert kept(data, "$odd?start=3")?.1 == "three\n"
+        let (b, two) = kept(data, "$odd?start=2&end=3")?
+        assert two == "key=[key]\nthree" && b.from == "$odd?start=2&end=3"
+        let (f, names) = kept(data, "${uri_of("$dir/p")}?start=2&end=2")?
+        assert names == "b dir/\n#1 漢字 @x.txt\nTwo.txt" && f.mime == "application/x-directory" && f.name == "p" && f.from == uri_of("$dir/p")
+        assert kept(data, uri_of("$dir/p/b dir"))?.1 == ""
+        // The empty file is a text too.
+        std.sys.write_text("$dir/p/none", "")?
+        assert kept(data, uri_of("$dir/p/none"))?.0.mime == "text/plain"
+    }
+}
+
+test "what cannot be attached is told, and nothing waits for it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("attach")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (dir, data) = (t.path(), "${t.path()}/data")
+        assert unfit(data, uri_of("$dir/none.txt")) == "none.txt is not there any more"
+        let _ = std.sys.Process.run(command_of("mkfifo", ["$dir/pipe"]))?
+        assert unfit(data, uri_of("$dir/pipe")) == "pipe is neither a file nor a folder"
+        let _ = std.sys.Process.run(command_of("dd", ["if=/dev/null", "of=$dir/huge", "bs=1", "count=0", "seek=${ATTACHED_MAX + 1}"]))?
+        assert unfit(data, uri_of("$dir/huge")) == "huge is too large to attach: 20.0 MB is the most"
+        std.sys.write_text("$dir/shut", "x")?
+        let _ = std.sys.Process.run(command_of("chmod", ["000", "$dir/shut"]))?
+        assert unfit(data, uri_of("$dir/shut")).starts_with("shut could not be read: ")
+        std.sys.Fs.write("$dir/broken.png", b"\x89PNG\r\n\x1a\n")?
+        assert unfit(data, uri_of("$dir/broken.png")) == "broken.png could not be read as a picture"
+        assert !(std.sys.Fs.exists("$data/files")?)
+        // Of a file that no model takes, only the name is kept.
+        std.sys.Fs.write("$dir/a.zip", b"PK\x03\x04\x00\x00")?
+        let (z, none) = kept(data, uri_of("$dir/a.zip"))?
+        assert z.mime == "application/octet-stream" && z.size == 0 && none == ""
+    }
+}
+
+test "a prompt brings its files, and one that cannot be read keeps it from being sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage { replies: [[say("ok"), done(.Stop)], [say("ok"), done(.Stop)]] }) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.write_text("${t.path()}/a.txt", "one\ntwo\n")?
+        std.sys.write_text("${t.path()}/b.txt", "never sent")?
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            let good = "{\"uri\":\"${uri_of("${t.path()}/a.txt")}?start=2&end=2\",\"name\":\"a.txt#2\",\"mention\":{\"start\":4,\"end\":12,\"text\":\"@a.txt#2\"}}"
+            let (status, body) = p.post("/api/session/$sid/prompt", "{\"text\":\"see @a.txt#2 @explore\",\"files\":[$good],\"agents\":[{\"name\":\"explore\",\"mention\":{\"start\":13,\"end\":21,\"text\":\"@explore\"}}]}")
+            assert status == 200 && body.contains("\"name\":\"a.txt#2\"") && body.contains("\"text\":\"@a.txt#2\"")
+            let _ = p.sees("session.execution.succeeded")
+            let said = saved(sid)[0].clone()
+            assert said.text == "see @a.txt#2 @explore" && said.files.len() == 1
+            assert said.files[0].mention == "@a.txt#2" && said.files[0].start == 4 && said.files[0].end == 12
+            assert held("${t.path()}/data", said.files[0].hash) == "two"
+            for f in ["{\"uri\":\"file:///no/such/file.txt\",\"name\":\"sub/file.txt\"}", "{\"uri\":\"https://a.example/x.png\"}", "{\"uri\":\"../a.txt\"}", "{\"uri\":\"file://host/a.txt\"}", "{\"uri\":\"media:../../auth.json\"}", "{\"uri\":\"media:${hash_of(b"x")}\",\"name\":\"p.png\"}", "7"] {
+                let (no, why) = p.post("/api/session/$sid/prompt", "{\"text\":\"again\",\"files\":[$good,$f]}")
+                assert no == 400 && why.contains("\"_tag\":\"InvalidRequestError\"")
+                if f.contains("sub/") { assert why.contains("sub/file.txt is not there any more") }
+            }
+            assert saved(sid).len() == 2
+            // Nothing is kept for a prompt that was not sent.
+            assert p.post("/api/session/$sid/prompt", "{\"text\":\"x\",\"files\":[{\"uri\":\"${uri_of("${t.path()}/b.txt")}\"},{\"uri\":\"file:///no/such\"}]}").0 == 400
+            assert blob_path("${t.path()}/data", hash_of(std.bytes.of_str("never sent"))).is_none()
+        }
+    }
+}
+
+test "what was pasted moves to the sessions, and is gone with the program" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("attach")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = "${t.path()}/data"
+        let here = pasted_dir(data)
+        let hash = keep_blob(here, b"<svg/>")?
+        let a = attach_pasted(data, hash, "x.svg")?
+        assert a == Attached { hash: hash.clone(), mime: "text/plain", name: "x.svg", size: 6 }
+        assert held(data, hash) == "<svg/>" && std.sys.Fs.stat("$data/files/$hash")?.mode.to_u32() & 0o777 == 0o600
+        // It can be sent again after its session is gone.
+        remove_quiet("$data/files/$hash")
+        assert attach_pasted(data, hash, "")?.size == 6
+        // Another program that still runs keeps its own, and one that does not has nobody to clean up.
+        std.sys.Fs.make_dir_all("$data/pasted/1/files")?
+        std.sys.Fs.make_dir_all("$data/pasted/99999999/files")?
+        std.sys.Fs.make_dir_all("$data/pasted/notes")?
+        drop_pasted(data, false)
+        assert [e.name.clone() for e in std.sys.Fs.list("$data/pasted")?].len() == 3 && !std.sys.Fs.exists("$data/pasted/99999999")?
+        drop_pasted(data, true)
+        assert !std.sys.Fs.exists(here)? && std.sys.Fs.exists("$data/pasted/1")? && held(data, hash).len() == 6
+        let gone: Result<Attached, AttachFault> = try attach_pasted(data, hash_of(b"never"), "p.png")
+        assert gone is .Err(e) && e.text == "p.png is not there any more. Paste it again."
+    }
+}
+
+// --- Pictures ---
+
+/// A picture of one colour without any packing, which `sips` can read.
+priv fn bitmap(w: u64, h: u64) -> std.bytes.Bytes {
+    let row = (w * 3 + 3) / 4 * 4
+    let b = std.bytes.Bytes.new()
+    b.push_str("BM")
+    b.push_u32_le((54 + row * h).to_u32()); b.push_u32_le(0); b.push_u32_le(54)
+    b.push_u32_le(40); b.push_u32_le(w.to_u32()); b.push_u32_le(h.to_u32())
+    b.push_u16_le(1); b.push_u16_le(24); b.push_u32_le(0); b.push_u32_le((row * h).to_u32())
+    for _ in 0..4 { b.push_u32_le(0) }
+    for i in 0..row * h { b.push_byte((i * 7 % 251).to_u8()) }
+    b
+}
+
+priv fn sides(b: std.bytes.Bytes) -> (u64, u64) { picture_size(b.view_of()) ?? (0, 0) }
+
+/// Has macOS make a picture of a kind.
+priv fn drawn(dir: str, w: u64, h: u64, kind: str) -> std.bytes.Bytes needs { std.sys.Host } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$dir/x.bmp", bitmap(w, h).view_of())?
+    let _ = runs_well(SIPS, ["-s", "format", kind.clone(), "$dir/x.bmp", "--out", "$dir/x.$kind"])
+    std.sys.Fs.read_regular_bounded("$dir/x.$kind", 100_000_000)?
+}
+
+test "a file is what is in it, not what its name says" {
+    assert sort_of_bytes(b"\x89PNG\r\n\x1a\nrest") == "image/png" && sort_of_bytes(b"\xff\xd8\xff\xe0") == "image/jpeg"
+    assert sort_of_bytes(b"GIF89a") == "image/gif" && sort_of_bytes(b"RIFF\x00\x00\x00\x00WEBPVP8 ") == "image/webp" && sort_of_bytes(b"%PDF-1.7") == "application/pdf"
+    assert sort_of_bytes("héllo\n\tx") == "text/plain" && sort_of_bytes(b"") == "text/plain"
+    assert sort_of_bytes(b"a\x00b") == "application/octet-stream" && sort_of_bytes(b"\xff\xfeh") == "application/octet-stream" && sort_of_bytes(b"\x01\x02\x03a") == "application/octet-stream"
+}
+
+test "the size of a picture is read from its header" {
+    assert picture_size(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x01\x00\x02\x00\x00\x01\x03") == .Some((65_538, 259))
+    assert picture_size(b"GIF89a\x0a\x00\x01\x02") == .Some((10, 513))
+    assert picture_size(b"RIFF\x00\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\xff\x01\x00\x63\x00\x00") == .Some((512, 100))
+    assert picture_size(b"RIFF\x00\x00\x00\x00WEBPVP8L\x0a\x00\x00\x00\x2f\x0f\xc0\x04\x00\x00\x00\x00\x00\x00") == .Some((16, 20))
+    assert picture_size(b"RIFF\x00\x00\x00\x00WEBPVP8 \x0a\x00\x00\x00\x00\x00\x00\x9d\x01\x2a\x20\x43\x10\x00") == .Some((800, 16))
+    assert picture_size(b"\xff\xd8\xff\xe0\x00\x04ab\xff\xff\xc2\x00\x11\x08\x00\x10\x01\x00\x03\x01") == .Some((256, 16))
+    for broken in [b"\x89PNG\r\n\x1a\n".to_vec(), b"\xff\xd8\xff\xe0\xff\xffab".to_vec(), b"\xff\xd8\xff\xda\x00\x04abcdefghij".to_vec(), b"GIF89a\x00\x00\x00\x00".to_vec(), b"hello".to_vec()] { assert picture_size(broken).is_none() }
+}
+
+test "a picture that is too large is made smaller where that can be done" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("attach")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let (dir, data) = (t.path(), "${t.path()}/data")
+        if !(std.sys.Fs.exists(SIPS)?) { return }
+        let small = drawn(dir, 40, 30, "png")?
+        let same = fit_picture(small.clone(), "a.png", data)?
+        assert same.bytes.view_of() == small.view_of() && same.mime == "image/png"
+        let wide = drawn(dir, 3_000, 40, "png")?
+        let less = fit_picture(wide.clone(), "a.png", data)?
+        assert less.mime == "image/jpeg" && sides(less.bytes).0 == 2_000
+        let photo = drawn(dir, 30, 2_400, "jpeg")?
+        assert sides(fit_picture(photo.clone(), "a.jpg", data)?.bytes).1 == 2_000
+        // Few pixels can still be many bytes.
+        let heavy = drawn(dir, 2_000, 1_900, "png")?
+        heavy.push_bytes(std.text.repeat("x", 4_000_000))
+        let light = fit_picture(heavy.clone(), "a.png", data)?
+        assert as_base64(light.bytes.len()) <= PICTURE_BASE64 && sides(light.bytes).0 == 2_000
+        assert std.sys.Fs.list(pasted_dir(data))?.is_empty()
+        // Where nothing can make it smaller it goes as it is, unless no provider would take it.
+        assert fit_picture(wide.clone(), "a.png", data, "/no/such/tool")?.bytes.len() == wide.len()
+        let no: Result<Fitted, AttachFault> = try fit_picture(heavy.clone(), "a.png", data, "/no/such/tool")
+        assert no is .Err(e) && e.text.starts_with("a.png is too large to send: ") && e.text.ends_with(" MB, and ocb can only make pictures smaller on macOS")
+        let bad: Result<Fitted, AttachFault> = try fit_picture(heavy.clone(), "a.png", data, "/usr/bin/false")
+        assert bad is .Err(b) && b.text == "a.png is too large to send, and could not be made smaller"
+    }
+}
+
+test "read gives a picture and a PDF to the model" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x03\x08\x02\x00\x00\x00".to_vec()
+        // The name says otherwise.
+        std.sys.Fs.write("${place.root}/a.txt", png)?
+        let o = call("read", r#"{"path":"a.txt"}"#, place)
+        assert o.text == "Image read successfully: a.txt [image/png]" && !o.failed
+        assert o.files == [Attached { hash: hash_of(png), mime: "image/png", name: "a.txt", size: png.len() }]
+        assert read_blob(place.data, o.files[0].hash) == .Some(png.clone())
+        std.sys.write_text("${place.root}/doc", "%PDF-1.4\nx")?
+        let d = call("read", r#"{"path":"doc","offset":5}"#, place)
+        assert d.text == "PDF read successfully: doc [application/pdf]" && d.files[0].mime == "application/pdf"
+        std.sys.Fs.write("${place.root}/b.png", b"\x89PNG\r\n\x1a\n")?
+        assert refusal("read", r#"{"path":"b.png"}"#, place) == "b.png could not be read as a picture"
+    }
+}

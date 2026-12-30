@@ -1,0 +1,182 @@
+namespace ocb
+
+// Rows that are written into the cells have to look exactly as the library would have drawn them.
+
+/// A screen as the loop makes it. What is drawn goes nowhere.
+priv struct Stage { app: App, on: tui.TestApp<Msg> }
+
+priv fn Stage.whole(mut s: Stage) {
+    s.on.rt.paint_with_canvas(0, { mut v => draw(mut s.app, mut v) }, { _, _, mut _ => {} })
+    s.app.write_rows(mut s.on.rt.grid)
+    let _ = s.app.touch_up(mut s.on.rt.grid)
+    let _ = s.on.rt.commit()
+}
+
+/// What a message changes on the screen, drawn the way the loop chooses. True when only rows were written.
+priv fn Stage.hear(mut s: Stage, json: str) -> bool {
+    if !(s.app.on(.Event { json: json.clone() }) is .None) { s.whole(); return false }
+    let grown = s.app.write_grown(mut s.on.rt.grid)
+    let _ = s.on.rt.commit()
+    grown
+}
+
+/// The first cell that differs, or nothing.
+priv fn differs(a: terminal.Grid, b: terminal.Grid) -> str {
+    for y in 0..a.rows {
+        for x in 0..a.cols {
+            let (p, q) = (terminal.cell_style(a, x, y), terminal.cell_style(b, x, y))
+            let (s, t) = (terminal.cell_text(a, x, y), terminal.cell_text(b, x, y))
+            // Nobody sees the colour of a blank.
+            if s != t || p.bg != q.bg || p.attr != q.attr || (s != " " && p.fg != q.fg) || terminal.cell_link(terminal.cell(a, x, y).a) != terminal.cell_link(terminal.cell(b, x, y).a) { return "$x,$y: \"$s\" \"$t\"" }
+        }
+    }
+    ""
+}
+
+priv fn both(cols: u16, rows: u16, make: () -> App) -> (Stage, Stage) {
+    let (a, b) = (Stage { app: make(), on: tui.TestApp.new<Msg>(cols, rows) }, Stage { app: make(), on: tui.TestApp.new<Msg>(cols, rows) })
+    b.app.board.on = true
+    (a, b)
+}
+
+test "rows written into cells look as the library draws them" {
+    for wide in [24u16, 40, 90, 130] {
+        for theme in ["blood", "opencode", "clear"] {
+            let (a, b) = both(wide, 60) { =>
+                let x = reading()
+                // One of them leaves the page to the terminal.
+                if theme == "clear" { x.colors = Palette { page: tui.Color {}, added_ground: tui.Color {}, ..Palette.blood() } } else { x.wear(theme) }
+                x.open.insert("work-u1")
+                x.chat.messages[1].parts.push(a_part(.Text, "9", "> quoted 漢字 and **bo\u{301}ld**\u{302}\n>> twice\n\n| a | b |\n|---|--:|\n| one two three four five six seven eight nine | 2 |\n\n| 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |\n|---|---|---|---|---|---|---|---|---|\n| 漢 | b | c | d | e | f | g | h | i |\n\n```ts\nconst a = \"é🌍\"\n```\n"))
+                x
+            }
+            for up in [0u64, 7, 20] {
+                a.app.up = up
+                b.app.up = up
+                a.whole()
+                b.whole()
+                assert b.app.board.up == !(b.app.read.window.cols < 20)
+                assert differs(a.on.rt.grid, b.on.rt.grid) == ""
+            }
+        }
+    }
+}
+
+test "all that is open looks the same too, and with the mouse on it" {
+    let (a, b) = both(100, 70) { => reading() }
+    for sign in ["+ 1 command", "+ Thought", "→ Explored", "(17 earlier"] {
+        a.whole()
+        b.whole()
+        let (x, y) = seen_at(b.on.text(), sign)
+        let _ = click_mouse(mut a.app, terminal.MOUSE_MOVE, x, y)
+        let _ = click_mouse(mut b.app, terminal.MOUSE_MOVE, x, y)
+        a.whole()
+        b.whole()
+        assert differs(a.on.rt.grid, b.on.rt.grid) == ""
+        click(mut a.app, x, y)
+        click(mut b.app, x, y)
+        a.whole()
+        b.whole()
+        assert differs(a.on.rt.grid, b.on.rt.grid) == ""
+    }
+}
+
+test "a reply that grows is written into the last frame, and looks as if all had been drawn" {
+    let seed: u64 = 7
+    for _ in 0..40 { grow_both(mut seed) }
+}
+
+priv fn nudge(mut s: Stage, what: u64, cols: u16, rows: u16) {
+    match what {
+        0 => { let _ = s.app.on(.Tick) },
+        1 => s.on.rt.resize(cols, rows + 3),
+        2 => s.on.rt.resize(cols, rows),
+        3 => { s.app.up += 2 },
+        4 => { s.app.up = 0 },
+        5 => { let _ = click_mouse(mut s.app, terminal.MOUSE_PRESS, 8, 6); let _ = click_mouse(mut s.app, terminal.MOUSE_DRAG, 20, 8) },
+        6 => { let _ = click_mouse(mut s.app, terminal.MOUSE_RELEASE, 20, 8) },
+        _ => return,
+    }
+    s.whole()
+}
+
+priv fn grow_both(mut seed: u64) {
+    let full = "First words, which are there before the rest comes, and a few more of them.\n\n"
+    for _ in 0..pick(mut seed, 6) + 1 { full.push(TRICKY[pick(mut seed, TRICKY.len())]) }
+    let kind = ["text", "reasoning"][pick(mut seed, 2)]
+    let (cols, rows) = ([60u16, 100][pick(mut seed, 2)], [18u16, 40][pick(mut seed, 2)])
+    let (a, b) = both(cols, rows) { =>
+        let x = reading()
+        x.options.thinking = "show"
+        x.options.verbosity = "high"
+        x
+    }
+    let sid = a.app.chat.sid.clone()
+    for json in [
+        "{\"type\":\"session.execution.started\",\"data\":{\"sessionID\":\"$sid\"}}",
+        "{\"type\":\"session.step.started\",\"created\":6000,\"data\":{\"sessionID\":\"$sid\",\"assistantMessageID\":\"a9\",\"agent\":\"build\",\"model\":{\"id\":\"glm\",\"providerID\":\"zai\"}}}",
+        "{\"type\":\"session.$kind.started\",\"data\":{\"sessionID\":\"$sid\",\"assistantMessageID\":\"a9\",\"ordinal\":0}}",
+    ] { let _ = a.hear(json); let _ = b.hear(json) }
+    let at: u64 = 0
+    let quick: u64 = 0
+    while at < full.len() {
+        let to = std.num.min(full.len(), at + 1 + pick(mut seed, 30))
+        while !full.is_char_boundary(to) { to += 1 }
+        let json = "{\"type\":\"session.$kind.delta\",\"data\":{\"sessionID\":\"$sid\",\"assistantMessageID\":\"a9\",\"ordinal\":0,\"delta\":${quote(full[at..to].clone())}}}"
+        let _ = a.hear(json)
+        if b.hear(json) { quick += 1 }
+        // Now and then a turn of the spinner, another size, scrolling, or something selected.
+        let what = pick(mut seed, 14)
+        nudge(mut a, what, cols, rows)
+        nudge(mut b, what, cols, rows)
+        assert differs(a.on.rt.grid, b.on.rt.grid) == ""
+        at = to
+    }
+    assert quick > 0 && a.app.chat.messages[a.app.chat.messages.len() - 1].parts.len() == 1
+}
+
+test "a whole frame is drawn when something lies over the conversation or it is not at its end" {
+    let (_, b) = both(100, 40) { => reading() }
+    b.app.chat.running = true
+    b.whole()
+    assert b.app.only_grew("session.text.delta") && !b.app.only_grew("session.step.started")
+    b.app.up = 3
+    assert !b.app.only_grew("session.text.delta")
+    b.app.up = 0
+    b.app.tell(.Info, "Something")
+    b.whole()
+    assert !b.app.board.up && !b.app.only_grew("session.text.delta") && b.on.contains("Nothing more.")
+    b.app.forget_told()
+    b.app.menu = .Models
+    b.whole()
+    assert !b.app.board.up && b.on.contains("Nothing more.")
+}
+
+test "tabs down the side and a bar beside the conversation change nothing about that" {
+    for bar in [false, true] {
+        let (a, b) = both(140, 40) { =>
+            let x = reading()
+            x.set_option("tabs.layout", .Str { value: "vertical" })
+            x.options.scrollbar = bar
+            x.option_files.changed.clear()
+            x.follow_tabs()
+            x
+        }
+        let sid = a.app.chat.sid.clone()
+        a.whole()
+        b.whole()
+        assert b.app.tabs.rail.cols > 0 && b.app.board.up && differs(a.on.rt.grid, b.on.rt.grid) == ""
+        for json in [
+            "{\"type\":\"session.execution.started\",\"data\":{\"sessionID\":\"$sid\"}}",
+            "{\"type\":\"session.step.started\",\"created\":6000,\"data\":{\"sessionID\":\"$sid\",\"assistantMessageID\":\"a9\",\"agent\":\"build\",\"model\":{\"id\":\"glm\",\"providerID\":\"zai\"}}}",
+            "{\"type\":\"session.text.started\",\"data\":{\"sessionID\":\"$sid\",\"assistantMessageID\":\"a9\",\"ordinal\":0}}",
+        ] { let _ = a.hear(json); let _ = b.hear(json) }
+        for i in 0u64..60 {
+            let json = "{\"type\":\"session.text.delta\",\"data\":{\"sessionID\":\"$sid\",\"assistantMessageID\":\"a9\",\"ordinal\":0,\"delta\":\"Row $i of a reply with [a link](https://example.com/$i)\\n\\n\"}}"
+            let _ = a.hear(json)
+            // Its grip moves with each row, so all is drawn.
+            assert b.hear(json) != bar
+            assert differs(a.on.rt.grid, b.on.rt.grid) == ""
+        }
+    }
+}

@@ -1,0 +1,207 @@
+namespace engine
+
+// What the server does with sessions on a real disk, in a real repository, without any model.
+
+/// The folder that `try_in` made, as the one the program was started in.
+pub fn try_setup(y: Try) -> Setup {
+    let env = std.sys.EnvMap.from([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")]) ?? std.sys.EnvMap.empty()
+    Setup { place: y.place.clone(), env, auth_file: "${y.place.data}/auth.json", auto: true }
+}
+
+/// Saves a session with these messages.
+pub fn keep_session(y: Try, id: str, messages: Vec<Saved>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_info(y.place.data, SessionInfo { id: id.clone(), directory: y.place.root.clone(), title: "Tidy up", provider: "acme", model: "m1", created: 5, updated: 5 })?
+    for m in messages { save_message(y.place.data, id, m)? }
+}
+
+pub fn prompted(id: str, text: str) -> Saved { Saved { id: id.clone(), kind: .User, text: text.clone(), created: 1 } }
+pub fn answered(id: str, text: str, cost: u64) -> Saved { Saved { id: id.clone(), kind: .Assistant, pieces: [.Text { text: text.clone() }], finish: .Stop, created: 1, completed: 2, cost, tokens: Tokens { input: cost, output: 1 } } }
+
+/// The IDs of a session's messages, as the server gives them.
+priv fn kept_ids(mut p: Person, sid: str) -> str {
+    let v = p.get("/api/session/$sid/message?limit=0")
+    let list = v.get_view("data") ?? return "?"
+    std.text.join([ocb.text_at(list.at(i) ?? std.json.Value.Null, "id") for i in 0..list.len()], " ")
+}
+
+/// Asks for something and gives the status and what is under `data`, or what went wrong.
+pub fn Person.tries(mut p: Person, method: str, path: str, body: str = "") -> (u16, std.json.Value) {
+    let (code, text) = p.ask(method, path, body)
+    let v = std.json.Value.parse(text) ?? std.json.Value.Null
+    (code, v.get("data") ?? v)
+}
+
+/// The files of a difference, each with what happened to it and how many lines came.
+pub fn file_names(v: std.json.Value) -> str { std.text.join(["${ocb.text_at(v.at(i) ?? std.json.Value.Null, "status")} ${ocb.text_at(v.at(i) ?? std.json.Value.Null, "file")} ${ocb.num_at(v.at(i) ?? std.json.Value.Null, "additions")}" for i in 0..v.len()], ", ") }
+
+test "undo, redo and the next prompt, as the server does them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Live } {
+        assert trying(PLAIN, "") { y =>
+            let one = Saved { cost: 30, ..y.step("echo 1 >> a.txt; echo new > new.txt", ["a.txt", "new.txt"]) }
+            let two = Saved { cost: 4, ..y.step("rm src/one.txt; echo secret > x.log") }
+            assert (try keep_session(y, "ses_a", [prompted("msg_1", "change it"), one, answered("msg_1b", "Changed", 1), prompted("msg_2", "and that"), two, answered("msg_2b", "Done", 2)])).is_ok()
+            let end = everything(y.place.root)
+            let git = git_print(y.place.root)
+            perform(try_setup(y)) { mut p =>
+                let at = "/api/session/ses_a"
+                assert p.tries("POST", "$at/revert/stage", "{\"messageID\":\"msg_9\"}").0 == 404
+                assert p.tries("DELETE", "$at/revert").0 == 204
+                let (code, last) = p.tries("POST", "$at/revert/stage", "{\"messageID\":\"msg_2\"}")
+                assert code == 200 && ocb.text_at(last, "messageID") == "msg_2" && ocb.text_at(last, "left").is_empty()
+                let first = (last.get("files") ?? std.json.Value.Null).at(0) ?? std.json.Value.Null
+                assert file_names(last.get("files") ?? std.json.Value.Null) == "added src/one.txt 1" && ocb.text_at(first, "patch").starts_with("diff --git a/src/one.txt b/src/one.txt\nnew file mode 100644\n") && ocb.text_at(first, "patch").ends_with("+++ b/src/one.txt\n@@ -0,0 +1 @@\n+one\n")
+                let seen = p.sees("session.revert.staged")
+                assert ocb.text_at(seen.get("revert") ?? std.json.Value.Null, "messageID") == "msg_2"
+                assert sh(y.place.root, "cat src/one.txt; tail -1 a.txt") == "one\n1\n"
+                // A window that shows less than there is would take back more than it says.
+                let (late, words) = p.tries("POST", "$at/revert/stage", "{\"messageID\":\"msg_1\",\"seen\":\"msg_1\"}")
+                assert late == 409 && ocb.text_at(words, "_tag") == "SessionWentOnError" && sh(y.place.root, "tail -1 a.txt") == "1\n"
+                let (_, both) = p.tries("POST", "$at/revert/stage", "{\"messageID\":\"msg_1\",\"seen\":\"msg_2\"}")
+                assert both.get_view("files") is .Some(f) && f.len() == 3
+                assert sh(y.place.root, "git status --porcelain; cat x.log") == "secret\n"
+                // Still there until something else is asked for.
+                assert kept_ids(mut p, "ses_a").contains("msg_1") && under(p.tries("GET", at).1, "revert", "messageID") == "msg_1"
+                assert p.tries("DELETE", "$at/revert").0 == 204 && everything(y.place.root) == end
+                assert p.tries("GET", at).1.get_view("revert").is_none()
+                // Somebody changed one of them.
+                sh(y.place.root, "echo by hand >> a.txt")
+                let (no, why) = p.tries("POST", "$at/revert/stage", "{\"messageID\":\"msg_1\"}")
+                assert no == 409 && ocb.text_at(why, "message") == "Nothing was undone: a.txt was changed since" && (why.get("files") ?? std.json.Value.Null).encode() == "[\"a.txt\"]"
+                assert p.tries("GET", at).1.get_view("revert").is_none() && !y.t.dir.is_empty()
+                assert sh(y.place.root, "ls ../data/running") == ""
+                // The messages alone.
+                let (yes, plain) = p.tries("POST", "$at/revert/stage", "{\"messageID\":\"msg_1\",\"files\":false}")
+                assert yes == 200 && plain.get_view("snapshot").is_none() && sh(y.place.root, "tail -1 a.txt") == "by hand\n"
+                assert p.tries("DELETE", "$at/revert").0 == 204
+                assert p.tries("POST", "$at/revert/stage", "{\"messageID\":\"msg_2\"}").0 == 200
+                assert p.tries("POST", "$at/revert/commit").0 == 204 && ocb.text_at(p.sees("session.revert.committed"), "to") == "msg_2"
+                assert p.count("session.revert.cleared") == 2 && kept_ids(mut p, "ses_a").ends_with(" msg_1b")
+                // What was undone was paid for.
+                assert ocb.money_at(p.tries("GET", at).1, "cost") == 37
+                assert sh(y.place.root, "ls src") == "one.txt\n"
+            }
+            assert git_print(y.place.root) == git
+            // Another start finds the same.
+            assert load_session(y.place.data, "ses_a") is .Some(s) && s.messages.len() == 3 && s.info.revert.is_empty() && s.more.cost == 6
+        }
+    }
+}
+
+test "an undo that was cut short is finished before the next prompt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Live } {
+        assert trying(PLAIN, "") { y =>
+            let one = y.step("echo 1 >> a.txt; echo new > new.txt; rm src/one.txt")
+            assert (try keep_session(y, "ses_a", [prompted("msg_1", "change it"), one, answered("msg_1b", "Changed", 1)])).is_ok()
+            perform(try_setup(y)) { mut p => assert p.tries("POST", "/api/session/ses_a/revert/stage", "{\"messageID\":\"msg_1\"}").0 == 200 }
+            // As a kill would have left it: said, and done in part.
+            let info = (load_session(y.place.data, "ses_a") ?? { assert false; return }).info
+            assert (try save_info(y.place.data, SessionInfo { revert: "${info.revert[..info.revert.len() - 1]},\"pending\":true}", ..info.clone() })).is_ok()
+            sh(y.place.root, "echo new > new.txt; rm src/one.txt")
+            perform(try_setup(y)) { mut p => assert p.tries("POST", "/api/session/ses_a/revert/commit").0 == 204 }
+            assert sh(y.place.root, "git status --porcelain") == ""
+            assert load_session(y.place.data, "ses_a") is .Some(s) && s.messages.is_empty()
+        }
+        // Without snapshots the messages go, and it is said that the files stay.
+        let t = std.test.TempDir.with_prefix("ocb-undo")?
+        defer std.test.TempDir.close_quiet(move t)
+        let b = std.sys.Fs.resolve(t.path())?
+        std.sys.Fs.make_dir_all("$b/p")?
+        let y = Try { t: Trees { dir: "", top: "$b/p", scope: "", git: "" }, place: Place { root: "$b/p", home: "$b/home", data: "$b/data" } }
+        keep_session(y, "ses_b", [prompted("msg_1", "change it"), Saved { id: "msg_2", kind: .Assistant, pieces: [call_piece("shell", "{}")], completed: 2 }])?
+        perform(try_setup(y)) { mut p =>
+            let (code, said) = p.tries("POST", "/api/session/ses_b/revert/stage", "{\"messageID\":\"msg_1\"}")
+            assert code == 200 && ocb.text_at(said, "left") == NO_REPOSITORY
+        }
+    }
+}
+
+test "a prompt settles what was undone in another window" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Live } {
+        assert trying(PLAIN, "") { y =>
+            assert (try keep_session(y, "ses_a", [prompted("msg_1", "one"), answered("msg_1b", "1", 1), prompted("msg_2", "two"), answered("msg_2b", "2", 2)])).is_ok()
+            perform(try_setup(y)) { mut p =>
+                assert p.tries("GET", "/api/session/ses_a").0 == 200
+                let info = (load_session(y.place.data, "ses_a") ?? { assert false; return }).info
+                assert (try save_info(y.place.data, SessionInfo { revert: "{\"messageID\":\"msg_2\",\"files\":[]}", ..info.clone() })).is_ok()
+                let _ = p.tries("POST", "/api/session/ses_a/prompt", "{\"text\":\"three\"}")
+                assert ocb.text_at(p.sees("session.revert.committed"), "to") == "msg_2"
+                let ids = kept_ids(mut p, "ses_a")
+                assert ids.contains("msg_1b") && !ids.contains("msg_2")
+            }
+        }
+    }
+}
+
+test "what a turn changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Live } {
+        assert trying(PLAIN, "") { y =>
+            let one = y.step("echo 1 >> a.txt", ["a.txt"])
+            sh(y.place.root, "echo by hand > hand.txt")
+            let two = y.step("echo 2 >> a.txt; printf 'x\\0y' > data.bin")
+            let three = y.step("echo 3 > c.txt")
+            assert (try keep_session(y, "ses_a", [prompted("msg_1", "a"), one, prompted("msg_1b", "also"), two, answered("msg_1c", "Done", 1), prompted("msg_2", "c"), three, answered("msg_2b", "Done", 1)])).is_ok()
+            perform(try_setup(y)) { mut p =>
+                assert file_names(p.tries("GET", "/api/session/ses_a/diff").1) == "added c.txt 1"
+                let all = p.tries("GET", "/api/session/ses_a/diff?from=msg_1b").1
+                assert file_names(all) == "modified a.txt 2, added data.bin 0"
+                // All of the file, unless less is asked for.
+                assert ocb.text_at(all.at(0) ?? std.json.Value.Null, "patch").contains("\n hello\n world\n+1\n+2\n") && ocb.text_at(all.at(1) ?? std.json.Value.Null, "patch").is_empty()
+                assert !ocb.text_at(p.tries("GET", "/api/session/ses_a/diff?from=msg_1&context=0").1.at(0) ?? std.json.Value.Null, "patch").contains(" hello")
+                assert file_names(p.tries("GET", "/api/session/ses_a/diff?from=msg_1&to=msg_2").1) == "modified a.txt 2, added c.txt 1, added data.bin 0"
+                assert p.tries("GET", "/api/session/ses_a/diff?from=msg_2&to=msg_1").0 == 400 && p.tries("GET", "/api/session/ses_a/diff?from=msg_1c").0 == 400 && p.tries("GET", "/api/session/ses_a/diff?from=msg_7").0 == 404
+            }
+        }
+    }
+}
+
+test "copies, names, the archive and other folders" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Live } {
+        assert fork_title("A") == "A (fork #1)" && fork_title("A (fork #1)") == "A (fork #2)" && fork_title("A (fork #x)") == "A (fork #x) (fork #1)" && fork_title("") == ""
+        assert trying("$PLAIN; mkdir ../other", "") { y =>
+            assert (try keep_session(y, "ses_a", [prompted("msg_1", "one"), answered("msg_1b", "First", 10), prompted("msg_2", "two"), answered("msg_2b", "Second", 20)])).is_ok()
+            assert (try save_info(y.place.data, SessionInfo { id: "ses_kid", directory: y.place.root.clone(), parent: "ses_a", title: "Kid" })).is_ok()
+            perform(try_setup(y)) { mut p =>
+                let (_, whole) = p.tries("POST", "/api/session/ses_a/fork", "{}")
+                let id = ocb.text_at(whole, "id")
+                assert ocb.text_at(whole, "title") == "Tidy up (fork #1)" && under(whole, "fork", "sessionID") == "ses_a"
+                // Its model is told that it is one.
+                assert kept_ids(mut p, id).starts_with("msg_1 msg_1b msg_2 msg_2b msg_") && p.tries("GET", "/api/session/$id/message").1.encode().contains("Fork notice") && ocb.money_at(p.tries("GET", "/api/session/$id").1, "cost") == 0
+                let boundary = p.sees("session.forked").get("boundary") ?? std.json.Value.Null
+                assert ocb.text_at(boundary, "type") == "through" && ocb.text_at(boundary, "messageID") == "msg_2b"
+                let part = ocb.text_at(p.tries("POST", "/api/session/$id/fork", "{\"before\":\"msg_2\"}").1, "id")
+                assert kept_ids(mut p, part).starts_with("msg_1 msg_1b msg_") && !kept_ids(mut p, part).contains("msg_2")
+                assert p.tries("POST", "/api/session/ses_a/fork", "{\"before\":\"msg_1\"}").0 == 200 && p.tries("POST", "/api/session/ses_a/fork", "{\"before\":\"msg_7\"}").0 == 404
+                assert p.tries("POST", "/api/session/ses_kid/fork", "{}").0 == 400
+                // One of its own can go and the other stays.
+                assert p.tries("DELETE", "/api/session/ses_a/revert").0 == 204 && p.tries("DELETE", "/api/session/$id").0 == 204
+                assert kept_ids(mut p, part).starts_with("msg_1 msg_1b msg_") && !kept_ids(mut p, part).contains("msg_2")
+                assert p.tries("PATCH", "/api/session/$part", "{\"title\":\" Another \",\"archived\":true}").0 == 204
+                assert ocb.text_at(p.sees("session.renamed"), "title") == "Another" && ocb.text_at(p.sees("session.archived"), "sessionID") == part
+                assert p.tries("PATCH", "/api/session/$part", "{\"archived\":true}").0 == 204 && p.count("session.archived") == 1
+                assert p.tries("PATCH", "/api/session/ses_kid", "{\"title\":\"\"}").0 == 400
+                assert p.tries("POST", "/api/session/ses_a/move", "{\"directory\":\"../other\"}").0 == 204
+                assert under(p.sees("session.moved"), "location", "directory").ends_with("/other") && under(p.tries("GET", "/api/session/ses_kid").1, "location", "directory").ends_with("/other")
+                assert p.tries("POST", "/api/session/ses_a/move", "{\"directory\":\"../no\"}").0 == 400 && p.tries("POST", "/api/session/ses_a/move", "{\"directory\":\"/etc/hosts\"}").0 == 400
+            }
+        }
+    }
+}
+
+test "a report waits while prompts are undone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("ocb-undo")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path().clone()
+        with_hub(stage_setup(dir, false)) { h =>
+            h.make_session(SessionInfo { id: "ses_1", directory: dir.clone(), revert: "{\"messageID\":\"msg_1\",\"files\":[]}" }) ?? ()
+            Curtain.open { mut s => s.sessions[0].messages = [prompted("msg_1", "one"), answered("msg_2", "Yes", 1)] }
+            let _ = h.report("ses_1", "The child is done", "a child")
+            // Nothing starts, and nothing is lost.
+            assert h.state.with({ mut s => s.lives.is_empty() && s.arriving.is_empty() })
+            assert Parts.queued("${dir}/data", "ses_1").len() == 1
+            let todo: Vec<Job> = []
+            assert h.answer(Call { number: 1, method: "DELETE", path: "/api/session/ses_1/revert", body: "" }, mut todo).0 == 204
+            assert todo.len() == 1 && todo[0] is .Run { sid, .. } && sid == "ses_1" && !h.is_undone("ses_1")
+        }
+    }
+}

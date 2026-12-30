@@ -1,0 +1,230 @@
+namespace engine
+
+/// A project with a few files to search.
+priv fn make_tree(base: str) -> Place needs { std.sys.Fs } fails { std.sys.IoError } {
+    let place = make_place(base)?
+    let root = place.root
+    for d in ["src/deep", "node_modules/x", "build", ".hidden"] { std.sys.Fs.make_dir_all("$root/$d")? }
+    std.sys.write_text("$root/.gitignore", "node_modules\n/build/\n*.log\n!keep.log\n")?
+    let files = [
+        ("src/one.ts", "import x\nconst needle = 1\nneedle()\n"), ("src/deep/two.tsx", "// Needle\r\nneedle\r\n"), ("src/three.js", "nothing\n"),
+        ("node_modules/x/i.ts", "needle\n"), ("build/o.ts", "needle\n"), ("a.log", "needle\n"), ("keep.log", "needle\n"), (".hidden/h.ts", "needle\n"),
+    ]
+    for f in files { std.sys.write_text("$root/${f.0}", f.1)? }
+    place
+}
+
+priv fn age(path: str, stamp: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = std.sys.Process.run(command_of("touch", ["-t", stamp.clone(), path.clone()]))?
+}
+
+// --- glob ---
+
+test "glob finds files newest first and respects .gitignore" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("glob")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_tree(t.path())?
+        let root = place.root
+        age("$root/src/one.ts", "202501010000")?
+        age("$root/src/deep/two.tsx", "202503010000")?
+        age("$root/src/three.js", "202502010000")?
+        let o = call("glob", r#"{"pattern":"src/**/*.{ts,tsx,js}"}"#, place)
+        assert o == Outcome { text: "$root/src/deep/two.tsx\n$root/src/three.js\n$root/src/one.ts", metadata: "{\"count\":3,\"truncated\":false}" }
+        // A pattern without a slash matches names at any depth, ignored and hidden files aside.
+        assert text_from("glob", r#"{"pattern":"*.ts"}"#, place) == "$root/src/one.ts"
+        assert text_from("glob", r#"{"pattern":"*.ts","hidden":true}"#, place).contains("$root/.hidden/h.ts")
+        assert text_from("glob", r#"{"pattern":"*.log"}"#, place) == "$root/keep.log"
+        assert text_from("glob", r#"{"pattern":"./src/*.ts"}"#, place) == "$root/src/one.ts"
+        assert text_from("glob", r#"{"pattern":"*.ts","path":"src"}"#, place) == "$root/src/one.ts"
+        assert text_from("glob", r#"{"pattern":"*.zig"}"#, place) == "No files found"
+        assert !text_from("glob", r#"{"pattern":"**","hidden":true}"#, place).contains("/.git/")
+    }
+}
+
+test "glob keeps the newest when there are more than asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("glob")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        let root = place.root
+        for i in 0..700 { std.sys.Fs.close(std.sys.Fs.open("$root/src/f$i.x", .CreateNew)?)? }
+        age("$root/src/f650.x", "203001010000")?
+        age("$root/src/f3.x", "203101010000")?
+        let o = call("glob", r#"{"pattern":"*.x","limit":2}"#, place)
+        assert o.text == "$root/src/f3.x\n$root/src/f650.x\n\n(Results are truncated: showing first 2 results. Consider using a more specific path or pattern.)"
+        assert o.metadata == "{\"count\":2,\"truncated\":true}"
+        assert json_of(call("glob", r#"{"pattern":"*.x"}"#, place).metadata) == json_of("{\"count\":100,\"truncated\":true}")
+    }
+}
+
+test "searches say what is wrong with where they should look" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("glob")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        assert refusal("glob", r#"{"pattern":"*","path":"a.txt"}"#, place) == "Search path is not a directory: a.txt"
+        assert refusal("glob", r#"{"pattern":"*","path":"gone"}"#, place) == "Search path does not exist: gone"
+        assert refusal("grep", r#"{"pattern":"x","path":"gone"}"#, place) == "Search path does not exist: gone"
+        assert refusal("glob", "{}", place) == "Invalid arguments for glob: \"pattern\" must be a string"
+        assert refusal("grep", r#"{"pattern":""}"#, place) == "Pattern must not be empty"
+        assert refusal("grep", r#"{"pattern":"a("}"#, place).starts_with("Invalid regex pattern: ")
+        assert refusal("glob", r#"{"pattern":"src/[ab"}"#, place) == "Invalid glob in pattern 'src/[ab': unclosed character class; missing ']'"
+        assert text_from("glob", r#"{"pattern":""}"#, place).contains("/a.txt")
+        // Lines are searched one by one.
+        assert text_from("grep", r#"{"pattern":"a\\nb"}"#, place) == "No matches found"
+    }
+}
+
+// --- grep ---
+
+test "grep groups matches by file and respects .gitignore" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grep")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_tree(t.path())?
+        let root = place.root
+        let o = call("grep", r#"{"pattern":"needle","path":"src"}"#, place)
+        assert o == Outcome {
+            text: "Found 3 matches\n$root/src/deep/two.tsx:\n  Line 2: needle\r\n\n\n$root/src/one.ts:\n  Line 2: const needle = 1\n\n  Line 3: needle()\n",
+            metadata: "{\"matches\":3,\"truncated\":false}",
+        }
+        let all = text_from("grep", r#"{"pattern":"needle"}"#, place)
+        assert all.contains("$root/.hidden/h.ts:") && all.contains("$root/keep.log:")
+        assert !all.contains("node_modules") && !all.contains("/build/") && !all.contains("a.log")
+        assert text_from("grep", r#"{"pattern":"absent"}"#, place).starts_with("No matches found")
+        assert text_from("grep", r#"{"pattern":"needle","path":"build/o.ts"}"#, place) == "Found 1 matches\n$root/build/o.ts:\n  Line 1: needle\n"
+    }
+}
+
+test "grep understands expressions, literal text, case and file filters" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grep")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_tree(t.path())?
+        let cases = [
+            // The end of a Windows line is part of it.
+            (r#"{"pattern":"^needle$","path":"src"}"#, 0u64),
+            (r#"{"pattern":"^needle\\r$","path":"src"}"#, 1),
+            (r#"{"pattern":"^needle","path":"src"}"#, 2),
+            (r#"{"pattern":"needle\\(\\)$","path":"src"}"#, 1),
+            (r#"{"pattern":"needle()","literal":true,"path":"src"}"#, 1),
+            (r#"{"pattern":"import|const","path":"src"}"#, 2),
+            (r#"{"pattern":"import|const","literal":true,"path":"src"}"#, 0),
+            (r#"{"pattern":"NEEDLE","path":"src"}"#, 0),
+            (r#"{"pattern":"NEEDLE","caseSensitive":false,"path":"src"}"#, 4),
+            (r#"{"pattern":"needle","include":"*.tsx","path":"src"}"#, 1),
+            (r#"{"pattern":"needle","include":"*.{ts,js}","path":"src"}"#, 2),
+            (r#"{"pattern":"\\bx\\b","path":"src"}"#, 1),
+            (r#"{"pattern":"\\w+\\s=\\s\\d","path":"src"}"#, 1),
+        ]
+        for c in cases { assert ocb.num_at(json_of(call("grep", c.0, place).metadata), "matches") == c.1 }
+    }
+}
+
+test "literal text may hold any character" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grep")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        let odd = "a\\b.c+d*e?(f)|[g]{h}^i$$j#k&l-m~n/o é \"p\""
+        std.sys.write_text("${place.root}/odd", "plain\n$odd\naXbXc\n")?
+        for part in [odd, "b.c", "(f)|[g]", "{h}^i$$j", "é \"p", "\\b"] {
+            let o = call("grep", "{\"pattern\":${ocb.quote(part)},\"literal\":true,\"path\":\"odd\"}", place)
+            assert o.text.starts_with("Found 1 matches") && o.text.contains("Line 2: ")
+        }
+    }
+}
+
+test "grep passes over secrets it was not asked about, links and binary files" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grep")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = t.path()
+        let place = make_place(base)?
+        let root = place.root
+        std.sys.write_text("$root/.env", "KEY=made-up\n")?
+        std.sys.write_text("$root/src/prod.ENV", "KEY=made-up\n")?
+        std.sys.write_text("$base/other/lib/c.txt", "KEY=outside\n")?
+        std.sys.Fs.symlink("$base/other", "$root/out")?
+        std.sys.Fs.symlink("$base/other/lib/c.txt", "$root/link.txt")?
+        std.sys.Fs.write("$root/bin", b"KEY=\x00\n")?
+        let _ = std.sys.Process.run(command_of("mkfifo", ["$root/pipe"]))?
+        let o = call("grep", r#"{"pattern":"KEY"}"#, place)
+        assert o.text == "No matches found\n\n(Did not search 2 .env files. To search one, give its path.)"
+        assert text_from("grep", r#"{"pattern":"KEY","path":".env"}"#, place).ends_with("  Line 1: KEY=made-up\n")
+        // Named, a binary file is searched.
+        assert text_from("grep", r#"{"pattern":"KEY","path":"bin"}"#, place).starts_with("Found 1 matches")
+        // A project that holds the engine's data does not have its keys searched.
+        let wide = Place { root: "$base/home", home: "$base/home", data: "$base/home/.data" }
+        std.sys.write_text("$base/home/.data/auth.json", "KEY=made-up\n")?
+        assert text_from("grep", r#"{"pattern":"KEY"}"#, wide) == "No matches found"
+    }
+}
+
+test "the engine's keys are not searched, however the folder above them is spelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grep")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = t.path()
+        let place = Place { root: "$base/proj", home: "$base/home", data: "$base/home/.local/share/ocb" }
+        for d in [place.root.clone(), "${place.data}/sub"] { std.sys.Fs.make_dir_all(d)? }
+        for f in ["auth.json", "sub/b.txt"] { std.sys.write_text("${place.data}/$f", "KEY=made-up\n")? }
+        for dir in ["$base/home/.local", "$base/home/.LOCAL", "$base/HOME", "/System/Volumes/Data$base/home", "~/.local/SHARE", base.clone()] {
+            assert text_from("grep", "{\"pattern\":\"KEY\",\"path\":${ocb.quote(dir)}}", place) == "No matches found"
+        }
+        // Another person's spelling of the data directory changes nothing either.
+        let odd = Place { data: "$base/HOME/.local/share/OCB", ..place.clone() }
+        assert text_from("grep", "{\"pattern\":\"KEY\",\"path\":${ocb.quote(base)}}", odd) == "No matches found"
+    }
+}
+
+test "grep stops at the limit and shortens long lines around the match" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grep")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        let root = place.root
+        std.sys.write_text("$root/src/many", numbered(1, 1_000))?
+        let o = call("grep", r#"{"pattern":"line","path":"src","limit":3}"#, place)
+        assert o.text == "Found 3 matches\n$root/src/many:\n  Line 1: line 1\n\n  Line 2: line 2\n\n  Line 3: line 3\n\n\n(Results are truncated: showing first 3 results. Consider using a more specific path or pattern.)"
+        assert o.metadata == "{\"matches\":3,\"truncated\":true}"
+        let pad = std.text.repeat("é", 5_000)
+        std.sys.write_text("$root/src/long", "$pad HIT $pad HIT\n")?
+        let long = text_from("grep", r#"{"pattern":"HIT","path":"src/long"}"#, place)
+        assert long.contains("Line 1 (2 matches, showing the first): ...é") && long.contains("é HIT é") && long.ends_with("é...")
+        assert long.len() < 2_300 && !long.contains("\u{fffd}")
+        // Together the results stay under 50 KB.
+        std.sys.write_text("$root/src/wide", std.text.repeat("WIDE ${std.text.repeat("x", 1_500)}\n", 90))?
+        let wide = call("grep", r#"{"pattern":"WIDE"}"#, place)
+        assert wide.text.len() <= 51_200 && wide.text.contains("(Results are truncated: showing first 3") && ocb.flag_at(json_of(wide.metadata), "truncated")
+    }
+}
+
+test "grep counts lines across the pieces a large file is read in" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("grep")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_place(t.path())?
+        let text = numbered(1, 100_000)
+        std.sys.write_text("${place.root}/big", "${text}the end")?
+        for n in [1u64, 25_000, 60_001, 99_999] {
+            assert text_from("grep", "{\"pattern\":\"^line $n$$\",\"path\":\"big\"}", place).ends_with("\n  Line $n: line $n\n")
+        }
+        assert text_from("grep", r#"{"pattern":"end$","path":"big"}"#, place).ends_with("\n  Line 100001: the end")
+    }
+}
+
+test "searches notice stop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("stop")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let place = make_tree(t.path())?
+        let stop = std.sync.Atomic.new(true)
+        for args in [r#"{"pattern":"needle"}"#, r#"{"pattern":"needle","path":"src/one.ts"}"#] {
+            let o = run_tool("grep", json_of(args), place, stop, { _ => })
+            assert o == Outcome { text: "Search interrupted by the user.", failed: true }
+        }
+        assert run_tool("glob", json_of(r#"{"pattern":"*"}"#), place, stop, { _ => }).text == "Search interrupted by the user."
+    }
+}

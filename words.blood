@@ -1,0 +1,279 @@
+namespace ocb
+
+// The person's own words: skills, settings, status and help.
+
+/// A skill, as the lists show it.
+@derive(Eq, Show)
+pub struct SkillRow { pub id: str, pub name: str, pub about: str }
+
+/// A folder beside the project that goes by a name.
+@derive(Eq, Show)
+pub struct ReferenceRow { pub name: str, pub path: str, pub hidden: bool = false, pub repository: str = "" }
+
+/// How far a list is that is only asked for when somebody needs it.
+@derive(Copy, Eq, Show)
+pub enum Knows { Nothing, Asked, All, Failed }
+
+/// What this part keeps.
+pub struct WordsState {
+    pub skills: Vec<SkillRow> = []
+    pub references: Vec<ReferenceRow> = []
+    pub knows_skills: Knows = .Nothing
+    pub knows_references: Knows = .Nothing
+    /// The folder that both are of.
+    of: str = ""
+    /// The highlighted setting, and whether the list of themes was opened from there.
+    on: str = ""
+    pub from_settings: bool = false
+    /// What /debug says, once somebody wanted to know, and whether it was copied.
+    facts: Vec<(str, str)> = []
+    copied: bool = false
+    // What has to be done outside the program: see `words_tend`.
+    look: bool = false
+    docs: bool = false
+}
+
+/// Runs one of this part's commands. `None` when it does nothing.
+fn App.words_run(mut a: App, id: str, text: str) -> Option<tui.Action> {
+    match id {
+        "prompt.skills" => a.show(.Skills),
+        "opencode.settings" => a.show_settings(""),
+        "opencode.status" => a.show(.Status),
+        "opencode.debug" => a.show(.Debug),
+        "help.show" => a.show(.Help),
+        "docs.open" => { a.close_menu(); a.words.docs = true },
+        "location.reload" => {
+            a.close_menu()
+            a.tell(.Info, "Reloading configuration…", ms: WAITING_MS)
+            let here = a.here()
+            a.ask_part(.Words, .Post, "/api/location/reload?$here", "", "reload")
+        },
+        _ => return .None,
+    }
+    .Some(.Redraw)
+}
+
+/// Whether one of this part's commands can be used now.
+fn App.words_ready(a: App, id: str) -> bool { id is "prompt.skills" | "opencode.settings" | "opencode.status" | "opencode.debug" | "help.show" | "docs.open" || (id == "location.reload" && a.online) }
+
+/// The title of a command when it says more than the table, such as "Hide sidebar".
+fn App.words_title(a: App, id: str) -> Option<str> { .None }
+
+fn App.words_look(a: App, m: Menu) -> ListLook {
+    if m == .Settings { return ListLook { title: "Settings", hint: "Search settings", in_title: true, groups: true } }
+    let empty = match a.words.knows_skills { .All => if a.words.skills.is_empty() { "No skills available" } else { "No skills found" }, .Failed => "Could not load skills. Close and reopen Skills to try again.", _ => "Loading skills…" }
+    ListLook { title: "Skills", empty, wide: 88 }
+}
+
+fn App.words_items(a: App, m: Menu) -> Vec<Item> {
+    if m == .Settings { return [a.setting_item(s) for s in SETTINGS] }
+    if m != .Skills { return [] }
+    let wide: u64 = 0
+    for s in a.words.skills { wide = std.num.max(wide, width_of(tidy(s.name))) }
+    [Item { key: s.id.clone(), label: "${tidy(s.name)}${std.text.repeat(" ", wide - width_of(tidy(s.name)))}", note: in_a_line(s.about), more: in_a_line(s.about) } for s in a.words.skills]
+}
+
+/// A text without its line breaks and with single blanks.
+fn in_a_line(text: str) -> str { std.text.join([w.clone() for w in text.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") if !w.is_empty()], " ") }
+
+/// A menu of this part has just opened.
+fn App.words_opened(mut a: App, m: Menu) {
+    match m {
+        .Skills => a.ask_skills(),
+        .Settings => { a.looks.scan = true; a.words.from_settings = false; if a.words.on.is_empty() { a.words.on = SETTINGS[0].path.clone() } },
+        .Status => if a.online { a.ask_servers() },
+        .Debug => { a.words.facts = []; a.words.copied = false; a.words.look = true },
+        _ => {},
+    }
+}
+
+/// Another entry of the open menu is highlighted now.
+fn App.words_moved(mut a: App, m: Menu) {
+    if m != .Settings { return }
+    let old = a.words.on.clone()
+    a.words.on = if a.at < a.items.len() { a.items[a.at].key.clone() } else { "" }
+    let on = a.words.on.clone()
+    for i in 0..a.items.len() {
+        let key = a.items[i].key.clone()
+        if key != old && key != on { continue }
+        if setting_at(key) is .Some(s) { a.items[i].end = a.setting_end(s) }
+    }
+}
+
+/// An entry was chosen, or a text was typed in a box that asks for one. The menu is closed already.
+fn App.words_picked(mut a: App, m: Menu, key: str) -> tui.Action {
+    match m {
+        .Skills => a.put_skill(key),
+        .Settings => {
+            if key == "theme.name" { a.show(.Themes); a.words.from_settings = true; return .Redraw }
+            a.menu = .Settings
+            a.change_setting(key, true)
+        },
+        _ => {},
+    }
+    .Redraw
+}
+
+/// The menu was left without choosing anything.
+fn App.words_left(mut a: App, m: Menu) { a.words.on = "" }
+
+/// A key in an open menu, before those of the table. `None` leaves it to them, and then to the text box.
+fn App.words_key(mut a: App, m: Menu, code: u32, mods: u8, kind: u8) -> Option<tui.Action> {
+    if m == .Settings && mods == 0 && (code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT) {
+        let on = if a.at < a.items.len() { a.items[a.at].key.clone() } else { "" }
+        a.change_setting(on, code == terminal.KEY_RIGHT)
+        return .Some(.Redraw)
+    }
+    if m == .Debug && mods == 0 && code == 'c' {
+        a.copy_text(std.text.join(["${f.0}: ${f.1}" for f in a.words.facts], "\n"), "Debug info copied to clipboard")
+        a.words.copied = true
+        return .Some(.Redraw)
+    }
+    // Nothing is typed there.
+    if m is .Status | .Help | .Debug && is_text_key(code, mods) { return .Some(.None) }
+    .None
+}
+
+/// A paste into a menu that is not a list, `over` when it was too large to keep. False leaves it to the text box.
+fn App.words_paste(mut a: App, m: Menu, text: str, over: bool) -> bool { m is .Status | .Help | .Debug }
+
+/// Draws a menu that is not a list.
+fn App.words_page(mut a: App, m: Menu, cols: u64, rows: u64, mut v: tui.View<Msg>) {
+    let p = a.colors
+    let wide = std.num.min(if m == .Debug { 88 } else { 60 }, if cols > 4 { cols - 4 } else { cols })
+    let (title, close) = match m { .Status => ("Status", "esc"), .Help => ("Help", "esc/enter"), _ => ("Debug", "esc") }
+    v.overlay("words", tui.Overlay { width: cells(wide), background: p.panel, padding: .xy(2, 1), backdrop_alpha: p.veil() }) { mut v =>
+        v.row(tui.Box { width: .Fill }) { mut v =>
+            v.text(title, .{ foreground: p.ink(.Base), bold: true })
+            v.spacer(.Fill, .Hug)
+            v.text(close, .{ foreground: p.ink(.Muted) })
+        }
+        if m == .Debug { v.text("Share this when reporting an issue", .{ foreground: p.ink(.Muted) }) }
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        match m {
+            .Help => {
+                v.text("Press ${a.shown_keys("command.palette.show")} to see all available actions and commands in any context.", .{ foreground: p.ink(.Muted), wrap: true, width: .Fill })
+                v.spacer(.Hug, .Fixed { cells: 1 })
+                v.row(tui.Box { width: .Fill }) { mut v => v.spacer(.Fill, .Hug); draw_hint(p, "ok", "enter", mut v) }
+            },
+            .Status => {
+                let n = a.servers.list.len()
+                v.text(if n == 0 { "No MCP servers" } else { "$n MCP server${if n == 1 { "" } else { "s" }}" }, .{ foreground: p.ink(.Base) })
+                for s in a.servers.list {
+                    let (ink, says): (Ink, str) = match s.status { "connected" => (.Added, "Connected"), "failed" => (.Error, s.error.clone()), "needs_auth" => (.Warn, "Needs authentication: ${s.error}"), "disabled" => (.Muted, "Disabled in configuration"), _ => (.Muted, s.status.clone()) }
+                    v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+                        v.text("•", .{ foreground: p.ink(ink) })
+                        v.text(tidy(s.name), .{ foreground: p.ink(.Base), bold: true })
+                        v.text(tidy(says), .{ foreground: p.ink(.Muted), wrap: true, width: .Fill })
+                    }
+                }
+            },
+            _ => {
+                for f in a.words.facts {
+                    v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+                        v.text(f.0, .{ foreground: p.ink(.Muted), width: cells(10) })
+                        v.text(tidy(f.1), .{ foreground: p.ink(.Base), wrap: true, width: .Fill })
+                    }
+                }
+                v.spacer(.Hug, .Fixed { cells: 1 })
+                v.row(tui.Box { width: .Fill }) { mut v => v.spacer(.Fill, .Hug); draw_hint(p, if a.words.copied { "✓ copied" } else { "copy" }, "c", mut v) }
+            },
+        }
+    }
+}
+
+/// The answer to what `ask_part` asked. `ok` is false when it was refused, and `body` says why.
+fn App.words_replied(mut a: App, what: str, ok: bool, body: str, about: str) {
+    if what == "reload" { if ok { a.tell(.Success, "Configuration reloaded") } else { a.tell(.Error, why_of(body)) }; return }
+    if what == "listed" { a.reference_listed(ok, body, about); return }
+    // For a folder that is not the one on the screen any more.
+    if about != a.words.of { return }
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    let rows: Vec<std.json.Value> = []
+    if v.get_view("data") is .Some(list) { for i in 0..(if list.is_array() { list.len() } else { 0 }) { if list.at_view(i) is .Some(x) { rows.push(x.to_owned()) } } }
+    match what {
+        "skills" => {
+            // Those there were are better than none.
+            if ok { a.words.skills = [SkillRow { id: text_at(x, "id"), name: text_at(x, "name"), about: text_at(x, "description") } for x in rows] }
+            a.words.knows_skills = if ok { .All } else { .Failed }
+        },
+        "references" => {
+            if ok { a.words.references = [ReferenceRow { name: text_at(x, "name"), path: text_at(x, "path"), hidden: flag_at(x, "hidden"), repository: if x.get_view("source") is .Some(s) { text_at(s, "repository") } else { "" } } for x in rows] }
+            a.words.knows_references = if ok { .All } else { .Failed }
+        },
+        _ => return,
+    }
+    if a.menu is .Skills | .Files { a.refill() }
+}
+
+/// Asks for the skills and the references of the folder on the screen, unless they are known.
+pub fn App.ask_named(mut a: App) {
+    let dir = a.work_dir()
+    if dir != a.words.of {
+        a.words.of = dir.clone()
+        a.words.knows_skills = .Nothing
+        a.words.knows_references = .Nothing
+        a.words.skills = []
+        a.words.references = []
+    }
+    if !a.online { return }
+    if a.words.knows_skills is .Nothing | .Failed { a.words.knows_skills = .Asked; a.ask_part(.Words, .Get, "/api/skill?${located(dir)}", "", "skills", dir) }
+    if a.words.knows_references is .Nothing | .Failed { a.words.knows_references = .Asked; a.ask_part(.Words, .Get, "/api/reference?${located(dir)}", "", "references", dir) }
+}
+
+/// The same for a list that shows them: what changed since counts.
+fn App.ask_skills(mut a: App) {
+    if a.words.knows_skills == .All { a.words.knows_skills = .Nothing }
+    a.ask_named()
+}
+
+/// An event of the server, about any session. `d` is its data.
+fn App.words_event(mut a: App, kind: str, d: std.json.Value) {
+    match kind {
+        "formatter.missing" => { a.tell(.Warning, "The formatter ${tidy(text_at(d, "name"))} is set up here but not installed, so files stay as they were written", ms: 10_000); return },
+        "skill.updated" => if a.words.knows_skills != .Nothing { a.words.knows_skills = .Nothing },
+        "reference.updated" => {
+            // Something that cannot be fetched.
+            a.tell(.Warning, tidy(text_at(d, "error")), ms: 10_000)
+            if a.words.knows_references != .Nothing { a.words.knows_references = .Nothing }
+        },
+        _ => return,
+    }
+    if a.menu is .Skills | .Files || a.input.text().contains("@") { a.ask_named() }
+}
+
+/// Notes for the row under the prompt, the most urgent first.
+fn App.words_notes(a: App) -> Vec<Note> { [] }
+
+/// A time that `wake_in` asked for has come.
+fn App.words_rang(mut a: App, alarm: Alarm) {}
+
+/// After every message and key: what has to be done outside the program.
+fn App.words_tend(mut a: App) needs { std.sys.Env, std.sys.Process } {
+    if std.mem.replace(mut a.words.docs, false) {
+        if !engine.open_in_browser("https://opencode.ai/docs", std.sys.Env.snapshot()) { a.tell(.Info, "The docs are at https://opencode.ai/docs") }
+    }
+    if std.mem.replace(mut a.words.look, false) { a.words.facts = a.facts() }
+}
+
+/// What helps whoever looks into a problem.
+fn App.facts(a: App) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "uname -rm; date -u +%Y-%m-%dT%H:%M:%SZ"]
+    let ran: Option<std.sys.Output> = (try std.sys.Process.run_status(cmd)).ok()
+    let lines = if ran is .Some(o) { o.stdout.trim().split("\n") } else { [] }
+    let (said, date) = if lines.len() == 2 { (lines[0].clone(), lines[1].clone()) } else { ("unknown", "unknown") }
+    let gap = said.find(" ") ?? said.len()
+    let mac = std.os.target() is .MacOs
+    let own = std.sys.Env.var_non_empty("TERM_PROGRAM") ?? std.sys.Env.var_non_empty("TERM") ?? "unknown"
+    let version = if std.sys.Env.var_non_empty("TERM_PROGRAM_VERSION") is .Some(x) { " $x" } else { "" }
+    let inside = if std.sys.Env.var_non_empty("TMUX").is_some() { " in tmux" } else if std.sys.Env.var_non_empty("STY").is_some() { " in screen" } else { "" }
+    [
+        ("Version", "ocb $VERSION, as OpenCode 2.6.6"),
+        ("Date", date),
+        ("OS", "${if mac { "macOS" } else { "Linux" }} ${said[..gap]}${if gap < said.len() { " (${said[gap + 1..]})" } else { "" }}"),
+        ("Terminal", "$own$version$inside"),
+        ("Session ID", if a.chat.sid.is_empty() { "n/a" } else { a.chat.sid.clone() }),
+        ("Model", if a.chat.model.is_empty() { "n/a" } else { "${a.chat.provider}/${a.chat.model}" }),
+    ]
+}

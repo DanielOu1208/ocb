@@ -1,0 +1,197 @@
+namespace ocb
+
+/// A reply with a list, taken apart the way the network task does it.
+priv fn listed(tag: Tag, body: str, about: str = "") -> Msg {
+    let found = Found {}
+    let cut = Cutter.new()
+    cut.feed(body) { d => found.add(tag, d) }
+    assert cut.whole
+    found.past.next = cut.next.clone()
+    .Listed { tag, about: about.clone(), found: Box.new(move found) }
+}
+
+priv fn ready() -> App {
+    let a = App.new("/Users/me/demo", "/Users/me")
+    a.recent = [("gone", "old"), ("zai", "glm")]
+    let _ = a.on(.Online)
+    a.outbox.clear()
+    let _ = a.on(listed(.Models, r#"{"data":[{"id":"glm","providerID":"zai","name":"GLM 5","type":"chat","enabled":true,"limit":{"context":1000000}},{"id":"kimi","providerID":"ms","name":"Kimi","type":"chat","enabled":true}]}"#))
+    let _ = a.on(listed(.Providers, r#"{"data":[{"id":"zai","name":"Z.AI"},{"id":"ms","name":"Moonshot"}]}"#))
+    let _ = a.on(listed(.Agents, r#"{"data":[{"id":"build","name":"Build","mode":"primary","hidden":false},{"id":"title","name":"Title","mode":"primary","hidden":true},{"id":"plan","name":"Plan","mode":"primary","hidden":false}]}"#))
+    let _ = a.on(listed(.Commands, r#"{"data":[{"name":"review","description":"review changes"}]}"#))
+    a
+}
+
+/// Lets the time pass in which keys are not yet meant for a request that has just come.
+priv fn a_moment(mut a: App) { for _ in 0..GUARD { let _ = a.on(.Tick) } }
+
+priv fn key(code: u32, mods: u8 = 0) -> terminal.Event { .Key { code, mods, kind: terminal.KEY_PRESS } }
+
+priv fn write(mut a: App, s: str) {
+    for c in s.chars() { let _ = a.on_input(key(c), b"") }
+}
+
+priv fn screen(mut a: App, cols: u16, rows: u16) -> str {
+    let t = tui.TestApp.new<Msg>(cols, rows)
+    t.draw { mut v => draw(mut a, mut v) }
+    t.text()
+}
+
+test "the home screen shows the model last used that still exists" {
+    let a = ready()
+    let s = screen(mut a, 120, 40)
+    assert s.contains("█▀▀█ █▀▀█ █▀▀█ █▀▀▄")
+    assert s.contains("Build · GLM 5 Z.AI")
+    assert s.contains("Ask anything…")
+    assert s.contains("~/demo")
+}
+
+test "a first prompt starts a session and then sends itself" {
+    let a = ready()
+    write(mut a, "hi \"you\"")
+    let _ = a.on_input(key(terminal.KEY_ENTER), b"")
+    assert a.outbox.len() == 1
+    assert a.outbox[0].path == "/api/session"
+    assert a.outbox[0].body.contains("\"providerID\":\"zai\"")
+    a.outbox.clear()
+    let _ = a.on(.Reply { tag: .Created, status: 200, body: r#"{"data":{"id":"ses_1","title":""}}"# })
+    assert a.outbox[0].path == "/api/session/ses_1/prompt"
+    assert a.outbox[0].body == "{\"text\":\"hi \\\"you\\\"\"}"
+    assert a.input.is_empty()
+}
+
+test "a prompt that could not start is given back" {
+    let a = ready()
+    write(mut a, "precious")
+    let _ = a.on_input(key(terminal.KEY_ENTER), b"")
+    let _ = a.on(.Reply { tag: .Created, status: 500, body: r#"{"message":"disk full"}"# })
+    assert a.input.text() == "precious"
+    assert a.told_last() == "disk full"
+    assert !a.busy()
+}
+
+test "typing a slash opens the menu and enter runs the choice" {
+    let a = ready()
+    write(mut a, "/rev")
+    assert a.menu == .Slash
+    // Words in the note of another one count, too, but less.
+    assert a.items[0].label == "/review"
+    let _ = a.on_input(key(terminal.KEY_ENTER), b"")
+    assert a.menu == .None
+    assert a.input.text() == "/review "
+    a.input.clear()
+    write(mut a, "/mod")
+    let _ = a.on_input(key(terminal.KEY_ENTER), b"")
+    assert a.menu == .Models
+    write(mut a, "kimi")
+    let _ = a.on_input(key(terminal.KEY_ENTER), b"")
+    assert a.chat.provider == "ms"
+    assert screen(mut a, 100, 30).contains("Kimi Moonshot")
+}
+
+test "shift+tab moves between the agents a person can pick" {
+    let a = ready()
+    assert a.chat.agent == "build"
+    let _ = a.on_key(terminal.KEY_TAB, terminal.MOD_SHIFT, 0)
+    assert a.chat.agent == "plan"
+    let _ = a.on_key(terminal.KEY_TAB, terminal.MOD_SHIFT, 0)
+    assert a.chat.agent == "build"
+}
+
+test "two escapes interrupt, one does not" {
+    let a = ready()
+    a.chat.sid = "ses_1"
+    a.chat.running = true
+    let _ = a.on_input(key(terminal.KEY_ESCAPE), b"")
+    assert a.outbox.is_empty()
+    assert screen(mut a, 100, 30).contains("esc again to interrupt")
+    let _ = a.on_input(key(terminal.KEY_ESCAPE), b"")
+    assert a.outbox[0].path == "/api/session/ses_1/interrupt?resume=true"
+}
+
+test "a permission request replaces the prompt and sends the chosen reply" {
+    let a = ready()
+    a.chat.sid = "ses_1"
+    let _ = a.on(.Event { json: r#"{"type":"permission.asked","created":1,"data":{"id":"per_1","sessionID":"ses_1","action":"shell","resources":["rm -rf build"],"save":["rm *"]}}"# })
+    a_moment(mut a)
+    let s = screen(mut a, 100, 30)
+    assert s.contains("△ Permission required")
+    assert s.contains("$ rm -rf build")
+    assert s.contains("Allow once")
+    let _ = a.on_input(key(terminal.KEY_RIGHT), b"")
+    let _ = a.on_input(key(terminal.KEY_ENTER), b"")
+    assert a.outbox[0].path == "/api/session/ses_1/permission/per_1/reply"
+    assert a.outbox[0].body == "{\"decision\":\"always\"}"
+}
+
+test "escape on a permission request rejects it" {
+    let a = ready()
+    a.chat.sid = "ses_1"
+    let _ = a.on(.Event { json: r#"{"type":"permission.asked","created":1,"data":{"id":"per_1","sessionID":"ses_1","action":"shell","resources":["x"]}}"# })
+    a_moment(mut a)
+    let _ = a.on_input(key(terminal.KEY_ESCAPE), b"")
+    assert a.outbox[0].body == "{\"decision\":\"reject\"}"
+}
+
+test "the recorded chat draws on screens of every size" {
+    provide { std.sys.Host } {
+        let a = ready()
+        a.chat.sid = RECORDED
+        for ev in recorded_events()? { let _ = a.chat.apply(ev) }
+        let s = screen(mut a, 120, 50)
+        assert s.contains("• Replace world with blood in notes.txt")
+        assert s.contains("+ 1 command")
+        assert s.contains("14.2K")
+        for w in [1u16, 4, 10, 30, 61, 200] { for h in [1u16, 3, 8, 20] { let _ = screen(mut a, w, h) } }
+    }
+}
+
+test "the server's password only goes to this machine" {
+    assert parse_registration(r#"{"url":"http://127.0.0.1:4096","pid":1,"password":"p"}"#).is_some()
+    assert parse_registration(r#"{"url":"http://evil.example:80","pid":1,"password":"p"}"#).is_none()
+    assert parse_registration(r#"{"url":"http://127.0.0.1.evil.example","pid":1}"#).is_none()
+    assert basic_auth("opencode", "pw") == "Basic b3BlbmNvZGU6cHc="
+}
+
+test "a new folder's lists are read again once the server has them" {
+    let a = App.new("/w", "")
+    a.recent = [("crof", "glm"), ("google", "gem")]
+    let _ = a.on(.Online)
+    let _ = a.on(listed(.Models, r#"{"data":[]}"#))
+    a.outbox.clear()
+    let _ = a.on(.Event { json: r#"{"type":"model.updated","created":1,"location":{"directory":"/other"},"data":{}}"# })
+    assert a.outbox.is_empty()
+    let _ = a.on(.Event { json: r#"{"type":"model.updated","created":1,"location":{"directory":"/w"},"data":{}}"# })
+    assert a.outbox[0].path == "/api/model?location%5Bdirectory%5D=/w"
+    // Google loads first; the model used last arrives in the next list and wins.
+    let _ = a.on(listed(.Models, r#"{"data":[{"id":"gem","providerID":"google","name":"Gemini","type":"chat","enabled":true}]}"#))
+    assert a.chat.model == "gem"
+    let _ = a.on(listed(.Models, r#"{"data":[{"id":"gem","providerID":"google","name":"Gemini","type":"chat","enabled":true},{"id":"glm","providerID":"crof","name":"GLM","enabled":true},{"id":"img","providerID":"crof","name":"Pic","type":"image","enabled":true}]}"#))
+    assert a.chat.model == "glm"
+    assert a.models.len() == 2
+    a.show(.Models)
+    a.at = 1
+    let _ = a.on_input(key(terminal.KEY_ENTER), b"")
+    assert a.chat.model == "gem"
+    let _ = a.on(listed(.Models, r#"{"data":[{"id":"glm","providerID":"crof","name":"GLM","enabled":true},{"id":"gem","providerID":"google","name":"Gemini","enabled":true}]}"#))
+    assert a.chat.model == "gem"
+}
+
+test "a reply keeps showing while another prompt is queued" {
+    let a = ready()
+    a.chat.sid = "s"
+    for e in [
+        r#"{"type":"session.inbox.enqueued","data":{"sessionID":"s","inboxID":"u1","item":{"type":"user","payload":{"text":"one"}}}}"#,
+        r#"{"type":"session.execution.started","data":{"sessionID":"s"}}"#,
+        r#"{"type":"session.step.started","data":{"sessionID":"s","assistantMessageID":"m1","agent":"build"}}"#,
+        r#"{"type":"session.text.delta","data":{"sessionID":"s","assistantMessageID":"m1","ordinal":0,"delta":"first"}}"#,
+        r#"{"type":"session.inbox.enqueued","data":{"sessionID":"s","inboxID":"u2","item":{"type":"user","payload":{"text":"two"}}}}"#,
+    ] {
+        let _ = a.on(.Event { json: e.clone() })
+        let _ = screen(mut a, 80, 30)
+    }
+    let _ = a.on(.Event { json: r#"{"type":"session.text.delta","data":{"sessionID":"s","assistantMessageID":"m1","ordinal":0,"delta":" second"}}"# })
+    let s = screen(mut a, 80, 30)
+    assert s.contains("first second")
+    assert s.contains("┃  two")
+}

@@ -1,0 +1,300 @@
+namespace ocb
+
+// The calls of tools as rows: a line for most, and a box for commands, changes to files, lists and questions. The
+// words and signs are OpenCode's.
+
+/// Text in a box: on a ground of its own, and with a bar in the colour of the page at its left edge.
+fn in_box(width: u64) -> Frame { Frame { width: if width > 2 { width - 2 } else { 1 }, indent: LEFT, ground: .Panel, edge: .Block } }
+
+/// Rows of command and output that are shown before anyone clicks.
+priv const SHOWN_LINES: u64 = 10
+
+/// What a click on a call opens and closes, on a command in the background, and on the thought that is shown.
+fn call_key(p: Part) -> str { "call:${p.key}" }
+fn output_key(shell: str) -> str { "output:$shell" }
+
+/// What a tool is called, whatever OpenCode called it once.
+fn tool_name(name: str) -> str {
+    match name { "bash" => "shell", "task" => "subagent", "apply_patch" => "patch", _ => name.clone() }
+}
+
+/// A path of a call, as `path_from` has it.
+priv fn Look.path(l: Look, path: str) -> str { path_from(path, l.dir, l.home) }
+
+/// A path as a box shows it: the end of it is what tells files apart.
+priv fn path_in(path: str, cols: u64) -> str { ui.tokens.fit_with(plainly(path), std.num.max(cols, 2), .Left, .Unicode) }
+
+/// Whether a person refused a call, which is no fault.
+priv fn is_refused(p: Part) -> bool { for word in ["QuestionRejectedError", "rejected permission", "declined", "specified a rule", "user dismissed", "refused", "reject"] { if p.error.contains(word) { return true } }; false }
+
+/// Draws a call. `waits` is whether a person has to allow it first.
+fn put_call(p: Part, waits: bool, look: Look, mut out: Page) {
+    let from = out.len()
+    match tool_name(p.tool) {
+        "shell" => put_command(p, waits, look, mut out),
+        "edit" => put_edits(p, waits, look, mut out),
+        "patch" => put_edits(p, waits, look, mut out),
+        "write" => if p.status == .Done && !p.patches.is_empty() { put_edits(p, waits, look, mut out) } else { put_line(p, waits, look, mut out) },
+        "todowrite" => if p.status == .Done && !p.todos.is_empty() { put_todos(p, look, mut out) } else { put_line(p, waits, look, mut out) },
+        "question" => if p.status == .Done && p.todos.any({ q => !q.status.is_empty() }) { put_questions(p, look, mut out) } else { put_line(p, waits, look, mut out) },
+        _ => put_line(p, waits, look, mut out),
+    }
+    if !p.files.is_empty() { put_files(p.files, Frame { width: look.width, indent: LEFT + 2 }, false, mut out) }
+    if out.len() == from { out.blank(PLAIN) }
+}
+
+// --- One line ---
+
+/// The sign and the words of a call, and what it says while it has none yet.
+priv fn words_of(p: Part, look: Look) -> (str, str, str) {
+    let known = tool_name(p.tool)
+    let what = engine.spelled_out(if known is "read" | "write" { look.path(p.subject) } else { p.subject.clone() }, false)
+    let within = if p.detail.is_empty() || !(known is "glob" | "grep") { "" } else { " in ${engine.spelled_out(look.path(p.detail), false)}" }
+    let found = if p.exit is .Some(n) && n > 0 { " ($n ${if n == 1 { "match" } else { "matches" }})" } else { "" }
+    match known {
+        "read" => ("→", "Read $what${p.detail}", "Reading file…"),
+        "write" => ("←", "Write $what", "Preparing write…"),
+        "glob" => ("✱", "Glob \"$what\"$within$found", "Finding files…"),
+        "grep" => ("✱", "Grep \"$what\"$within$found", "Searching content…"),
+        "webfetch" => ("%", "WebFetch $what", "Fetching from the web…"),
+        "websearch" => ("◈", "Web Search \"$what\"", "Searching web…"),
+        "skill" => ("→", "Skill \"$what\"", "Loading skill…"),
+        "subagent" => {
+            let sign = if p.at_work || p.status == .Running { "│" } else if p.detail.is_empty() { "↳" } else if p.status == .Done { "✓" } else { "│" }
+            (sign, "${if p.detail.is_empty() { "Continue subagent" } else { "${title_case(p.detail)} Subagent" }} — $what${cost_of(p, look)}", "Delegating…")
+        },
+        "question" => ("→", "Asked ${p.todos.len()} question${if p.todos.len() == 1 { "" } else { "s" }}", "Asking questions…"),
+        "todowrite" => ("⚙", if p.status == .Failed { "Todo update failed" } else { "Cleared todos" }, "Updating todos…"),
+        _ => (if p.status == .Failed { "✗" } else { "✓" }, "${p.tool}${if p.detail.is_empty() { "" } else { " ${p.detail}" }}", p.tool.clone()),
+    }
+}
+
+/// What a subagent cost so far, once that is something.
+priv fn cost_of(p: Part, look: Look) -> str {
+    let c = look.costs.lookup(p.child) ?? return ""
+    if c == 0 { "" } else { " · ${dollars(c)}" }
+}
+
+priv fn put_line(p: Part, waits: bool, look: Look, mut out: Page) {
+    if p.tool == "report" { put_report(p, look, mut out); return }
+    let (sign, words, before) = words_of(p, look)
+    let refused = p.status == .Failed && is_refused(p)
+    let failed = p.status == .Failed && !refused && !p.error.is_empty()
+    let ink: Ink = if waits { .Warn } else if failed { .Error } else { .Muted }
+    let known = tool_name(p.tool)
+    // Until it says what it is about, a call only says that it comes.
+    let nameless = p.subject.is_empty() && p.todos.is_empty() && is_known(p.tool) && !failed && !refused
+    let s = Styled {}
+    s.push("$sign ", Pen { ink })
+    s.push(clean(if nameless && p.status != .Done { before } else { words }), Pen { ink, strike: refused })
+    let at = out.len()
+    wrap(s, Frame { width: look.width, indent: LEFT, hang: 2 }, mut out)
+    let at_work = p.status == .Writing || p.status == .Running
+    let turns = p.at_work || (at_work && (nameless || known == "read" || known == "subagent" || !is_known(p.tool)))
+    out.set_spin(at, turns)
+    if !p.child.is_empty() { out.toggle_from(at, child_key(p.child)); return }
+    if !failed { return }
+    let key = call_key(p)
+    if look.open.contains(key) { wrap(styled(clean(p.error), .Error), Frame { width: look.width, indent: LEFT + 2 }, mut out) }
+    out.toggle_from(at, key)
+}
+
+/// What a subagent reports when it has ended.
+priv fn put_report(p: Part, look: Look, mut out: Page) {
+    let (sign, words) = report_label(p)
+    let cut = words.find(" · ") ?? words.len()
+    let s = Styled {}
+    let ink: Ink = match p.detail { "completed" => .Accent, "error" => .Error, _ => .Warn }
+    s.push("$sign ${words[..cut]}", Pen { ink })
+    let room = if look.width > LEFT { look.width - LEFT } else { 1 }
+    let used = width_of(s.text)
+    if used < room { s.push(fit(words[cut..words.len()].clone(), room - used), Pen { ink: .Muted }) }
+    let at = out.len()
+    wrap(s, Frame { width: look.width, indent: LEFT }, mut out)
+    if !p.child.is_empty() { out.toggle_from(at, child_key(p.child)) }
+}
+
+// --- Commands ---
+
+/// The first `most` rows of a command that is `wide` columns wide, and whether that was not all of it.
+fn command_shown(command: str, most: u64, wide: u64) -> (str, u64, bool) {
+    let (lines, used, at): (u64, u64, u64) = (1, 0, 0)
+    while at < command.len() {
+        let c = std.text.decode_char(command, at)
+        if command.byte(at) == '\n' {
+            if lines >= most { break }
+            lines += 1
+            used = 0
+        } else {
+            let cols = width_of(command[at..at + c.len])
+            if used + cols > wide {
+                if lines >= most { break }
+                lines += 1
+                used = 0
+            }
+            used += cols
+        }
+        at += c.len
+    }
+    if at >= command.len() { return (command.clone(), lines, false) }
+    // Room for the dots.
+    if used >= wide && at > 0 { at = command.floor_char_boundary(at - 1) }
+    ("${command[..at]}…", lines, true)
+}
+
+/// How many letters a text has, or `most` when it has more.
+priv fn letters_in(text: str, most: u64) -> u64 { if text.len() < most { text.len() } else { let n: u64 = 0; for _ in text.chars() { n += 1; if n >= most { break } }; n } }
+
+/// The end of a long output, with a note about what comes before. Nothing when all of it can be shown.
+fn output_shown(output: str, most_lines: u64, most_letters: u64) -> Option<str> {
+    let b: [u8] = output
+    let lines = std.bytes.count_byte(b, '\n') + 1
+    if lines <= most_lines && letters_in(output, most_letters + 1) <= most_letters { return .None }
+    let shown = most_lines - std.num.min(most_lines, 1)
+    let hidden = std.num.max(lines - std.num.min(lines, shown), 1)
+    let label = "($hidden earlier ${if hidden == 1 { "line" } else { "lines" }})"
+    if shown == 0 || most_letters <= label.len() + 1 { return .Some(label) }
+    let from = b.len()
+    let left = shown
+    while from > 0 {
+        if b[from - 1] == '\n' { left -= 1; if left == 0 { break } }
+        from -= 1
+    }
+    let room = most_letters - label.len() - 1
+    let tail = output[from..output.len()]
+    if tail.len() > room {
+        // Bytes are at least as many as letters, so only a tail that is too long is counted.
+        let all: u64 = 0
+        for _ in tail.chars() { all += 1 }
+        let skip = all - std.num.min(all, room)
+        let at: u64 = 0
+        for _ in 0..skip { at += std.text.decode_char(tail, at).len }
+        return .Some("$label\n${tail[at..tail.len()]}")
+    }
+    .Some("$label\n$tail")
+}
+
+fn put_command(p: Part, waits: bool, look: Look, mut out: Page) {
+    let f = in_box(look.width)
+    let top = out.len()
+    // The answer of one in the background only says that it ran then.
+    let running = p.status == .Running || (p.background && look.shells.contains(p.shell))
+    let key = call_key(p)
+    let open = look.open.contains(key)
+    let ink: Ink = if waits { .Warn } else { .Base }
+    out.blank(f)
+    let output = if p.status == .Writing || (p.background && !open) { "" } else { clean(p.output.trim()) }
+    let more = false
+    if p.subject.is_empty() {
+        let at = out.len()
+        wrap(styled("  Writing command…", ink), f, mut out)
+        out.set_spin(at, true)
+    } else {
+        let command = "${if running { "" } else { "$ " }}${clean(engine.spelled_out(p.subject, false))}"
+        let wide = std.num.max(if look.width > 8 { look.width - 8 - (if running { 2 } else { 0 }) } else { 0 }, 20)
+        let (shown, lines, cut) = command_shown(command, 2, wide)
+        let room = std.num.max(SHOWN_LINES - lines - 1, 1)
+        let most = SHOWN_LINES * wide
+        let brief = output_shown(output, room, std.num.max(most - std.num.min(most, letters_in(shown, most) + 2), 1))
+        more = cut || brief.is_some()
+        let at = out.len()
+        wrap(styled("${if running { "  " } else { "" }}${if open { command } else { shown }}", ink), Frame { hang: if running { 2 } else { 0 }, ..f }, mut out)
+        out.set_spin(at, running)
+        let text = if !open && brief is .Some(x) { x.clone() } else { output }
+        if !text.is_empty() { out.blank(f); wrap(styled(text, .Muted), f, mut out) }
+    }
+    if p.background {
+        out.blank(f)
+        let s = Styled {}
+        s.push(" Background ", Pen { ink: .Muted, shade: .Deep })
+        out.push_row(s, f)
+    }
+    if !p.error.is_empty() { out.blank(f); wrap(styled(clean(p.error), .Error), f, mut out) }
+    out.blank(f)
+    if p.background && !p.shell.is_empty() { out.toggle_from(top, output_key(p.shell)) } else if more { out.toggle_from(top, key) }
+}
+
+// --- Files ---
+
+priv fn put_heading(label: str, path: str, ink: Ink, f: Frame, mut out: Page) {
+    let s = Styled {}
+    s.push("$label ", Pen { ink })
+    s.push(path_in(path, if f.width > f.indent + label.len() { f.width - f.indent - width_of(label) - 1 } else { 1 }), Pen { ink })
+    wrap(s, f, mut out)
+}
+
+/// A box for each file that a call changed, or one that says which it is about.
+fn put_edits(p: Part, waits: bool, look: Look, mut out: Page) {
+    let f = in_box(look.width)
+    let ink: Ink = if waits { .Warn } else { .Muted }
+    let patching = tool_name(p.tool) == "patch"
+    if p.patches.is_empty() {
+        let at = out.len() + 1
+        out.blank(f)
+        let failed = p.status == .Failed
+        let turns = p.status == .Writing || (patching && p.status == .Running)
+        if turns { wrap(styled("  ${if patching { "Patching" } else if p.subject.is_empty() { "Preparing edit…" } else { "← Edit ${plainly(look.path(p.subject))}" }}", ink), f, mut out) }
+        else if patching { wrap(styled(if failed { "# Patch failed" } else { "Patching" }, if failed { .Error } else { ink }), f, mut out) }
+        else { put_heading("← Edit", look.path(p.subject), ink, f, mut out) }
+        out.set_spin(at, turns)
+        if failed && !p.error.is_empty() { out.blank(f); wrap(styled(clean(p.error), if patching { .Muted } else { .Error }), f, mut out) }
+        out.blank(f)
+        return
+    }
+    for i in 0..p.patches.len() {
+        let c = p.patches[i]
+        if i > 0 { out.blank(PLAIN) }
+        out.blank(f)
+        let label = if p.tool == "write" { "# Wrote" } else if !patching { "← Edit" } else { match c.status { "added" => "# Created", "deleted" => "# Deleted", _ => "← Patched" } }
+        put_heading(label, look.path(c.file), ink, f, mut out)
+        out.blank(f)
+        if p.tool == "write" { put_written(c, f, mut out) }
+        else if !c.patch.contains("@@") || (patching && c.status == "deleted") { put_counts(c, f, mut out) }
+        else { put_diff(c, DiffLook { width: if f.width > LEFT + 2 { f.width - 1 } else { f.width }, indent: LEFT + 1, split: look.split, wrap: look.wrap, edge: .Block }, mut out) }
+        if !p.error.is_empty() { out.blank(f); wrap(styled(clean(p.error), .Error), f, mut out) }
+        out.blank(f)
+    }
+}
+
+/// How much of a file changed when that is all there is to show.
+priv fn put_counts(c: Patch, f: Frame, mut out: Page) {
+    if c.added + c.removed == 0 { return }
+    let s = Styled {}
+    if c.added > 0 { s.push("+${c.added}", Pen { ink: .Added }) }
+    if c.added > 0 && c.removed > 0 { s.push(" ", Pen {}) }
+    if c.removed > 0 { s.push("-${c.removed}", Pen { ink: .Removed }) }
+    s.push(if c.added + c.removed == 1 { " line" } else { " lines" }, Pen { ink: .Base })
+    wrap(s, f, mut out)
+}
+
+// --- Lists ---
+
+/// A thing to do, with a sign that says how far it is.
+fn put_todo(t: Todo, f: Frame, mut out: Page) {
+    let (sign, ink): (str, Ink) = match t.status { "completed" => ("[✓]", .Muted), "in_progress" => ("[•]", .Warn), "cancelled" => ("[-]", .Muted), _ => ("[ ]", .Muted) }
+    let s = Styled {}
+    s.push("$sign ", Pen { ink })
+    s.push(clean(t.text), Pen { ink, strike: t.status == "cancelled" })
+    wrap(s, Frame { hang: 4, ..f }, mut out)
+}
+
+priv fn put_todos(p: Part, look: Look, mut out: Page) {
+    let f = in_box(look.width)
+    out.blank(f)
+    wrap(styled("# Todos", .Muted), f, mut out)
+    out.blank(f)
+    for t in p.todos { put_todo(t, f, mut out) }
+    out.blank(f)
+}
+
+priv fn put_questions(p: Part, look: Look, mut out: Page) {
+    let f = in_box(look.width)
+    out.blank(f)
+    wrap(styled("# Questions", .Muted), f, mut out)
+    for q in p.todos {
+        out.blank(f)
+        wrap(styled(clean(q.text), .Muted), f, mut out)
+        wrap(styled(clean(q.status), .Base), f, mut out)
+    }
+    out.blank(f)
+}

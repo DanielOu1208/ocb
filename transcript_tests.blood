@@ -1,0 +1,250 @@
+namespace ocb
+
+priv fn look() -> Look { Look { width: 80, open: Set.new(), names: Map.new() } }
+
+priv fn all_rows(c: Chat, l: Look) -> Page {
+    let out = Page.new()
+    transcript(c, 0, c.messages.len(), l, mut out)
+    out
+}
+
+test "the recorded chat reads top to bottom" {
+    provide { std.sys.Host } {
+        let c = replayed()?
+        let got = plain(all_rows(c, look()))
+        assert got.contains("   Read notes.txt, then change the word world to blood")
+        assert got.contains("   + 1 command, 1 edit, ")
+        assert got.contains("   - cat output: hello blood")
+        assert got.contains("   Build · demo-1 · 7.8s")
+    }
+}
+
+test "opening a group lists what was done" {
+    provide { std.sys.Host } {
+        let c = replayed()?
+        let l = look()
+        let closed = all_rows(c, l)
+        for i in 0..closed.len() {
+            let line = closed.line(i)
+            if !line.toggles.is_empty() { let _ = l.open.insert(line.toggles.clone()) }
+        }
+        let got = plain(all_rows(c, l))
+        assert got.contains("→ Explored: 1 read")
+        assert got.contains("   ← Edit notes.txt\n") && got.contains(" 1 - hello world") && got.contains(" 1 + hello blood")
+        assert got.contains("   $ cat notes.txt\n") && got.contains("   hello blood\n")
+        assert got.contains("   + Thought")
+        // What is inside opens too.
+        let inside = all_rows(c, l)
+        for i in 0..inside.len() { let k = inside.line(i).toggles; if k.starts_with("in:") { let _ = l.open.insert(k.clone()) } }
+        let all = plain(all_rows(c, l))
+        assert all.contains("→ Read notes.txt") && all.contains("   - Thought") && all.contains("Let me start by reading notes.txt.")
+    }
+}
+
+test "a turn draws at every step of the way" {
+    provide { std.sys.Host } {
+        let c = Chat { sid: RECORDED }
+        for ev in recorded_events()? {
+            let _ = c.apply(ev)
+            for width in [1u64, 9, 40, 200] {
+                let l = Look { width, ..look() }
+                assert all_rows(c, l).len() < 2000
+            }
+        }
+    }
+}
+
+test "escape codes in tool output cannot reach the terminal" {
+    let c = Chat { sid: "s" }
+    let p = Part { kind: .Tool, key: "a", tool: "shell", subject: "x\u{1b}[2J", output: "\u{1b}]0;evil\u{7}ok" }
+    c.messages.push(Message { id: "m", role: .Note, parts: [move p] })
+    let rows = all_rows(c, look())
+    for i in 0..rows.len() { assert !terminal.has_term_hazard(rows.line(i).text) }
+}
+
+test "stopping a reply is noted, not shown as an error" {
+    let c = Chat { sid: "s" }
+    c.messages.push(Message { id: "m", role: .Assistant, agent: "build", model: "glm", error: "Step interrupted" })
+    assert plain(all_rows(c, look())) == "\n   Build · glm · interrupted\n"
+    c.messages[0].error = "Out of credit"
+    assert plain(all_rows(c, look())).contains("Error: Out of credit")
+}
+
+priv fn row_at(r: Rows, i: u64) -> Line {
+    let l = Line {}
+    r.read(i, mut l)
+    l
+}
+
+test "scrolling shows the rows the whole chat would have" {
+    let a = App.new("/w", "")
+    a.chat.sid = "s"
+    for n in 0u64..6 {
+        a.chat.messages.push(Message { id: "u$n", role: .User, text: "question $n" })
+        // The third turn has no answer yet, and the others grow.
+        if n == 2 { continue }
+        let text = ""
+        for i in 0..n * 4 + 1 { text.push("line $i of $n\n\n") }
+        a.chat.messages.push(Message { id: "a$n", role: .Assistant, model: "m", parts: [Part { kind: .Text, key: "0", text }] })
+    }
+    let whole = all_rows(a.chat, a.look(60))
+    let total = a.lay_out(60)
+    assert total == whole.len()
+    for size in [1u64, 7, 40] {
+        // Down and back up, so rows are brought in from both sides.
+        for step in 0..total * 2 {
+            let from = if step < total { step } else { total * 2 - 1 - step }
+            let to = std.num.min(from + size, total)
+            a.bring(from, to)
+            for i in from..to { assert row_at(a.rows, i) == whole.line(i) }
+        }
+    }
+}
+
+const PLANNED: str = "**Plan**\n\nLook at `remove(name)` first:\n\n- one item that is rather long, so that it has to go on in the next row of the thought\n- two\n\n```python\nx = 1\n```\n\n| # | Class |\n|---|---|\n| 1 | Cart |\n"
+
+test "thoughts are drawn as Markdown, all of them muted and with their bar" {
+    let c = Chat { sid: "s" }
+    c.messages.push(Message { id: "m", role: .Assistant, agent: "build", model: "glm", completed: 9, parts: [Part { kind: .Thought, key: "0", text: PLANNED, took: 1_300 }, Part { kind: .Thought, key: "1", text: "More" }] })
+    let page = all_rows(c, Look { width: 50, detail: .High, folded: false, ..look() })
+    let got = plain(page)
+    assert got.starts_with("\n     Thought: 1.3s\n\n     Plan\n\n     Look at remove(name) first:\n")
+        && got.contains("     - one item that is rather long, so that it\n       has to go on in the next row of the thought\n     - two\n")
+        && got.contains("\n     x = 1\n") && got.contains("│ 1                 │ Cart                  │\n")
+    for sign in ["`", "**", "|--"] { assert !got.contains(sign) }
+    // The next one has a heading of its own, and the bar ends between them.
+    assert got.contains("┘\n\n     Thought\n\n     More\n")
+    let top: u64 = 3
+    for i in top..page.len() {
+        if page.line(i).text.is_empty() && page.line(i + 1).text == "Thought" { break }
+        assert page.line(i).edge == .Thought
+        for r in page.line(i).runs { assert r.ink == .Muted }
+    }
+    assert page.line(top).runs[0].bold
+    let source = plain(all_rows(c, Look { width: 50, detail: .High, folded: false, source: true, ..look() }))
+    assert source.contains("**Plan**") && source.contains("```python")
+}
+
+test "a thought that grows has the rows it would have had at once" {
+    for width in [12u64, 40, 90] {
+        let f = Flow.new(thought_frame(width))
+        for at in 1..PLANNED.len() + 1 {
+            f.grow(PLANNED[..at].clone())
+            let want = Page.new()
+            markdown(PLANNED[..at].clone(), thought_frame(width), mut want)
+            assert f.shown == want.len()
+            for i in 0..want.len() { assert f.rows.line(i) == want.line(i) }
+        }
+    }
+}
+
+priv fn short(path: str) -> str { path_from(path, "/a/shop", "/home/me") }
+
+test "a path is shown from the folder of the conversation on" {
+    assert short("/a/shop/cart.py") == "cart.py" && short("/a/shop/sub//./x/../b.py") == "sub/b.py" && short("sub/c.py") == "sub/c.py"
+    assert short("/a/shop") == "." && short("/a/shop/") == "." && short(".") == "."
+    assert short("/a/shop2/x") == "/a/shop2/x" && short("/a") == "/a" && short("../shop2/x") == "/a/shop2/x"
+    assert short("/home/me/notes.txt") == "~/notes.txt" && short("/home/me") == "~" && short("/home/meg/x") == "/home/meg/x" && short("/etc/hosts") == "/etc/hosts"
+    assert path_from("/x/y", "/", "") == "x/y" && path_from("/x/y", "", "/x") == "/x/y" && path_from("", "/a", "") == ""
+}
+
+priv fn a_call(tool: str, subject: str, detail: str) -> Part { Part { kind: .Tool, key: subject.clone(), tool: tool.clone(), subject: subject.clone(), detail: detail.clone() } }
+
+test "calls name files from the folder of the conversation on, and what cannot be seen in a name is spelled out" {
+    let c = Chat { sid: "s" }
+    let edit = Part { patches: [Patch { file: "/a/shop/sub/b.py", patch: "@@ -1 +1 @@\n-a\n+b\n", added: 1, removed: 1 }], ..a_call("edit", "/a/shop/sub/b.py", "") }
+    c.messages.push(Message { id: "m", role: .Assistant, completed: 9, parts: [
+        a_call("read", "/a/shop/a.txt", ":1-2"), a_call("read", "/a/shop", ""), a_call("read", "/a/shop2/a\u{200b}.txt", ""), a_call("glob", "*.py", "/a/shop/sub"),
+        Part { exit: .Some(0), ..a_call("grep", "x", "/a/shop") }, Part { status: .Failed, error: "no", ..a_call("write", "/home/me/w.txt", "") }, edit,
+        Part { status: .Failed, error: "not there", ..a_call("edit", "/a/shop/gone.py", "") },
+    ] })
+    let got = plain(all_rows(c, Look { detail: .High, grouped: false, dir: "/a/shop", home: "/home/me", ..look() }))
+    for row in ["→ Read a.txt:1-2", "→ Read .", "→ Read /a/shop2/a\\u{200b}.txt", "✱ Glob \"*.py\" in sub", "✱ Grep \"x\" in .", "← Write ~/w.txt", "← Edit sub/b.py", "← Edit gone.py"] { assert got.contains("   $row\n") }
+}
+
+/// A reply that ran from one second to another, and how it ended: with a call, an answer, or an error.
+priv fn ran(id: str, from: u64, to: u64, end: str) -> Message {
+    let parts: Vec<Part> = if end == "call" { [Part { kind: .Tool, key: id.clone(), tool: "read", subject: id.clone() }] } else { [Part { kind: .Text, key: "0", text: "Text $id" }] }
+    Message { id: id.clone(), role: .Assistant, agent: "build", model: "glm", parts, created: from * 1_000, completed: to * 1_000, streamed: to * 1_000, written: 10, goes_on: end == "call", error: if end is "call" | "answer" { "" } else { end.clone() } }
+}
+
+priv fn says(id: str, at: u64) -> Message { Message { id: id.clone(), role: .User, text: "Say $id", created: at * 1_000 } }
+
+/// The lines of agent, model and time, and errors, in a chat.
+priv fn ends(c: Chat, own: bool) -> Vec<str> { [l.trim().clone() for l in plain(all_rows(c, Look { own, speed: true, detail: .High, ..look() })).split("\n") if l.contains("Build · ") || l.contains("Error: ")] }
+
+test "a turn is counted from its first prompt, and has one line at its end" {
+    // The second prompt came while the first was worked on.
+    let turn = [says("u1", 10), ran("a1", 10, 12, "call"), says("u2", 12), ran("a2", 12, 18, "answer")]
+    let before = [says("u0", 1), Message { idle: true, ..ran("a0", 1, 5, "answer") }]
+    let c = Chat { sid: "s", says_idle: true, messages: [] }
+    for m in before { c.messages.push(m.clone()) }
+    for m in turn { c.messages.push(m.clone()) }
+    assert ends(c, false) == ["Build · glm · 4.0s · 2.5 tok/s", "Build · glm · 8.0s · 2.5 tok/s"] && ends(c, true) == ends(c, false)
+    // An old session does not say when the work was over.
+    let old = c.clone()
+    old.says_idle = false
+    old.messages[1].idle = false
+    assert ends(old, false) == ["Build · glm · 4.0s · 2.5 tok/s", "Build · glm · 6.0s · 1.7 tok/s"]
+    // This program's own engine does not either, but there the end of a reply says so.
+    assert ends(old, true) == ends(c, true)
+    // Whatever nobody sees has it go on after an answer, such as a goal: the time before that was no work.
+    c.messages.push(ran("a3", 60, 61, "call"))
+    c.messages[5].idle = true
+    c.messages.push(ran("a4", 61, 63, "answer"))
+    assert ends(c, false)[2] == "Build · glm · 3.0s · 6.7 tok/s" && ends(c, true).len() == 3
+    // While it works there is no line yet, and none below a reply that called something.
+    c.messages[7] = Message { completed: 0, ..ran("a4", 61, 63, "answer") }
+    c.running = true
+    assert ends(c, false).len() == 2
+}
+
+test "a reply that broke off says why, and has its own time, also when another one follows" {
+    let c = Chat { sid: "s", messages: [says("u1", 10), ran("a1", 10, 12, "Connection lost"), ran("a2", 13, 18, "answer")] }
+    for own in [false, true] {
+        let got = plain(all_rows(c, Look { own, ..look() }))
+        assert got.ends_with("   Text a1\n\n   Error: Connection lost\n\n   Build · glm · 2.0s\n\n   Text a2\n\n   Build · glm · 8.0s\n")
+    }
+    // One that a person stopped has no error, and not all of a turn is drawn again because its last reply grows.
+    c.messages[1].error = "Step interrupted"
+    c.running = true
+    c.messages[2].completed = 0
+    let whole = all_rows(c, look())
+    assert plain(whole).contains("   Text a1\n\n   Build · glm · 2.0s · interrupted\n\n   Text a2\n") && !plain(whole).contains("Error")
+    let page = Page.new()
+    let mark = transcript_from(c, Mark { turn: 0, at: 0 }, 3, look(), mut page)
+    assert mark.at == 2 && mark.rows > 0
+    let _ = transcript_from(c, mark, 3, look(), mut page)
+    assert plain(page) == plain(whole)
+}
+
+test "a thought that was opened in its middle shows nothing until all of it is there" {
+    let c = stored_chat([saved_prompt("u1"), r#"{"id":"m","type":"assistant","agent":"build","content":[{"type":"text","text":"First."},{"type":"reasoning","text":"","time":{"created":40}}],"time":{"created":30}}"#])
+    c.running = true
+    let l = Look { detail: .High, folded: false, ..look() }
+    let shown = plain(all_rows(c, l))
+    assert shown.ends_with("   First.\n\n     + Thinking\n")
+    c = hearing(hearing(c, "session.reasoning.delta", r#","assistantMessageID":"m","ordinal":0,"delta":"ddle of it""#), "session.reasoning.delta", r#","assistantMessageID":"m","ordinal":0,"delta":" and more""#)
+    assert plain(all_rows(c, l)) == shown && !c.stale
+    // Folded and summed up it is the thought that goes on, too.
+    assert plain(all_rows(c, look())).ends_with("   + Thinking…\n")
+    let ended = hearing(c, "session.reasoning.ended", r#","assistantMessageID":"m","ordinal":0,"text":"The middle of it and more""#)
+    assert plain(all_rows(ended, l)).ends_with("     Thought\n\n     The middle of it and more\n") && !hearing(ended, "session.step.ended", r#","assistantMessageID":"m","finish":"stop""#).stale
+    // When the step ends without a word about it, it is read again.
+    assert hearing(c, "session.step.ended", r#","assistantMessageID":"m","finish":"stop""#).stale
+    c.running = false
+    assert !plain(all_rows(c, l)).contains("Think")
+}
+
+test "files are named anew once it is known where the conversation works" {
+    let a = opened()
+    a.options.verbosity = "high"
+    a.options.grouping = "none"
+    a.chat.messages = [says("u1", 1), Message { parts: [a_call("read", "/x/y/a.txt", "")], ..ran("a1", 1, 2, "answer") }, says("u2", 3)]
+    a.chat.rev += 1
+    assert screen(mut a, 90, 30).contains("→ Read /x/y/a.txt")
+    let _ = a.on(.Reply { tag: .Session, status: 200, about: "ses_1", body: r#"{"data":{"id":"ses_1","title":"T","location":{"directory":"/x/y"}}}"# })
+    assert screen(mut a, 90, 30).contains("→ Read a.txt")
+    let _ = event(mut a, "session.moved", r#"{"sessionID":"ses_1","location":{"directory":"/x"}}"#)
+    assert screen(mut a, 90, 30).contains("→ Read y/a.txt")
+}

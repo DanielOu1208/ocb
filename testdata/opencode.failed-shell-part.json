@@ -1,0 +1,32 @@
+{
+ "type": "tool",
+ "id": "call_e00c519782884963916b50c1",
+ "name": "shell",
+ "executed": false,
+ "state": {
+  "status": "completed",
+  "input": {
+   "command": "python3 -m unittest -v 2>&1"
+  },
+  "content": [
+   {
+    "type": "text",
+    "text": "test_discount (tests.test_cart.CartTest.test_discount) ... FAIL\ntest_total (tests.test_cart.CartTest.test_total) ... FAIL\n\n======================================================================\nFAIL: test_discount (tests.test_cart.CartTest.test_discount)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/private/tmp/shop/tests/test_cart.py\", line 15, in test_discount\n    self.assertEqual(self.cart.discounted(10), 1169)\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: -7641 != 1169\n\n======================================================================\nFAIL: test_total (tests.test_cart.CartTest.test_total)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/private/tmp/shop/tests/test_cart.py\", line 12, in test_total\n    self.assertEqual(self.cart.total(), 1299)\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: 849 != 1299\n\n----------------------------------------------------------------------\nRan 2 tests in 0.001s\n\nFAILED (failures=2)\n"
+   },
+   {
+    "type": "text",
+    "text": "Exit code: 1"
+   }
+  ],
+  "metadata": {
+   "status": "completed",
+   "truncated": false,
+   "exit": 1
+  }
+ },
+ "time": {
+  "created": 1798560154651,
+  "ran": 1798560154796,
+  "completed": 1798560155097
+ }
+}

@@ -1,0 +1,334 @@
+namespace ocb
+
+// Subagents on screen: which there are, what they do, and going to one and back. `Book.children` has
+// them, and `App.visit` goes to one. Their requests are answered in the session that started them, and
+// what they found comes back there as a report.
+
+/// What the app keeps about them.
+pub struct Kids {
+    /// Whether the list shows those that are done, instead of those at work.
+    idle: bool = false
+    /// Sessions whose subagents were asked for since the list was opened.
+    asked: Vec<str> = []
+    /// Where to go once the others beside the open one are known: 1 is on, 2 is back.
+    step: u64 = 0
+    /// The permission request that is being refused with a reason, which is typed into `App.box`.
+    refusing: str = ""
+    /// The agent, model and provider of the last session that was no subagent's.
+    agent: str = ""
+    model: str = ""
+    provider: str = ""
+}
+
+/// The most sessions whose own subagents are asked for. Each is a request of its own.
+priv const MOST_ASKED: u64 = 50
+
+// --- What is known ---
+
+/// The session that started `sid`, or nothing.
+fn App.parent_of(a: App, sid: str) -> str {
+    let up = a.chat.parent_of(sid) ?? ""
+    if up.is_empty() && a.book.get(sid) is .Some(k) { k.parent.clone() } else { up }
+}
+
+/// The session at the top of those that led to `sid`, as far as is known. Its tab is the one for all.
+fn App.top_of(a: App, sid: str) -> str {
+    let at = sid.clone()
+    // Only a broken server sends a loop.
+    for _ in 0..32 {
+        let up = a.parent_of(at)
+        if up.is_empty() { break }
+        at = up
+    }
+    at
+}
+
+/// The subagents below a session, each with the lines that show where it hangs, as in OpenCode. The
+/// first level has none.
+fn App.kin(a: App, top: str, lead: str, deep: u64, mut out: Vec<(Known, str)>) {
+    let list = a.book.children(top)
+    for i in 0..list.len() {
+        let last = i + 1 == list.len()
+        out.push((list[i].clone(), if deep == 0 { "" } else { "$lead${if last { "└─ " } else { "├─ " }}" }))
+        if deep < 16 { a.kin(list[i].sid, if deep == 0 { "" } else { "$lead${if last { "   " } else { "│  " }}" }, deep + 1, mut out) }
+    }
+}
+
+fn App.family(a: App) -> Vec<(Known, str)> {
+    let out: Vec<(Known, str)> = []
+    if !a.chat.sid.is_empty() { a.kin(a.top_of(a.chat.sid), "", 0, mut out) }
+    out
+}
+
+fn App.is_working(a: App, k: Known) -> bool { if k.sid == a.chat.sid { a.chat.running } else { k.busy } }
+
+/// Whether a subagent works, or waits for its own that do.
+fn App.is_active(a: App, k: Known) -> bool {
+    if a.is_working(k) { return true }
+    let below: Vec<(Known, str)> = []
+    a.kin(k.sid, "", 0, mut below)
+    below.any({ b => a.is_working(b.0) })
+}
+
+// --- The list ---
+
+fn App.children_ready(a: App, id: str) -> bool {
+    let up = a.parent_of(a.chat.sid)
+    match id {
+        "session.child.first" => !a.chat.sid.is_empty(),
+        // These only move between sessions while nothing is typed: the keys move the caret otherwise.
+        "session.child.next" | "session.child.previous" | "session.parent" => !up.is_empty() && a.input.is_empty(),
+        "session.side.back" => !up.is_empty() && a.input.is_empty() && !a.chat.running,
+        // Up from the first one leads back to the prompt, as Down led here.
+        "composer.subagent.up" => a.menu == .Children && a.at == 0,
+        "composer.subagent.interrupt" | "composer.subagent.toggle-activity" => a.menu == .Children,
+        _ => false,
+    }
+}
+
+fn App.children_run(mut a: App, id: str) -> Option<tui.Action> {
+    match id {
+        "session.child.first" => a.show(a.busy_list()),
+        "session.child.next" | "session.child.previous" => a.go_beside(id == "session.child.next"),
+        "session.parent" | "session.side.back" => a.visit(a.parent_of(a.chat.sid)),
+        "composer.subagent.up" => a.close_menu(),
+        "composer.subagent.toggle-activity" => {
+            a.kids.idle = !a.kids.idle
+            a.at = 0
+            a.fill()
+        },
+        "composer.subagent.interrupt" => { if a.at < a.items.len() && !a.kids.idle { a.ask(.Done, .Post, "/api/session/${a.items[a.at].key}/interrupt", "") } },
+        _ => return .None,
+    }
+    .Some(.Redraw)
+}
+
+fn App.children_look(a: App) -> ListLook { ListLook { title: "Subagents", empty: a.no_children(), foot: a.children_foot() } }
+
+fn App.children_opened(mut a: App) {
+    a.kids.idle = false
+    a.kids.asked.clear()
+    let top = a.top_of(a.chat.sid)
+    a.ask_kids(top)
+}
+
+/// Asks which subagents a session has. Those from before this program was started are only known by that.
+fn App.ask_kids(mut a: App, sid: str) {
+    if sid.is_empty() || a.kids.asked.contains(sid) || a.kids.asked.len() >= MOST_ASKED { return }
+    a.kids.asked.push(sid.clone())
+    let dir = encoded(a.work_dir())
+    a.ask(.Children, .Get, "/api/session?limit=100&parentID=$sid&directory=$dir", "", sid.clone())
+}
+
+fn App.children_replied(mut a: App, ok: bool, body: str, about: str) {
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    if !ok { return }
+    let .Some(list) = v.get_view("data") else { return }
+    // The one used last comes first. They stand in the order in which they were started.
+    let found: Vec<(u64, std.json.Value)> = []
+    for i in 0..(if list.is_array() { list.len() } else { 0 }) {
+        let .Some(d) = list.at_view(i) else { continue }
+        found.push((if d.get_view("time") is .Some(t) { num_at(t, "created") } else { 0 }, d.to_owned()))
+    }
+    found.sort_by { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal } }
+    for (_, d) in found {
+        let sid = text_at(d, "id")
+        if sid.is_empty() || text_at(d, "parentID") != about { continue }
+        let i = a.book.note(sid)
+        a.book.list[i].parent = about.clone()
+        a.book.list[i].title = text_at(d, "title")
+        a.book.list[i].agent = text_at(d, "agent")
+        if d.get_view("time") is .Some(t) { a.book.list[i].busy = num_at(t, "busy") > num_at(t, "idle") }
+        a.ask_kids(sid)
+    }
+    a.children_changed()
+    let step = a.kids.step
+    if step > 0 && about == a.parent_of(a.chat.sid) { a.kids.step = 0; a.go_beside(step == 1) }
+}
+
+/// Something happened to a session that is known.
+fn App.children_changed(mut a: App) {
+    a.mark_children()
+    if a.menu == .Children { a.refill() }
+}
+
+/// Notes in the conversation which subagents are still at work, and whose the reports are.
+fn App.mark_children(mut a: App) {
+    let agents: Map<str, str> = Map.new()
+    for i in 0..a.chat.messages.len() {
+        for j in 0..a.chat.messages[i].parts.len() {
+            let p = a.chat.messages[i].parts[j]
+            if p.child.is_empty() { continue }
+            let child = p.child.clone()
+            let (now, name) = (p.at_work, p.text.clone())
+            if p.tool == "report" { if name.is_empty() { name = agents.lookup(child) ?? "" } } else {
+                if !p.detail.is_empty() { agents.insert(child.clone(), p.detail.clone()) }
+                now = if a.book.get(child) is .Some(k) { a.is_active(k) } else { false }
+            }
+            if now == p.at_work && name == p.text { continue }
+            a.chat.messages[i].parts[j].at_work = now
+            a.chat.messages[i].parts[j].text = name
+            a.chat.touched = std.num.min(a.chat.touched, i)
+            a.chat.rev += 1
+        }
+    }
+}
+
+fn App.child_items(a: App) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for (k, lead) in a.family() {
+        if a.is_active(k) == a.kids.idle { continue }
+        let state = if k.waiting > 0 { "Waiting for you" } else if a.is_working(k) { "Running" } else { "" }
+        let here = if k.sid == a.chat.sid { "open" } else { "" }
+        out.push(Item {
+            key: k.sid.clone(), label: "$lead${title_case(if k.agent.is_empty() { "subagent" } else { k.agent })}: ${if k.title.is_empty() { "New session" } else { k.title }}",
+            end: if state.is_empty() || here.is_empty() { "$state$here" } else { "$state · $here" },
+        })
+    }
+    out
+}
+
+fn App.child_picked(mut a: App, key: str) { a.visit(key) }
+
+fn App.children_foot(a: App) -> str { "${if a.items.is_empty() || a.kids.idle { "" } else { "interrupt ${a.shown_keys("composer.subagent.interrupt")}   " }}show ${if a.kids.idle { "active" } else { "inactive" }} ${a.shown_keys("composer.subagent.toggle-activity")}   tabs ←/→" }
+
+fn App.no_children(a: App) -> str { if a.kids.idle { "No inactive subagents" } else { "No active subagents" } }
+
+// --- Going to one and back ---
+
+/// The agent, model and provider that a new session starts with after this one: those of the last one a
+/// person chose them for. A subagent's are its own, and nobody can start a session with its agent.
+fn App.choice_to_keep(mut a: App) -> (str, str, str) {
+    if a.parent_of(a.chat.sid).is_empty() {
+        a.kids.agent = a.chat.agent.clone()
+        a.kids.model = a.chat.model.clone()
+        a.kids.provider = a.chat.provider.clone()
+    } else if a.kids.agent.is_empty() && !a.agents.is_empty() { a.kids.agent = a.agents[0].id.clone() }
+    (a.kids.agent.clone(), a.kids.model.clone(), a.kids.provider.clone())
+}
+
+/// Goes to the next subagent of the same session, or to the one before.
+fn App.go_beside(mut a: App, on: bool) {
+    let up = a.parent_of(a.chat.sid)
+    let list = a.book.children(up)
+    let n = list.len()
+    if list.find_index({ k => k.sid == a.chat.sid }) is .Some(i) && n > 1 {
+        a.visit(list[if on { (i + 1) % n } else { (i + n - 1) % n }].sid)
+        return
+    }
+    if a.kids.asked.contains(up) { return }
+    // Nobody has asked yet which there are.
+    a.kids.step = if on { 1 } else { 2 }
+    a.ask_kids(up)
+}
+
+/// The key of a row that leads to a subagent's session.
+fn child_key(sid: str) -> str { "child:$sid" }
+
+/// Goes where a click on such a row leads. False when it is another row.
+fn App.follow_row(mut a: App, key: str) -> bool {
+    if !key.starts_with("child:") { return false }
+    let sid = key[6..].clone()
+    if a.chat.sid != sid && a.chat.parent_of(sid).is_none() { a.chat.set_parent(sid, a.chat.sid.clone()) }
+    a.visit(sid)
+    true
+}
+
+/// Whether a session that is not on the screen, nor below that, waits for the person.
+fn App.waits_elsewhere(a: App) -> bool { a.chat.asks.any({ k => !a.chat.owns(k.sid) }) || a.chat.forms.any({ f => !a.chat.owns(f.sid) }) }
+
+/// Goes before all other notes: it would wait for good if nobody heard of it.
+fn App.waiting_note(a: App) -> Option<Note> { if a.waits_elsewhere() { .Some(Note { text: "△ another session waits for you", ink: .Warn }) } else { .None } }
+
+/// How many subagents are at work, beside the open session.
+fn App.child_count(a: App) -> u64 {
+    let n: u64 = 0
+    for (k, _) in a.family() { if k.sid != a.chat.sid && a.is_active(k) { n += 1 } }
+    n
+}
+
+fn App.child_note(a: App) -> Option<Note> {
+    let n = a.child_count()
+    let more = if n == 0 { "" } else if n == 1 { "↓ 1 subagent" } else { "↓ $n subagents" }
+    if a.parent_of(a.chat.sid).is_empty() { return if n == 0 { .None } else { .Some(Note { text: more }) } }
+    .Some(Note { text: if n == 0 { "↑ parent  ←→ others" } else { "↑ parent  ←→ others  $more" } })
+}
+
+// --- What they report ---
+
+/// What a report of a subagent says about it.
+@derive(Eq, Show)
+pub struct ChildReport {
+    pub child: str
+    /// `completed`, `error` or `cancelled`.
+    pub state: str
+    pub agent: str
+    pub about: str
+}
+
+/// Reads a report, of a subagent or of a command. Nothing for any other text that no person typed.
+pub fn child_report(v: std.json.Value) -> Option<ChildReport> {
+    let text = text_at(v, "text")
+    if text.starts_with("<background-result kind=\"shell\" ") { return .Some(ChildReport { child: "", state: attribute(text, "state"), agent: "shell", about: text_at(v, "description") }) }
+    let head = text[..text.find(">") ?? return .None].clone()
+    if !head.starts_with("<background-result kind=\"subagent\" ") { return .None }
+    let agent = if v.get_view("metadata") is .Some(m) { text_at(m, "agent") } else { "" }
+    .Some(ChildReport { child: attribute(head, "sessionID"), state: attribute(head, "state"), agent, about: text_at(v, "description") })
+}
+
+priv fn attribute(head: str, name: str) -> str {
+    let mark = " $name=\""
+    let from = (head.find(mark) ?? return "") + mark.len()
+    head[from..head.find_from("\"", from) ?? return ""].clone()
+}
+
+/// Such as "Explore finished · Find the settings".
+pub fn ChildReport.words(r: ChildReport) -> str {
+    let how = match r.state { "completed" => "finished", "error" => "failed", _ => tidy(r.state) }
+    "${title_case(if r.agent.is_empty() { "subagent" } else { tidy(r.agent) })} $how · ${tidy(r.about)}"
+}
+
+/// A report as a row of the conversation. `App.mark_children` finds out whose it is when it does not say.
+fn ChildReport.part(r: ChildReport) -> Part { Part { kind: .Tool, key: "report", tool: "report", subject: r.about.clone(), detail: r.state.clone(), text: r.agent.clone(), child: r.child.clone() } }
+
+/// What the row says, and the mark before it.
+fn report_label(p: Part) -> (str, str) { (if p.detail == "completed" { "↳" } else { "!" }, ChildReport { child: "", state: p.detail.clone(), agent: p.text.clone(), about: p.subject.clone() }.words()) }
+
+// --- Refusing with a reason ---
+
+/// Whether the reason for refusing request `k` is being typed.
+fn App.is_refusing(a: App, k: Ask) -> bool { !a.kids.refusing.is_empty() && a.kids.refusing == k.id }
+
+/// A subagent can go on when it hears why something was refused, so that is asked first. A person who
+/// talks to the open session can just write what to do instead.
+fn App.ask_reason(mut a: App, k: Ask) -> bool {
+    if k.sid == a.chat.sid && a.parent_of(k.sid).is_empty() { return false }
+    a.kids.refusing = k.id.clone()
+    a.box = tui.TextInputState.multiline()
+    true
+}
+
+fn App.on_reason_key(mut a: App, at: u64, key: tui.KeyEvent) -> tui.Action {
+    if key.code == terminal.KEY_ESCAPE { a.kids.refusing = ""; return .Redraw }
+    // Nobody can see what they type.
+    if a.cramped { return .None }
+    if key.code == terminal.KEY_UP || key.code == terminal.KEY_DOWN {
+        let _ = move_row(mut a.box, a.room, key.code == terminal.KEY_UP, mut a.aim)
+        return .Redraw
+    }
+    a.aim = .None
+    if a.box.handle_key(key) != .Submit { return .Redraw }
+    let why = a.box.text().trim().clone()
+    let k = std.Vec.remove(mut a.chat.asks, at) ?? return .None
+    a.kids.refusing = ""
+    let message = if why.is_empty() { "" } else { ",\"message\":${quote(why)}" }
+    a.ask(.Answered, .Post, "/api/session/${k.sid}/permission/${k.id}/reply", "{\"decision\":\"reject\"$message}", k.id.clone())
+    .Redraw
+}
+
+/// Puts pasted text into the reason. False when none is being typed.
+fn App.paste_reason(mut a: App, k: Ask, text: str, over: bool) -> bool {
+    if !a.is_refusing(k) { return false }
+    if over || text.len() > MAX_ANSWER { a.tell(.Warning, "That is too long for a reason: ${size_of_paste(MAX_ANSWER)} is the most") } else { let _ = a.box.insert(text) }
+    true
+}

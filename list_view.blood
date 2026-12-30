@@ -1,0 +1,140 @@
+namespace ocb
+
+// Lists: the slash menu above the prompt, and those in a box of their own.
+
+const MENU_ROWS: u64 = 10
+
+/// Draws what opens above the prompt. The bar at the left shows which entry is highlighted.
+fn draw_slash(a: App, wide: u64, shown: u64, mut v: tui.View<Msg>) {
+    let from = window(a.at, a.items.len(), shown)
+    let label: u64 = 0
+    // The names of commands are as wide as the widest, so that what they do stands in one column.
+    if a.menu == .Slash { for i in a.items { label = std.num.max(label, width_of(i.label) + 2) } }
+    let edge = a.colors.ink(.Muted)
+    for i in from..from + shown {
+        let item = a.items[i]
+        let on = i == a.at && !item.key.is_empty()
+        let surface = if on { a.colors.picked } else { a.colors.panel }
+        let (ink, dim) = if on { (a.colors.on_picked, a.colors.on_picked) } else { (a.colors.ink(if item.danger { .Error } else if item.key.is_empty() { .Muted } else { .Base }), a.colors.ink(.Muted)) }
+        v.row_keyed("slash$i", tui.Box { width: cells(wide), height: .Fixed { cells: 1 }, clip: true }) { mut v =>
+            v.on_click(.Pick { key: item.key.clone() })
+            v.text("┃", .{ foreground: if on { a.colors.ink(.Primary) } else { edge } })
+            v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, background: surface, padding: .x(1), gap: 1, clip: true }) { mut v =>
+                v.text(tidy(item.label), .{ foreground: ink, width: if label > 0 { cells(label) } else { .Hug } })
+                v.text(tidy(item.note), .{ foreground: dim, width: .Fill })
+                if !item.end.is_empty() { v.text(tidy(item.end), .{ foreground: dim }) }
+            }
+            v.text("┃", .{ foreground: edge })
+        }
+    }
+}
+
+/// Rows for the slash menu when the rest of the screen needs `taken`.
+fn menu_height(a: App, rows: u64, taken: u64) -> u64 {
+    if !a.menu.is_inline() { return 0 }
+    std.num.min(a.items.len(), std.num.clamp(if rows > taken { rows - taken } else { 1 }, 1, MENU_ROWS))
+}
+
+/// The first row to show so that `at` stays visible.
+fn window(at: u64, total: u64, shown: u64) -> u64 {
+    if total <= shown || at < shown / 2 { return 0 }
+    std.num.min(at - shown / 2, total - shown)
+}
+
+/// A row of a list: an entry, or what stands between them.
+@derive(Copy, Eq, Show)
+pub enum ListRow { Entry { at: u64 }, Heading { of: u64 }, Gap }
+
+/// The rows of a list, with the headings while they are shown.
+fn list_rows(items: Vec<Item>, groups: bool) -> Vec<ListRow> {
+    let out: Vec<ListRow> = []
+    for i in 0..items.len() {
+        if groups && (i == 0 || items[i].group != items[i - 1].group) {
+            if i > 0 { out.push(.Gap) }
+            if !items[i].group.is_empty() { out.push(.Heading { of: i }) }
+        }
+        out.push(.Entry { at: i })
+    }
+    out
+}
+
+fn draw_entry(a: App, at: u64, current: str, mut v: tui.View<Msg>) {
+    let item = a.items[at]
+    let p = a.colors
+    let on = at == a.at
+    let (ink, dim) = if on { (p.on_picked, p.on_picked) } else { (p.ink(if item.danger { .Error } else { .Base }), p.ink(.Muted)) }
+    v.row_keyed("item$at", tui.Box { width: .Fill, height: .Fixed { cells: 1 }, clip: true }) { mut v =>
+        v.on_click(.Pick { key: item.key.clone() })
+        v.text(if on { "┃" } else { " " }, .{ foreground: p.ink(if item.danger { .Error } else { .Primary }), background: p.panel })
+        v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, background: if on { p.picked } else { p.panel }, padding: .{ left: 1, right: LIST_INSET.to_u8() }, gap: 1, clip: true }) { mut v =>
+            let mark = if item.key == current && !current.is_empty() { "▪" } else { tidy(item.mark) }
+            v.text(if mark.is_empty() { " " } else { mark }, .{ foreground: if on { ink } else { p.ink(.Primary) } })
+            v.rich(.{ width: .Fill, height: .Fixed { cells: 1 } }) { mut v =>
+                v.span(tidy(item.label), .{ foreground: ink })
+                if !item.note.is_empty() { v.span(" ${tidy(item.note)}", .{ foreground: dim }) }
+            }
+            if !item.end.is_empty() { v.text(tidy(item.end), .{ foreground: dim }) }
+        }
+    }
+}
+
+/// Columns between the edge of a list's box and what is in it.
+priv const LIST_INSET: u64 = 4
+
+/// A row inside that.
+priv fn inset(gap: u8) -> tui.Box { tui.Box { width: .Fill, padding: .x(LIST_INSET.to_u8()), gap } }
+
+/// How many rows a list has in a window, as in OpenCode, but always one.
+fn list_height(rows: u64) -> u64 { if rows > 14 { rows / 2 - 6 } else { 1 } }
+
+fn draw_dialog(mut a: App, cols: u64, rows: u64, mut v: tui.View<Msg>) {
+    let look = a.part_look(a.menu)
+    let wide = std.num.min(look.wide, if cols > 4 { cols - 2 } else { cols })
+    let list = list_rows(a.items, look.groups && a.filter.is_empty())
+    let shown = std.num.min(list.len(), list_height(rows))
+    let here = list.find_index({ r => r == ListRow.Entry { at: a.at } }) ?? 0
+    // With the first entry its heading is in sight, too.
+    let from = if a.at == 0 { 0 } else { window(here, list.len(), shown) }
+    let below = [t.clone() for t in [if a.at < a.items.len() { a.items[a.at].more.clone() } else { "" }, look.foot.clone()] if !t.is_empty()]
+    // A quarter of the way down, unless it would lose its end there.
+    let high = std.num.max(shown, 1) + 4 + (if look.in_title || look.short { 0 } else { 2 }) + 2 * below.len()
+    let top = std.num.min(rows / 4, rows - std.num.min(rows, high))
+    v.overlay("dialog", tui.Overlay { width: cells(wide), background: a.colors.panel, padding: .y(1), anchor: .TopCenter, offset_y: top.to_i16(), backdrop_alpha: a.colors.veil() }) { mut v =>
+        let room = if wide > 2 * LIST_INSET + 5 { wide - 2 * LIST_INSET - 5 } else { 1 }
+        v.row(inset(2)) { mut v =>
+            if look.in_title { draw_search(mut a, look.hint, room, mut v) } else {
+                v.text(look.title, .{ foreground: a.colors.ink(.Base), bold: true })
+                v.spacer(.Fill, .Hug)
+            }
+            v.text("esc", .{ foreground: a.colors.ink(.Muted) })
+        }
+        if !look.in_title && !look.short {
+            v.spacer(.Hug, .Fixed { cells: 1 })
+            v.row(inset(0)) { mut v => draw_search(mut a, look.hint, room + 5, mut v) }
+        }
+        if a.unfit.is_empty() { v.spacer(.Hug, .Fixed { cells: 1 }) } else { v.row(inset(0)) { mut v => v.text(a.unfit, .{ foreground: a.colors.ink(.Error), width: .Fill }) } }
+        if shown == 0 { v.row(inset(0)) { mut v => v.text(if !a.online { "Not connected" } else if a.filter.is_empty() { look.empty } else { "No results found" }, .{ foreground: a.colors.ink(.Muted) }) } }
+        for r in from..from + shown {
+            match list[r] {
+                .Entry { at } => draw_entry(a, at, look.current, mut v),
+                .Heading { of } => v.row(inset(0)) { mut v => v.text(tidy(a.items[of].group), .{ foreground: a.colors.ink(.Muted), bold: true }) },
+                .Gap => v.spacer(.Hug, .Fixed { cells: 1 }),
+            }
+        }
+        for text in below {
+            v.spacer(.Hug, .Fixed { cells: 1 })
+            v.row(inset(1)) { mut v =>
+                // What the keys do stands at the right.
+                if text == look.foot && width_of(text) <= room + 5 { v.spacer(.Fill, .Hug); v.text(tidy(text), .{ foreground: a.colors.ink(.Muted) }) }
+                else { v.text(tidy(text), .{ foreground: a.colors.ink(.Muted), wrap: true, width: .Fill }) }
+            }
+        }
+    }
+}
+
+/// The box to type in what to search for.
+priv fn draw_search(mut a: App, hint: str, room: u64, mut v: tui.View<Msg>) {
+    // Without this the end of a long search, and the caret with it, would be out of sight.
+    a.filter.sync_scroll(room.to_u16(), 1)
+    tui.text_input(mut v, "filter", mut a.filter, hint, .{ foreground: a.colors.ink(.Base), background: a.colors.panel, placeholder_color: a.colors.ink(.Muted) })
+}

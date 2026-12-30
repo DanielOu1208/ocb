@@ -1,0 +1,27 @@
+{
+ "type": "tool",
+ "id": "call_828b5a6d202c444eb7ba7c4a",
+ "name": "write",
+ "executed": false,
+ "state": {
+  "status": "completed",
+  "input": {
+   "content": "\"\"\"Percentage vouchers. Amounts are in cents, like Cart.\"\"\"\n\nimport datetime\n\n\nclass Voucher:\n    \"\"\"Takes `percent` off a cart until its `expires` date.\"\"\"\n\n    def __init__(self, percent, expires):\n        self.percent = percent\n        self.expires = expires\n\n    def discounted(self, cart):\n        \"\"\"The cart total with the voucher percent taken off.\n\n        Raises ValueError when the voucher has expired.\n        \"\"\"\n        if datetime.date.today() > self.expires:\n            raise ValueError(f\"voucher expired on {self.expires}\")\n        return cart.discounted(self.percent)\n",
+   "path": "/private/tmp/shop/shop/voucher.py"
+  },
+  "content": [
+   {
+    "type": "text",
+    "text": "Created file successfully: shop/voucher.py"
+   }
+  ],
+  "metadata": {
+   "truncated": false
+  }
+ },
+ "time": {
+  "created": 1798560393458,
+  "ran": 1798560394461,
+  "completed": 1798560394464
+ }
+}

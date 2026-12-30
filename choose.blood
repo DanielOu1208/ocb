@@ -1,0 +1,278 @@
+namespace ocb
+
+// Models, agents, sessions and providers to choose from.
+
+/// What this part keeps.
+pub struct ChooseState {
+    pub liked: Liking = Liking {}
+    pub lists: Offers = Offers {}
+    pub aside: Aside = Aside {}
+    /// The provider whose models the list is about, right after it was connected.
+    pub only: str = ""
+    /// The provider whose keys are listed, the one that gets another, the key whose name is being typed, and the one that a
+    /// second press forgets.
+    pub of: str = ""
+    pub adds: str = ""
+    pub names: str = ""
+    pub doomed: str = ""
+    /// What each subagent of the open session has cost, those of subagents too, and which session that is about.
+    pub kids_of: str = ""
+    pub each_kid: Vec<(str, u64)> = []
+    /// Rows of the goal's box that are scrolled past, and whether the engine was asked if it waited for too long.
+    pub goal_down: u64 = 0
+    pub goal_asked: bool = false
+}
+
+/// Runs one of this part's commands. `None` when it does nothing.
+fn App.choose_run(mut a: App, id: str, text: str) -> Option<tui.Action> {
+    match id {
+        "session.list" => a.show(.Sessions),
+        "session.new" | "session.clear" => {
+            let dir = if a.options.new_location == "inherit" { a.work_dir() } else { a.launched.clone() }
+            if id == "session.clear" { a.close_tab(a.chat.sid.clone()) }
+            a.go_to_folder(dir)
+        },
+        "session.aside" => a.ask_aside(text),
+        "open.menu" => a.show(.Open),
+        "model.list" => { a.choose.only = ""; a.show(.Models) },
+        "model.cycle_recent" => a.next_model(true),
+        "model.cycle_recent_reverse" => a.next_model(false),
+        "model.cycle_favorite" => a.next_favorite(true),
+        "model.cycle_favorite_reverse" => a.next_favorite(false),
+        "model.dialog.provider" => a.show(.Connect),
+        "model.dialog.favorite" => a.like_model(),
+        "variant.list" => a.show(.Variants),
+        "variant.cycle" => a.next_level(),
+        "usage.show" => a.tell(.Info, "This shows what an OpenCode Console workspace has left, which needs a sign-in that ocb does not have"),
+        "agent.list" => a.show(.Agents),
+        "agent.cycle" => a.next_agent(),
+        "agent.cycle.reverse" => a.last_agent(),
+        "provider.connect" => a.show(.Connect),
+        "dialog.integration.delete" => if a.menu == .Accounts { a.forget_account() } else { a.forget_key() },
+        "dialog.integration.rename" => a.rename_account(),
+        _ => return .None,
+    }
+    .Some(.Redraw)
+}
+
+/// Whether one of this part's commands can be used now.
+fn App.choose_ready(a: App, id: str) -> bool {
+    match id {
+        "session.list" | "session.new" | "session.clear" | "session.aside" | "open.menu" | "model.list" | "agent.list" | "usage.show" => true,
+        "model.cycle_recent" | "model.cycle_recent_reverse" | "model.cycle_favorite" | "model.cycle_favorite_reverse" => a.menu == .None && a.online,
+        "variant.list" | "variant.cycle" => !a.levels().is_empty(),
+        "model.dialog.provider" => a.menu == .Models && a.own.is_some(),
+        "model.dialog.favorite" => a.menu == .Models && !a.items.is_empty(),
+        // A subagent's session stays with its own agent.
+        "agent.cycle" | "agent.cycle.reverse" => a.parent_of(a.chat.sid).is_empty(),
+        // OpenCode's server has logins of its own.
+        "provider.connect" => a.own.is_some(),
+        "dialog.integration.delete" => a.menu == .Connect || (a.menu == .Accounts && a.choose.names.is_empty()),
+        "dialog.integration.rename" => a.menu == .Accounts && a.choose.names.is_empty(),
+        _ => false,
+    }
+}
+
+/// The title of a command when it says more than the table, such as "Hide sidebar".
+fn App.choose_title(a: App, id: str) -> Option<str> { .None }
+
+fn App.choose_look(a: App, m: Menu) -> ListLook {
+    match m {
+        .Models => a.models_look(),
+        .Variants => ListLook { title: "Select variant", short: true, current: if a.chat.variant.is_empty() { "default" } else { a.chat.variant.clone() }, ranked: false },
+        .Sessions => a.sessions_look(),
+        .Open => a.open_look(),
+        .Agents => ListLook { title: "Select agent", hint: "Search agents", in_title: true, current: a.chat.agent.clone() },
+        .Accounts => a.accounts_look(),
+        _ => ListLook { title: "Connect an integration", foot: a.connect_foot(), groups: true },
+    }
+}
+
+fn App.choose_items(a: App, m: Menu) -> Vec<Item> {
+    match m {
+        .Models => a.model_items(),
+        .Variants => a.level_items(),
+        .Sessions => a.session_items(),
+        .Open => a.open_items(),
+        .Agents => [Item { key: g.id.clone(), label: g.id.clone(), note: in_a_line(g.about) } for g in a.agents],
+        .Connect => a.connect_items(),
+        .Accounts => a.account_items(),
+        _ => [],
+    }
+}
+
+/// A menu of this part has just opened.
+fn App.choose_opened(mut a: App, m: Menu) {
+    match m {
+        .Connect => a.ask(.Links, .Get, "/api/integration", ""),
+        // The servers on this computer may have been started since.
+        .Models => if a.own.is_some() { a.ask_part(.Choose, .Post, "/api/integration/local/refresh", "{}", "looked") },
+        .Sessions => { a.choose.lists.doomed = ""; a.choose.lists.renames = ""; a.seek_sessions() },
+        .Open => a.open_opened(),
+        .Accounts => { a.choose.names = ""; a.choose.doomed = "" },
+        .Goal => { a.choose.goal_down = 0 },
+        _ => {},
+    }
+}
+
+/// Another entry of the open menu is highlighted now.
+fn App.choose_moved(mut a: App, m: Menu) {
+    if m == .Accounts && !a.choose.doomed.is_empty() { a.choose.doomed = ""; a.refill() }
+    if !(m is .Sessions | .Open) { return }
+    if !a.choose.lists.doomed.is_empty() { a.choose.lists.doomed = ""; a.refill() }
+    if a.wanted_sessions() != a.choose.lists.sought { a.seek_sessions() }
+}
+
+/// An entry was chosen, or a text was typed in a box that asks for one. The menu is closed already.
+fn App.choose_picked(mut a: App, m: Menu, key: str) -> tui.Action {
+    match m {
+        .Models => {
+            a.model_picked(key)
+            a.choose.only = ""
+            if a.chat.variant.is_empty() && !a.levels().is_empty() { a.show(.Variants) }
+        },
+        .Variants => a.set_level(if key == "default" { "" } else { key }),
+        .Sessions => a.go_tab(key),
+        .Open => a.open_picked(key),
+        .SideAsk => a.ask_aside(key),
+        .Agents => a.use_agent(key),
+        .Connect => a.enter_key(key),
+        .Accounts => a.account_picked(key),
+        _ => {},
+    }
+    .Redraw
+}
+
+/// The menu was left without choosing anything.
+fn App.choose_left(mut a: App, m: Menu) {
+    if m == .Login { a.login_left() }
+    a.choose.only = ""
+    // The list of all providers is long, and nobody looks at it any more.
+    a.items = []
+}
+
+/// A key in an open menu, before those of the table. `None` leaves it to them, and then to the text box.
+fn App.choose_key(mut a: App, m: Menu, code: u32, mods: u8, kind: u8) -> Option<tui.Action> {
+    match m {
+        .Sessions => a.sessions_key(code, mods),
+        .Open => a.open_key(code, mods),
+        .Answer => a.answer_key(code, mods),
+        .Goal => a.goal_key(code, mods),
+        .Accounts => a.account_key(code),
+        .Key => .Some(a.on_secret_key(code, mods, kind)),
+        .Login => .Some(a.on_login_key(code, mods, kind)),
+        _ => .None,
+    }
+}
+
+/// A paste into a menu that is not a list, `over` when it was too large to keep. False leaves it to the text box.
+fn App.choose_paste(mut a: App, m: Menu, text: str, over: bool) -> bool {
+    match m {
+        .Key => { a.paste_key(text, over); true },
+        .Login => { a.login_paste(text, over); true },
+        _ => false,
+    }
+}
+
+/// Draws a menu that is not a list.
+fn App.choose_page(mut a: App, m: Menu, cols: u64, rows: u64, mut v: tui.View<Msg>) {
+    match m {
+        .SideAsk => a.draw_question(cols, mut v),
+        .Answer => a.draw_answer(cols, rows, mut v),
+        .Goal => a.draw_goal(cols, rows, mut v),
+        .Key => draw_secret(a, cols, mut v),
+        .Login => a.draw_login(cols, rows, mut v),
+        _ => {},
+    }
+}
+
+/// The answer to what `ask_part` asked. `ok` is false when it was refused, and `body` says why.
+fn App.choose_replied(mut a: App, what: str, ok: bool, body: str, about: str) {
+    match what {
+        "sessions" => a.sessions_came(ok, body),
+        "renamed" => a.session_renamed(ok, body, about),
+        "deleted" => a.session_removed(ok, body, about),
+        "projects" => a.projects_came(ok, body),
+        "trees" => a.trees_came(ok, body, about),
+        "tree" => a.tree_made(ok, body),
+        "kid" => if ok && a.parent_of(about) == a.chat.sid { a.kid_cost(about, spent_in(body)) },
+        "account" => if !ok { a.tell(.Error, why_of(body)) },
+        "goal" => if !ok { a.tell(.Error, why_of(body), title: "Failed to update the goal") },
+        "aside" => a.aside_came(ok, body, about),
+        "spent" => if ok && about == a.chat.sid {
+            let v = std.json.Value.parse(body) ?? std.json.Value.Null
+            if v.get_view("data") is .Some(d) { for k in objects_of(d, "each") { a.kid_cost(text_at(k, "id"), money_at(k, "cost")) } }
+        },
+        _ => {},
+    }
+}
+
+priv fn spent_in(body: str) -> u64 {
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    if v.get_view("data") is .Some(d) { money_at(d, "cost") } else { 0 }
+}
+
+/// An event of the server, about any session. `d` is its data.
+fn App.choose_event(mut a: App, kind: str, d: std.json.Value) {
+    match kind {
+        "session.renamed" => a.session_named(text_at(d, "sessionID"), text_at(d, "title")),
+        // A subagent, or one of a subagent, has used something.
+        "session.usage.updated" => { let sid = text_at(d, "sessionID"); if a.is_below(sid) { a.kid_cost(sid, money_at(d, "cost")) } },
+        _ => {},
+    }
+}
+
+/// Notes what a subagent has cost. Until those from before are asked for there is nothing to add it to.
+fn App.kid_cost(mut a: App, sid: str, cost: u64) {
+    if a.choose.kids_of != a.chat.sid { return }
+    // An answer can be older than an event.
+    for k in mut a.choose.each_kid { if k.0 == sid { k.1 = std.num.max(k.1, cost); a.redraw_call(sid); return } }
+    a.choose.each_kid.push((sid.clone(), cost))
+    a.redraw_call(sid)
+}
+
+/// Whether a session was started by the open one, or by one of its subagents.
+fn App.is_below(a: App, sid: str) -> bool {
+    let up = a.parent_of(sid)
+    for _ in 0u64..32 {
+        if up.is_empty() { return false }
+        if up == a.chat.sid { return true }
+        up = a.parent_of(up)
+    }
+    false
+}
+
+/// What all subagents of the open session have cost.
+pub fn App.kids_cost(a: App) -> u64 {
+    if a.choose.kids_of != a.chat.sid { return 0 }
+    let sum: u64 = 0
+    for k in a.choose.each_kid { sum += k.1 }
+    sum
+}
+
+/// What the open session has cost, with all its subagents.
+pub fn App.spent(a: App) -> u64 { a.chat.cost + a.kids_cost() }
+
+/// Notes for the row under the prompt, the most urgent first.
+fn App.choose_notes(a: App) -> Vec<Note> {
+    let out: Vec<Note> = []
+    if a.goal_note() is .Some(n) { out.push(n.clone()) }
+    if a.choose.aside.waiting > 0 { out.push(Note { text: "${spinner(a)} /btw${if a.choose.aside.waiting > 1 { " ${a.choose.aside.waiting}" } else { "" }}" }) }
+    out
+}
+
+/// A time that `wake_in` asked for has come.
+fn App.choose_rang(mut a: App, alarm: Alarm) { if alarm == .Goal { a.goal_rang() } }
+
+/// After every message and key: what has to be done outside the program.
+fn App.choose_tend(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
+    a.tend_goal()
+    if !a.chat.sid.is_empty() && a.choose.kids_of != a.chat.sid && !a.book.children(a.chat.sid).is_empty() {
+        a.choose.each_kid = []
+        a.choose.kids_of = a.chat.sid.clone()
+        // An OpenCode server has to be asked about each.
+        if a.own.is_some() { a.ask_part(.Choose, .Get, "/api/session/${a.chat.sid}/spent", "", "spent", a.chat.sid.clone()) } else { for k in a.book.children(a.chat.sid) { a.ask_part(.Choose, .Get, "/api/session/${k.sid}", "", "kid", k.sid) } }
+    }
+    if !a.choose.liked.changes.is_empty() { a.keep_preferences() }
+    if a.menu is .Sessions | .Open { a.date_sessions() }
+}

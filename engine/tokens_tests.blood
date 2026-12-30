@@ -1,0 +1,115 @@
+namespace engine
+
+test "a sign-in is kept for this user only and comes back whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("tokens")?
+        defer std.test.TempDir.close_quiet(move t)
+        let data = "${t.path()}/data"
+        let name = login_name("mcp", "https://a.example/mcp")
+        assert name.starts_with("mcp-") && name.len() == 36 && name != login_name("mcp", "https://b.example/mcp")
+        let l = Login { access: "at", refresh: "rt", until: 5, scope: "a b", client_id: "c", client_secret: "s", token_url: "https://a.example/t", account: "me \"x\"", more: "{\"a\":[1]}" }
+        save_login(data, name, l)?
+        assert load_login(data, name) == .Some(l.clone())
+        assert std.sys.Fs.stat("$data/logins/$name.json")?.mode & 0o777 == 0o600 && std.sys.Fs.stat("$data/logins")?.mode & 0o777 == 0o700 && std.sys.Fs.stat(data)?.mode & 0o777 == 0o700
+        // The model must not read it either without the person's leave, whatever the rules say.
+        let place = Place { root: t.path().clone(), home: "/nowhere", data: std.sys.Fs.resolve(data)? }
+        assert path_gate(locate_path("data/logins/$name.json", place)?, .Read, place).action == "read"
+        drop_login(data, name)
+        assert load_login(data, name).is_none()
+    }
+}
+
+test "many who need a new token at once make one request for it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("tokens")?
+        defer std.test.TempDir.close_quiet(move t)
+        let data = t.path().clone()
+        save_login(data, "x", Login { access: "old", refresh: "rt-1", until: 1 })?
+        let asked = std.sync.Atomic.new(0u64)
+        let stop = std.sync.Atomic.new(false)
+        // Never rung: it only gives the others time to come.
+        let pause = std.sync.Semaphore.new(0)
+        let got = std.tasks.for_n_bounded(6, 6, { _ =>
+            let l = (try good_login(data, "x", "", stop, { old =>
+                let n = asked.fetch_add(1, .Relaxed)
+                let _ = pause.acquire_timeout(1, std.time.millis(100))
+                // Each refresh token is good for once.
+                if old.refresh != "rt-1" || n > 0 { .Err(SignInFault { text: "used twice", ended: true }) } else { .Ok(old.renewed(Grant { access: "new", refresh: "rt-2", until: now_ms() + 3_600_000 })) }
+            })).ok()
+            if l is .Some(.Some(x)) { x.access.clone() } else { "none" }
+        })
+        for g in got { assert g == "new" }
+        assert asked.load(.Relaxed) == 1 && (load_login(data, "x") ?? Login {}).refresh == "rt-2"
+        // A token the server refuses early is renewed too, and only by the first to say so.
+        let again = good_login(data, "x", "new", stop, { old => .Ok(old.renewed(Grant { access: "newer", until: now_ms() + 3_600_000 })) })?
+        assert (again ?? Login {}).access == "newer" && (again ?? Login {}).refresh == "rt-2"
+        assert (good_login(data, "x", "new", stop, { _ => .Err(SignInFault { text: "not needed" }) })? ?? Login {}).access == "newer"
+    }
+}
+
+test "a sign-in that has ended says so, and one that cannot be renewed for now goes on while it can" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("tokens")?
+        defer std.test.TempDir.close_quiet(move t)
+        let data = t.path().clone()
+        let stop = std.sync.Atomic.new(false)
+        assert good_login(data, "none", "", stop, { l => .Ok(l.clone()) })?.is_none()
+        save_login(data, "x", Login { access: "old", refresh: "rt", until: now_ms() + 30_000, account: "me" })?
+        let kept = good_login(data, "x", "", stop, { _ => .Err(SignInFault { text: "no answer" }) })?
+        assert (kept ?? Login {}).access == "old"
+        let end = try good_login(data, "x", "old", stop, { _ => .Err(SignInFault { text: "over", ended: true }) })
+        assert end is .Err(e) && e.ended
+        // Who it was for is still known, for signing in again.
+        assert load_login(data, "x") == .Some(Login { account: "me" })
+        let after = try good_login(data, "x", "", stop, { l => .Ok(l.clone()) })
+        assert after is .Err(e) && e.ended && e.text.contains("Sign in again")
+    }
+}
+
+test "signing out waits for a renewal, and what that brings is gone too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("tokens")?
+        defer std.test.TempDir.close_quiet(move t)
+        let data = t.path().clone()
+        let stop = std.sync.Atomic.new(false)
+        save_login(data, plan_login(), Login { access: "old-token", refresh: "r1", until: 1, client_id: "me", token_url: "http://127.0.0.1:1/" })?
+        let (begun, never) = (std.sync.Semaphore.new(0), std.sync.Semaphore.new(0))
+        scope {
+            let work = fork {
+                let _ = try good_login(data, plan_login(), "", stop, { old =>
+                    begun.release(1)
+                    let _ = never.acquire_timeout(1, std.time.millis(300))
+                    .Ok(old.renewed(Grant { access: "new-token", refresh: "r2" }))
+                })
+            }
+            let _ = begun.acquire_timeout(1, std.time.millis(5_000))
+            leave_account(data, account_place_at("http://127.0.0.1:1"), stop)
+            std.tasks.Task.join_ok(move work)
+        }
+        assert load_login(data, plan_login()) is .Some(l) && l.access.is_empty() && l.refresh.is_empty() && l.client_id.is_empty()
+    }
+}
+
+/// Answers after a while, as a server does that has used up the old token by then.
+priv const LATE_TOKEN: str = r#"
+import socket, time
+s = socket.create_server(("127.0.0.1", 0)); print(s.getsockname()[1], flush=True)
+c, _ = s.accept(); c.recv(9999); time.sleep(0.5)
+b = b'{"access_token":"new"}'
+c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(b) + b); c.close()
+"#
+
+test "tokens that a server is sending are waited for when all is to stop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cmd = std.sys.command("/usr/bin/python3")
+        cmd.args = ["-I", "-u", "-c", LATE_TOKEN.clone()]
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        let said = std.bytes.Bytes.new()
+        let _ = child.read_stdout_within(mut said, 5_000_000_000)?
+        let port = said.to_str()?.trim().clone()
+        let stop = std.sync.Atomic.new(true)
+        let (status, body) = http_settle(HttpAsk { url: "http://127.0.0.1:$port/token", form: [("a", "b")] }, 1_000, stop)
+        assert status == 200 && body.to_str()? == "{\"access_token\":\"new\"}"
+    }
+}

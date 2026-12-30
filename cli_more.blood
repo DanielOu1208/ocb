@@ -1,0 +1,226 @@
+namespace ocb
+
+// More commands without the screen: statistics, plugins, moving sign-ins to another computer, and `reload`. Words and
+// exit codes are OpenCode's.
+
+// --- Statistics ---
+
+fn cli_stats(g: Given) needs { engine.Io, std.sys.Env, std.sys.Stdio, std.os.Libc } fails { CliFault } {
+    if [f.0.clone() for f in g.flags if f.0 is "all" | "days" | "year" && f.1 != "false"].len() > 1 { fail CliFault { text: "--days, --year, and --all cannot be combined" } }
+    let (now, last) = (engine.now_ms(), today())
+    let year = std.time.civil_from_days(last).year.to_i64()
+    let (from, to, label): (Option<u64>, u64, str) = (.None, now + 1, "all time")
+    if !g.get("days").is_empty() {
+        let n = std.num.min(std.num.parse_u64(g.get("days")) ?? 0, 100_000)
+        from = .Some(day_start(last - std.num.max(n, 1).to_i64() + 1))
+        label = if n < 2 { "today" } else { "last $n days" }
+    } else if !g.has("all") {
+        let asked = if g.get("year").is_empty() { year } else { std.num.parse_i64(g.get("year")) ?? year }
+        from = .Some(day_start(year_day(asked)))
+        if asked == year { label = "$asked so far" } else { to = day_start(year_day(asked + 1)); label = "$asked" }
+    }
+    let named = g.get("project")
+    let project = if named == "." { engine.project_of(here()?.place.root).id } else { named.clone() }
+    let look = StatsLook {
+        label, scope: if named.is_empty() { "all projects" } else if named == "." { "current project" } else { "selected project" },
+        models: g.has("models") || g.has("full"), tools: g.has("tools") || g.has("full"), cost: g.has("cost") || g.has("full"),
+        limit: std.num.parse_u64(g.get("limit")) ?? 5, color: std.sys.Stdio.is_tty(1) && std.sys.Env.var("NO_COLOR").is_none(), ground: std.sys.Env.var("COLORFGBG") ?? "",
+    }
+    if std.sys.Stdio.is_tty(1) { let size: Option<std.sys.Winsize> = (try std.os.term_winsize(1)).ok(); if size is .Some(w) && w.cols > 0 { look.wide = w.cols.to_u64() } }
+    let tools = if g.has("json") || look.tools { "detail" } else if look.models || look.cost { "none" } else { "summary" }
+    let v = ask_data("GET", "/api/experimental/session/stats?${if from is .Some(n) { "from=$n&" } else { "" }}to=$to&project=${encoded(project)}&timezone=${encoded(zone_name())}&tools=$tools")?
+    if g.has("json") { put_out("${pretty(v)}\n"); return }
+    let range = v.get("range") ?? std.json.Value.Null
+    let (a, z) = (num_at(range, "from"), num_at(range, "to"))
+    put_out("${Stats.read(v, engine.day_of(a, true), if z > a { engine.day_of(z - 1, true) } else { engine.day_of(a, true) - 1 }).text(look)}\n")
+}
+
+// --- Plugins ---
+
+/// The plugins once each was loaded or has failed, but at most a minute later. An installation takes as long as it needs.
+priv fn plugins_now() -> Vec<AddonRow> needs { engine.Io, std.sys.Env } fails { CliFault } {
+    let out: Vec<AddonRow> = []
+    engine.with_engine(here()?, { mut t =>
+        for i in 0..2_400 {
+            out = addons_of(engine.data_of(t.ask("GET", "/api/plugin").1))
+            // The first answers can come before the settings were read.
+            if i > 1 && !out.any({ r => r.state == "installing" || (r.state == "starting" && i < 600) }) { return }
+            let _ = t.event(100)
+        }
+    })
+    out
+}
+
+/// The first letters of a commit, and any other version as it is.
+priv fn shown_version(v: str) -> str {
+    let hex = v.len() is 40 | 64 && v.skip_bytes(0, { b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }) == v.len()
+    if hex { v[..7].clone() } else { v.clone() }
+}
+
+/// The table of `ocb plugin list`, or nothing when there are none.
+pub fn plugin_table(list: Vec<AddonRow>) -> str {
+    let rows: Vec<(str, str, str)> = [(if r.id.is_empty() { "-" } else { tidy(r.id) }, if r.local { "local" } else if r.version.is_empty() { "-" } else { tidy(shown_version(r.version)) }, tidy(r.from)) for r in list]
+    if rows.is_empty() { return "" }
+    rows.sort_by { a, b => if a.0 == b.0 { a.2.cmp(b.2) } else { a.0.cmp(b.0) } }
+    rows.insert(0, ("ID", "VERSION", "SOURCE")) ?? ()
+    let (one, two): (u64, u64) = (0, 0)
+    for r in rows { one = std.num.max(one, width_of(r.0)); two = std.num.max(two, width_of(r.1)) }
+    std.text.join(["${padded(r.0, one)}  ${padded(r.1, two)}  ${r.2}\n" for r in rows], "")
+}
+
+fn cli_plugins() needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let table = plugin_table(plugins_now()?)
+    put_out(if table.is_empty() { "No plugins found\n" } else { table })
+}
+
+/// Does something with a package.
+priv fn with_package(what: str, target: str) -> Result<std.json.Value, str> needs { engine.Io, std.sys.Env } fails { CliFault } {
+    let got: Result<std.json.Value, str> = .Err("")
+    engine.with_quiet(here()?, { h => got = h.about_package(what, target) })
+    got
+}
+
+/// A package that the settings name, and how it stands with it.
+priv struct Checked { target: str, name: str, version: str = "", outdated: bool = false, error: str = "" }
+
+priv fn checked_plugins(target: str) -> Vec<Checked> needs { engine.Io, std.sys.Env } fails { CliFault } {
+    let out: Vec<Checked> = []
+    for r in plugins_now()? {
+        if r.local || r.built_in || (!target.is_empty() && r.from != target) { continue }
+        let c = Checked { target: r.from.clone(), name: r.name(), version: r.version.clone(), error: r.error.clone() }
+        if c.error.is_empty() {
+            match with_package("check", c.target)? {
+                .Ok(v) => { c.version = text_at(v, "version"); c.outdated = flag_at(v, "outdated") },
+                .Err(why) => { c.error = why.clone() },
+            }
+        }
+        out.push(c)
+    }
+    if out.is_empty() && !target.is_empty() { fail CliFault { text: "Plugin is not configured: $target" } }
+    out
+}
+
+fn cli_check_plugins(g: Given) -> u8 needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let all = checked_plugins(g.operand(0))?
+    if all.is_empty() { put_out("No package plugins found\n"); return 0 }
+    put_out("Server\n${std.text.join(["  ${tidy(c.name)}${if c.version.is_empty() { "" } else { " ${tidy(shown_version(c.version))}" }} (${if !c.error.is_empty() { "check failed" } else if c.outdated { "update available" } else { "current" }})\n" for c in all], "")}")
+    for c in all { if !c.error.is_empty() { std.sys.Stdio.eprintln("${tidy(c.name)}: ${tidy(c.error)}") } }
+    if all.any({ c => !c.error.is_empty() }) { 1 } else { 0 }
+}
+
+fn cli_update_plugins(g: Given) -> u8 needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let all = checked_plugins(g.operand(0))?
+    for c in all { if !c.error.is_empty() { std.sys.Stdio.eprintln("Failed to check Server plugin \"${tidy(c.name)}\": ${tidy(c.error)}") } }
+    if !all.any({ c => c.outdated }) {
+        put_out("No plugin updates available\n")
+        return if all.any({ c => !c.error.is_empty() }) { 1 } else { 0 }
+    }
+    let status: u8 = 0
+    for c in all {
+        if !c.outdated { continue }
+        match with_package("update", c.target)? {
+            .Ok(_) => put_out("Updated Server plugin \"${tidy(c.name)}\"\n"),
+            .Err(why) => { std.sys.Stdio.eprintln("Failed to update Server plugin \"${tidy(c.name)}\": ${tidy(why)}"); status = 1 },
+        }
+    }
+    status
+}
+
+/// The person's own settings file, and what stands in it.
+priv fn own_settings() -> (str, str) needs { std.sys.Fs, std.sys.Env } fails { CliFault } {
+    let s = here()?
+    let file = settings_file(engine.own_folder(s.env, s.place.home))
+    let text = if std.sys.Fs.exists(file) ?? true { std.sys.Fs.read_text(file) ?? fail CliFault { text: "$file cannot be read" } } else { "" }
+    if !text.trim().is_empty() && !(engine.read_jsonc(text) is .Some(v) && v.is_object()) { fail CliFault { text: "Invalid global configuration: $file" } }
+    (file, text)
+}
+
+/// The lists that plugins stand in. OpenCode 1 called it `plugin`, and that is still read.
+priv const PLUGIN_LISTS: [str; 2] = ["plugins", "plugin"]
+
+fn cli_add_plugin(target: str) needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let is = match with_package("is", target)? { .Ok(v) => flag_at(v, "is"), .Err(why) => fail CliFault { text: why.clone() } }
+    if !is { fail CliFault { text: "Plugin target must be an npm registry package or Git package specifier" } }
+    let v = match with_package("add", target)? { .Ok(v) => v.clone(), .Err(why) => fail CliFault { text: "Failed to install plugin \"${tidy(target)}\": $why" } }
+    if !flag_at(v, "server") && !flag_at(v, "desktop") {
+        fail CliFault { text: if flag_at(v, "tui") { "Plugin package only has a TUI entrypoint, and ocb cannot run those: $target" } else { "Plugin package has no server, GUI, or TUI entrypoint: $target" } }
+    }
+    let (file, text) = own_settings()?
+    let name = engine.package_name(target)
+    let new: Option<str> = .None
+    for key in PLUGIN_LISTS {
+        let all = engine.listed_plugins(text, key)
+        if all.contains(target) { put_out("Plugin ${quote(target)} is already configured in $file\n"); return }
+        // The same package in another version makes way.
+        if new.is_none() && all.find_index({ x => !name.is_empty() && engine.package_name(x) == name }) is .Some(i) { new = engine.with_entry(text, key, .Some(i), target) }
+    }
+    let done = new ?? (engine.with_entry(text, "plugins", .None, target) ?? fail CliFault { text: "Invalid plugins configuration: $file" })
+    keep_settings(file, done)?
+    put_out("Plugin ${quote(target)} installed and added to $file\n")
+}
+
+fn cli_remove_plugin(target: str) needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let (file, text) = own_settings()?
+    let new = text.clone()
+    for key in PLUGIN_LISTS {
+        let all = engine.listed_plugins(new, key)
+        if !all.contains(target) { continue }
+        let list = (engine.read_jsonc(new) ?? std.json.Value.Null).get(key) ?? std.json.Value.Null
+        let rest = std.text.join([(list.at(i) ?? std.json.Value.Null).encode() for i in 0..all.len() if all[i] != target], ",")
+        new = engine.with_setting(new, [key.clone()], std.json.Value.parse("[$rest]") ?? .Null) ?? fail CliFault { text: "Invalid plugins configuration: $file" }
+    }
+    if new == text { put_out("Plugin ${quote(target)} is not configured\n"); return }
+    keep_settings(file, new)?
+    put_out("Plugin ${quote(target)} removed from $file\n")
+}
+
+// --- Sign-ins ---
+
+/// The largest file with sign-ins.
+priv const LOGINS_MOST: u64 = 4_194_304
+
+fn cli_export_logins(g: Given) needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let (only, all) = (g.operand(0), "[]")
+    engine.with_quiet(here()?, { h => all = h.logins_out(only) })
+    // It may be a name, or something that has nothing saved.
+    if all == "[]" && !only.is_empty() {
+        only = account_named(accounts_of(ask_data("GET", "/api/integration")?), only)?.id
+        engine.with_quiet(here()?, { h => all = h.logins_out(only) })
+    }
+    if std.sys.Stdio.is_tty(1) { std.sys.Stdio.eprintln("Warning: the output contains secrets; redirect it to a file or pipe it to auth import") }
+    put_out("${pretty(std.json.Value.parse(all) ?? .Null)}\n")
+}
+
+fn cli_import_logins(g: Given) needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let file = g.operand(0)
+    if file.is_empty() && std.sys.Stdio.is_tty(0) { fail CliFault { text: "Pipe auth export output into stdin or pass a file to import" } }
+    let bytes = std.bytes.Bytes.new()
+    if file.is_empty() { bytes = std.sys.Stdio.read_all_bytes(LOGINS_MOST) ?? fail CliFault { text: "Standard input cannot be read" } } else {
+        let path = std.sys.Fs.resolve(file) ?? fail CliFault { text: "ENOENT: no such file or directory, open '$file'" }
+        let st = std.sys.Fs.stat(path) ?? fail CliFault { text: "$file cannot be read" }
+        if !(st.kind is .File) || st.len > LOGINS_MOST { fail CliFault { text: "$file is no file, or larger than 4 MB" } }
+        bytes.push_bytes(std.sys.Fs.read(path) ?? fail CliFault { text: "$file cannot be read" })
+    }
+    let list = std.json.Value.parse(std.text.from_utf8_lossy(bytes.view_of())) ?? fail CliFault { text: "Expected a valid JSON string" }
+    if !list.is_array() { fail CliFault { text: "Expected a list, as auth export writes it" } }
+    let end: Result<(u64, Vec<str>), str> = .Err("")
+    engine.with_quiet(here()?, { h => end = h.logins_in(list) })
+    match end {
+        .Err(why) => fail CliFault { text: why.clone() },
+        .Ok((n, left)) => {
+            std.sys.Stdio.eprintln("Imported $n ${if n == 1 { "credential" } else { "credentials" }}${if list.len() > n + left.len() { ", skipped ${list.len() - n - left.len()} already present" } else { "" }}")
+            // OpenCode takes every kind there is.
+            for l in left { std.sys.Stdio.eprintln("Left out: ${tidy(l)}") }
+        },
+    }
+}
+
+// --- Settings ---
+
+/// Reads the settings again. Nothing holds on to them between two commands, and an ocb that is open looks for itself
+/// before each prompt, so all there is to do is to say when they cannot be read.
+fn cli_reload() needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { CliFault } {
+    let v = ask_data("GET", "/api/project/settings")?
+    for f in texts_at(v, "faults") { std.sys.Stdio.eprintln(tidy(f)) }
+    put_out("Configuration reloaded\n")
+}

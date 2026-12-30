@@ -1,0 +1,383 @@
+namespace engine
+
+test "paths and queries are taken apart" {
+    let r = Route.parse("/api/session/ses_1/message?order=desc&limit=20&location%5Bdirectory%5D=%2Fa%20b%2F%e6%bc%a2&x")
+    assert r.parts == ["session", "ses_1", "message"]
+    assert r.get("order") == "desc"
+    assert r.get("location[directory]") == "/a b/漢"
+    assert r.get("x") == "" && r.get("y") == ""
+    assert decoded("100%") == "100%"
+    assert decoded("%zz%2") == "%zz%2"
+    assert decoded("%41") == "A"
+    assert Route.parse("").parts.is_empty()
+}
+
+/// Gives a reply to the screen as if it had asked for it.
+priv fn screen(tag: ocb.Tag, body: str) -> ocb.App {
+    let a = ocb.App.new("/p", "")
+    let _ = a.on(ocb.reply_to(tag, "", 200, body))
+    a
+}
+
+test "the lists read as the screen expects them" {
+    let first = Stage {}
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let _ = p.sees("model.updated")
+            let models = screen(.Models, p.ask("GET", "/api/model?location%5Bdirectory%5D=x", "").1).models
+            assert models.len() == 1
+            assert models[0].id == "m1" && models[0].provider == "acme" && models[0].name == "Acme One" && models[0].limit == 100_000
+            let agents = screen(.Agents, p.ask("GET", "/api/agent", "").1).agents
+            assert agents.len() == 2
+            assert agents[0].id == "build" && agents[1].id == "plan"
+            let commands = screen(.Commands, p.ask("GET", "/api/command", "").1).commands
+            assert commands.len() == 3
+            assert commands[0].label == "/init" && commands[1].label == "/review" && commands[2].label == "/goal"
+            // Only connected providers.
+            let providers = screen(.Providers, p.ask("GET", "/api/provider", "").1).providers
+            assert providers.len() == 1
+            assert providers.lookup("acme") == .Some("Acme")
+            assert ocb.text_at(p.get("/api/info"), "version") == ocb.VERSION
+        }
+    }
+}
+
+test "unknown paths and broken bodies get an answer" {
+    let first = Stage {}
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            assert p.ask("GET", "/api/nothing?x=1", "") == (404, "{\"_tag\":\"NotFoundError\",\"message\":\"Not found: GET /api/nothing\"}")
+            for path in ["", "/", "/api", "/api/session/ses_none", "/api/session/ses_none/message", "/api/integration/none/connect/key"] { assert p.ask("GET", path, "").0 == 404 }
+            assert p.post("/api/session/ses_none/prompt", "{\"text\":\"x\"}") == (404, "{\"_tag\":\"SessionNotFoundError\",\"sessionID\":\"ses_none\",\"message\":\"Session not found: ses_none\"}")
+            let sid = p.starts("build")
+            assert p.post("/api/session/$sid/prompt", "{\"text\":").0 == 400
+            assert p.post("/api/session/$sid/prompt", "{\"text\":\"  \"}").0 == 400
+            assert p.post("/api/session/$sid/dance", "{}").0 == 404
+            assert p.post("/api/session/$sid/command", "{\"name\":\"nope\",\"text\":\"\"}").0 == 404
+            assert p.post("/api/session/$sid/agent", "{\"agent\":\"nope\"}").0 == 400
+            assert p.post("/api/session/$sid/model", "{\"model\":{\"id\":\"m\",\"providerID\":\"nope\"}}").0 == 404
+            assert p.ask("PUT", "/api/session/$sid", "{}").0 == 404
+            assert p.post("/api/session", "{\"location\":{\"directory\":\"/no/such/place\"}}").0 == 404
+        }
+    }
+}
+
+test "a slow model list holds nothing up" {
+    let first = Stage { models_take_ms: 200 }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let since = std.time.Timer.start()
+            assert p.ask("GET", "/api/model", "").1.contains("\"data\":[]")
+            assert since.elapsed_ms() < 100
+            let _ = p.sees("model.updated")
+            assert p.ask("GET", "/api/model", "").1.contains("Acme One")
+            // The answer does not set off another round.
+            assert p.ask("GET", "/api/model", "").0 == 200
+            assert p.count("model.updated") == 1
+        }
+    }
+}
+
+test "a provider without models is not asked for them without end" {
+    let first = Stage { models: [] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            // Each may start a load, which finds nothing again.
+            for _ in 0..50 { assert p.ask("GET", "/api/model", "").0 == 200 }
+            assert p.count("model.updated") == 0
+            let sid = p.starts("build")
+            p.says(sid, "hi")
+            assert under(p.sees("session.execution.failed"), "error", "message").starts_with("No model is selected")
+        }
+    }
+}
+
+test "a key connects a provider and never comes back out" {
+    let key = "sk-secret-abcdefghij"
+    let first = Stage { key: "" }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let before = p.ask("GET", "/api/integration", "").1
+            assert before.contains("\"id\":\"acme\"") && before.contains("\"id\":\"other\"")
+            assert before.contains("\"connections\":[]") && !before.contains("\"method\":\"key\"")
+            let path = "/api/integration/acme/connect/key"
+            assert p.post(path, "{\"key\":\" \"}").0 == 400
+            assert p.post(path, "{\"key\":\"$key\"}") == (204, "")
+            for kind in ["integration.updated", "provider.updated", "model.updated"] { assert !p.sees(kind).is_null() }
+            assert p.ask("GET", "/api/integration", "").1.contains("\"method\":\"key\"")
+            let sid = p.does("hi")
+            let _ = p.get("/api/session/$sid")
+            // A failed save must not repeat it either.
+            Curtain.open { mut s => { s.saves_left = 0 } }
+            assert p.post(path, "{\"key\":\"$key\"}").0 == 500
+            Curtain.open { mut s => { s.saves_left = 100 } }
+            assert p.ask("DELETE", path, "").0 == 204
+            assert !p.ask("GET", "/api/integration", "").1.contains("\"method\":\"key\"")
+            assert !p.ask("GET", "/api/model", "").1.contains("Acme One")
+            for from in 0..key.len() - 5 { assert !p.heard.contains(key[from..from + 5]) }
+        }
+    }
+}
+
+test "an environment key is named, not shown" {
+    let p = Provider { id: "acme", name: "Acme", base: "", wire: .OpenAi, env: ["ACME_KEY"], key: "sk-zzz" }
+    let env = std.sys.EnvMap.from([("ACME_KEY", "sk-zzz")])?
+    let text = integration_json(p, true, env, "ready")
+    assert text.contains("\"connections\":[{\"type\":\"env\",\"name\":\"ACME_KEY\"}]")
+    assert !text.contains("sk-")
+}
+
+test "a provider without a key is connected only while it has models" {
+    let ollama = Provider { id: "ollama", name: "Ollama", base: "", wire: .OpenAi, env: [], key: "ollama" }
+    let its = ModelInfo { id: "m", provider: "ollama", name: "M" }
+    assert !is_usable(ollama, [])
+    assert !is_usable(ollama, [ModelInfo { provider: "acme", ..its.clone() }])
+    assert is_usable(ollama, [its.clone()])
+    assert is_usable(Provider { env: ["KEY"], ..ollama.clone() }, [])
+    assert !is_usable(Provider { env: ["KEY"], key: "", ..ollama.clone() }, [its])
+}
+
+test "sessions are created, listed, switched and deleted" {
+    let first = Stage { models: [ModelInfo { id: "m1", provider: "acme", name: "Acme One", released: 2 }, ModelInfo { id: "m2", provider: "acme", name: "Acme Two" }] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.starts("plan")
+            assert !p.sees("session.created").is_null()
+            let info = p.get("/api/session/$sid").get("data") ?? std.json.Value.Null
+            assert ocb.text_at(info, "id") == sid && ocb.text_at(info, "agent") == "plan"
+            // A session without a model takes the first one there is.
+            assert under(info, "model", "id") == "m1" && under(info, "location", "directory") == t.path()
+            assert p.post("/api/session/$sid/model", "{\"model\":{\"id\":\"m2\",\"providerID\":\"acme\"}}").0 == 204
+            assert under(p.sees("session.model.selected"), "model", "id") == "m2"
+            assert p.post("/api/session/$sid/agent", "{\"agent\":\"build\"}").0 == 204
+            assert ocb.text_at(p.sees("session.agent.selected"), "previous") == "plan"
+            p.says(sid, "hi")
+            let _ = p.sees("session.execution.succeeded")
+            let messages = p.get("/api/session/$sid/message?order=desc&limit=200").get("data") ?? std.json.Value.Null
+            assert messages.len() == 2
+            let done_info = p.ask("GET", "/api/session/$sid", "").1
+            assert done_info.contains("\"idle\":") && !done_info.contains("\"busy\":")
+            assert p.ask("GET", "/api/session?limit=100&parentID=null&directory=${ocb.encoded(t.path())}", "").1.contains(sid)
+            assert !p.ask("GET", "/api/session?directory=%2Fother", "").1.contains(sid)
+            // A new session takes the model used last.
+            let next = p.starts("build")
+            assert p.ask("GET", "/api/session/$next", "").1.contains("\"m2\"")
+            assert p.ask("DELETE", "/api/session/$sid", "").0 == 204
+            assert ocb.text_at(p.sees("session.deleted"), "sessionID") == sid
+            assert p.ask("GET", "/api/session/$sid", "").0 == 404
+            // One that nobody has was a mistake, and is not taken again.
+            assert p.post("/api/session/$next/model", "{\"model\":{\"id\":\"nonne\",\"providerID\":\"acme\"}}").0 == 204
+            let after = p.starts("build")
+            assert p.ask("GET", "/api/session/$after", "").1.contains("\"m1\"")
+            assert !p.ask("GET", "/api/session", "").1.contains(sid)
+        }
+    }
+}
+
+test "a session deleted while it works stops and stays deleted" {
+    let first = Stage { replies: [[say("on and on"), .Hang]] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "hi")
+            let _ = p.sees("session.text.delta")
+            assert p.ask("GET", "/api/session/$sid", "").1.contains("\"busy\":")
+            assert p.ask("DELETE", "/api/session/$sid", "").0 == 204
+            assert p.ask("GET", "/api/session/$sid", "").0 == 404
+            let _ = p.sees("session.deleted")
+            assert p.ask("GET", "/api/session/$sid", "").0 == 404
+            Curtain.open { mut s => assert_empty(s.sessions) }
+        }
+    }
+}
+
+test "a session that cannot be deleted is still there" {
+    let first = Stage { title: "", replies: [[say("on and on"), .Hang]] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "hi")
+            let _ = p.sees("session.text.delta")
+            Curtain.open { mut s => { s.saves_left = 0 } }
+            assert p.ask("DELETE", "/api/session/$sid", "").0 == 204
+            let _ = p.sees("session.execution.failed")
+            assert under(p.sees("session.execution.failed"), "error", "message").starts_with("Could not delete the session: ")
+            assert p.ask("GET", "/api/session/$sid", "").0 == 200
+            assert p.ask("DELETE", "/api/session/$sid", "").0 == 500
+            Curtain.open { mut s => { s.saves_left = 9 } }
+            assert p.ask("DELETE", "/api/session/$sid", "").0 == 204
+            assert p.ask("GET", "/api/session/$sid", "").0 == 404
+        }
+    }
+}
+
+priv fn assert_empty(sessions: Vec<Session>) { assert sessions.is_empty() }
+
+test "commands become prompts" {
+    let first = Stage {}
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            assert p.post("/api/session/$sid/command", "{\"name\":\"review\",\"text\":\"main\"}").0 == 204
+            let _ = p.sees("session.execution.succeeded")
+            assert saved(sid)[0].text.contains("git diff main...HEAD")
+            let init = command_prompt("init", "be brief", "/p") ?? ""
+            assert init.contains("already exists at `/p`") && init.contains("honor these):\nbe brief")
+        }
+    }
+}
+
+test "the real parts are reached, and nothing is connected without keys" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        let calls = std.sync.Channel.new<Call>(8)
+        defer std.sync.Channel.release(move calls)
+        let out = std.sync.Channel.new<Out>(0)
+        defer std.sync.Channel.release(move out)
+        let setup = stage_setup(t.path(), false)
+        scope {
+            let engine = fork { run_engine(setup, calls, out) }
+            let p = Person { calls, out }
+            let info = p.ask("GET", "/api/info", "").0
+            let providers = p.ask("GET", "/api/provider", "")
+            let nothing = p.ask("GET", "/api/session/ses_none", "").0
+            std.sync.Channel.close(calls)
+            std.tasks.Task.join_ok(move engine)
+            assert info == 200
+            assert providers.0 == 200 && !providers.1.contains("\"key\"")
+            assert nothing == 404
+        }
+    }
+}
+
+// --- Closing ---
+
+/// Runs the engine up to `kind`, then closes it and returns how long that took.
+priv fn time_to_close(setup: Setup, kind: str) -> u64 needs { Io, Parts } {
+    let calls = std.sync.Channel.new<Call>(64)
+    defer std.sync.Channel.release(move calls)
+    // Too small for what is said, and nobody reads it after the close.
+    let out = std.sync.Channel.new<Out>(2)
+    defer std.sync.Channel.release(move out)
+    let took: u64 = 0
+    scope {
+        let engine = fork { serve(setup, Pace {}, calls, out) }
+        let p = Person { calls, out }
+        let sid = p.starts("build")
+        p.says(sid, "hi")
+        let _ = p.sees(kind)
+        let since = std.time.Timer.start()
+        std.sync.Channel.close(calls)
+        std.tasks.Task.join_ok(move engine)
+        took = since.elapsed_ms()
+    }
+    took
+}
+
+test "closing the calls ends everything within 300 ms" {
+    let ask = StageTool { name: "shell" }
+    // A model that talks, one that is waited for, a tool, a permission and a question.
+    let chatty: Vec<StageAct> = []
+    for _ in 0..200 { chatty.push(say("word ")) }
+    chatty.push(.Hang)
+    let wait: StageAct = .Break { error: ModelError { status: 529, message: "Busy", again: true, retry_after_ms: 60_000 } }
+    let cases: Vec<(str, Vec<StageAct>, StageTool)> = [
+        ("session.text.delta", chatty, ask.clone()),
+        ("session.retry.scheduled", [wait], ask.clone()),
+        ("session.tool.progress", calling([("shell", "{}")]), StageTool { name: "shell", hangs: true }),
+        ("permission.asked", calling([("shell", "{\"command\":\"rm x\"}")]), ask.clone()),
+        ("form.created", calling([("question", "{\"questions\":[{\"question\":\"Why?\",\"header\":\"Why\",\"options\":[]}]}")]), ask.clone()),
+    ]
+    for c in cases {
+        let first = Stage { replies: [c.1.clone()], tools: [c.2.clone()], models_take_ms: 5_000 }
+        provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+            let t = std.test.TempDir.with_prefix("core")?
+            defer std.test.TempDir.close_quiet(move t)
+            let sid = ""
+            Curtain.open { mut s => s.sessions.push(Session { info: SessionInfo { id: "old", directory: t.path(), provider: "acme", model: "m1" }, messages: [] }) }
+            let took = time_to_close(stage_setup(t.path(), false).asking("{\"bash\":{\"rm *\":\"ask\"}}"), c.0)
+            assert took < 300
+            // What there was of the reply is saved.
+            Curtain.open { mut s => { for x in s.sessions { if x.messages.len() == 2 { sid = x.info.id.clone() } } } }
+            assert !sid.is_empty()
+            assert saved(sid)[1].error == "Step interrupted"
+        }
+    }
+}
+
+test "why a save failed stands before the long path" {
+    let r = unsaved(std.sys.IoError { kind: .Denied, path: "/Users/somebody/.local/share/ocb/sessions/ses_0123456789abcdef.jsonl" })
+    assert r.message.starts_with("Could not save: permission denied (/Users/somebody/")
+}
+
+test "a call that waits for a session does not hold up the others" {
+    assert is_slow("post", ["experimental", "session", "ses_1", "wait"]) && is_slow("get", ["vcs", "diff"]) && is_slow("post", ["session", "ses_1", "revert", "stage"]) && is_slow("get", ["session"])
+    assert !is_slow("post", ["session", "ses_1", "prompt"]) && !is_slow("get", ["session", "ses_1"]) && !is_slow("get", ["model"]) && !is_slow("get", [])
+    let first = Stage { replies: [[say("one"), .Hang]] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "hi")
+            let _ = p.sees("session.text.delta")
+            let _ = p.calls.send(Call { number: 7_000, method: "POST", path: "/api/experimental/session/$sid/wait", body: "" })
+            assert p.ask("GET", "/api/session/$sid", "").1.contains("\"busy\":")
+            let _ = p.post("/api/session/$sid/interrupt", "")
+            let waited: u16 = 0
+            while waited == 0 && p.read() is .Some(said) { if said.0 == 7_000 { waited = said.1 } }
+            assert waited == 204 && p.ask("GET", "/api/session/$sid", "").1.contains("\"idle\":")
+            // Nothing to wait for, and paths that nobody has built.
+            assert p.post("/api/experimental/session/$sid/wait", "").0 == 204
+            for path in ["location", "stats", "shell/a/b", "session/$sid/dance"] { assert p.ask("GET", "/api/$path", "").0 == 404 }
+        }
+    }
+}
+
+test "thinking levels and prices of models reach the screen" {
+    let m = ModelInfo {
+        id: "m1", provider: "acme", name: "One", context: 9, output: 5, input_limit: 7, released: 1_700_000_000_000,
+        variants: [Variant { id: "low" }, Variant { id: "high" }], prices: [Price { input: 3_000_000, output: 15_000_000, read: 300_000, write: 3_750_000 }, Price { above: 200_000, input: 6_000_000, output: 22_500_000 }],
+    }
+    let json = model_info_json(m)
+    assert json.contains("\"cost\":[{\"input\":3,\"output\":15,\"cache\":{\"read\":0.3,\"write\":3.75}},{\"tier\":{\"type\":\"context\",\"size\":200000},\"input\":6,\"output\":22.5,")
+    let a = screen(.Models, "{\"data\":[$json,${model_info_json(ModelInfo { id: "m2", provider: "acme", name: "Two", prices: [Price {}] })},${model_info_json(ModelInfo { id: "m3", provider: "acme", name: "Three" })}]}")
+    assert a.models[0].variants == ["low", "high"] && a.models[0].price == .Some((3_000_000, 15_000_000)) && !a.models[0].free && a.models[0].released == 1_700_000_000_000 && a.models[0].limit == 9
+    assert a.models[1].free && a.models[2].price.is_none() && !a.models[2].free
+}
+
+test "a session keeps the thinking level it was given, and another model loses it" {
+    let first = Stage {}
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let made = p.post("/api/session", "{\"model\":{\"providerID\":\"acme\",\"id\":\"m1\",\"variant\":\"high\"}}").1
+            assert made.contains("\"variant\":\"high\"") && made.contains("\"cost\":0,")
+            let sid = under(std.json.Value.parse(made) ?? std.json.Value.Null, "data", "id")
+            assert p.post("/api/session/$sid/model", "{\"model\":{\"providerID\":\"acme\",\"id\":\"m2\"}}").0 == 204
+            assert p.sees("session.model.selected").encode().contains("\"previous\":{")
+            assert !p.ask("GET", "/api/session/$sid", "").1.contains("variant")
+        }
+    }
+}

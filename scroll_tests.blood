@@ -1,0 +1,208 @@
+namespace ocb
+
+/// The letters of rows `from` on, without spaces, up to `most` bytes or the end of the chat.
+priv fn letters(mut a: App, from: u64, most: u64) -> str {
+    let out = ""
+    let i = from
+    while i < a.rows.len() && out.len() < most {
+        a.bring(i, i + 1)
+        out.push(row_at(a.rows, i).text.replace(" ", ""))
+        i += 1
+    }
+    out[0..out.floor_char_boundary(std.num.min(most, out.len()))].clone()
+}
+
+/// Lays the chat out as a frame does, and gives the first row on the screen.
+priv fn frame(mut a: App, width: u64, room: u64) -> u64 {
+    let total = a.lay_out(width)
+    a.top_row(total, room)
+}
+
+/// A turn of every kind of thing that is drawn row by row.
+priv fn add_turn(mut c: Chat, n: u64, mut random: std.Tape) {
+    let long = std.text.repeat("asked $n words ", random.pick(40) + 1)
+    c.messages.push(Message { id: "u$n", role: .User, text: "$long\n\n  $long" })
+    if random.pick(4) == 0 { c.messages.push(Message { id: "n$n", role: .Note, parts: [Part { kind: .Tool, key: "0", tool: "shell", subject: "ls $n", output: std.text.repeat("out $n and more of it\n", random.pick(20)) }] }) }
+    let m = Message { id: "a$n", role: .Assistant, agent: "build", model: "m", completed: 1, error: if random.pick(5) == 0 { "It broke $n because of a rather long reason" } else { "" } }
+    for k in 0..random.pick(4) + 1 {
+        let part = match random.pick(4) {
+            0 => Part { kind: .Thought, key: "t$k", text: "Thinking $k" },
+            1 => Part { kind: .Tool, key: "e$k", tool: "edit", patches: [Patch { file: "f$n$k.ts", patch: "@@ -1,3 +7,3 @@\n let same = $n\n-let old = \"${std.text.repeat("gone $k ", random.pick(30))}\"\n+let new = $k", added: 1, removed: 1 }] },
+            _ => Part { kind: .Text, key: "$k", text: "Text $n.$k\n\n${TRICKY[random.pick(TRICKY.len())]}\n\n```ts\nlet a$k = \"${std.text.repeat("code $n ", random.pick(30))}\"\n```\n\n| a$n | b |\n|---|---|\n| ${std.text.repeat("cell ", random.pick(20))} | $k |\n\nEnd $n.$k" },
+        }
+        m.parts.push(move part)
+    }
+    c.messages.push(move m)
+}
+
+test "what is read stays on the screen at every size, while the chat grows at both ends" (seed: u64, mut random: std.Tape) {
+    let a = App.new("/w", "")
+    a.chat.sid = "s"
+    a.chat.running = true
+    a.chat.older = "more"
+    a.options.verbosity = if random.pick(2) == 0 { "low" } else { "medium" }
+    a.options.thinking = if random.pick(2) == 0 { "hide" } else { "show" }
+    let turns = random.pick(6) + 2
+    for n in 0..turns { add_turn(mut a.chat, 100 + n, mut random) }
+    a.chat.messages.push(Message { id: "now", role: .Assistant, agent: "build", parts: [Part { kind: .Text, key: "0", text: "It begins", status: .Running }] })
+    for n in 0..random.pick(60) { a.chat.messages[a.chat.messages.len() - 1].parts[0].text.push(" word$n${if n % 7 == 0 { "\n\n- item " } else { "" }}") }
+    if random.pick(3) == 0 { a.chat.messages.push(Message { id: "q", role: .User, text: "Waiting\nfor its turn", queued: true }) }
+    let (width, room) = (random.pick(100) + 12, random.pick(40) + 1)
+    let _ = frame(mut a, width, room)
+    assert a.up == 0
+    a.up = random.pick(a.rows.len()) + 1
+    let from = frame(mut a, width, room)
+    if a.up == 0 { return }
+    let (at, down) = (a.rows.hold.at, a.rows.hold.down)
+    assert at == from + down
+    let row = row_at(a.rows, at)
+    let want = letters(mut a, at, 9)
+    let earlier: u64 = 100
+    for _ in 0..random.pick(6) + 1 {
+        // Anything can happen between two frames, and more than one thing.
+        for _ in 0..random.pick(3) {
+            match random.pick(4) {
+                0 => {
+                    let now = a.chat.find("now") ?? 0
+                    a.chat.messages[now].parts[0].text.push(" and then\n\nmore of ${std.text.repeat("it ", random.pick(50))}")
+                    a.chat.grown += 1
+                },
+                1 => {
+                    let past = Past { count: PAGE_SIZE, next: "more" }
+                    earlier -= 1
+                    let c = Chat {}
+                    add_turn(mut c, earlier, mut random)
+                    past.messages = std.mem.take(mut c.messages)
+                    past.messages.reverse()
+                    a.chat.load_older(mut past)
+                },
+                2 => { let _ = a.lay_out(random.pick(30) + 1) },
+                _ => {
+                    a.chat.messages.push(Message { id: "q${a.chat.messages.len()}", role: .User, text: "One more", queued: true })
+                    a.chat.rev += 1
+                },
+            }
+        }
+        let (w, r) = (random.pick(120) + 12, random.pick(50) + 1)
+        let top = frame(mut a, w, r)
+        let now = a.rows.hold.at
+        // A screen can be so low that it only had room for the blank rows before it.
+        assert now >= top && (now < top + r || (down >= room && r >= room))
+        let note = a.chat.messages[a.held_message() ?? 0].role == .Note
+        // How long a rule is, and how much of an output is shown, changes with the width.
+        assert note || want.contains("─") || want.contains("│") || letters(mut a, now, 400).contains(want)
+    }
+    // Back at the first size everything is where it was, unless the end of the chat is too close.
+    let back = frame(mut a, width, room)
+    assert row_at(a.rows, a.rows.hold.at) == row
+    assert a.rows.hold.at == back + down || a.up == 0
+}
+
+/// A screen without its spaces and line ends, which differ from size to size.
+priv fn packed(s: str) -> str { s.replace("┃", "").replace("\n", "").replace(" ", "") }
+
+/// The first letters of the conversation on a screen, below the title.
+priv fn first_letters(s: str) -> str {
+    let text = packed(std.text.join(s.split("\n").slice(2, 6), ""))
+    text[0..text.floor_char_boundary(std.num.min(12, text.len()))].clone()
+}
+
+test "a new size keeps the first line on the screen, wherever it is" {
+    let a = opened()
+    a.options.verbosity = "medium"
+    a.options.sidebar = "hide"
+    a.chat.messages.clear()
+    let words = std.text.join(["word$i" for i in 1000u64..1300], " ")
+    let code = std.text.join(["    let value$i = \"${std.text.repeat("a long line of code ", i % 9)}\"" for i in 1000u64..1040], "\n")
+    let table = std.text.join(["| cell$i | x$i |" for i in 1000u64..1040], "\n")
+    let patch = "@@ -1,1 +1,40 @@\n${std.text.join(["+changed$i ${std.text.repeat("some more ", i % 12)}" for i in 1000u64..1040], "\n")}"
+    for n in 0..4 {
+        a.chat.messages.push(Message { id: "u$n", role: .User, text: "Go on" })
+        let part = match n {
+            0 => Part { kind: .Text, key: "0", text: words.clone() },
+            1 => Part { kind: .Text, key: "0", text: "```rs\n$code\n```" },
+            2 => Part { kind: .Text, key: "0", text: "| a | b |\n|---|---|\n$table" },
+            _ => Part { kind: .Tool, key: "0", tool: "edit", patches: [Patch { file: "a.rs", patch: patch.clone(), added: 40, removed: 0 }] },
+        }
+        a.chat.messages.push(Message { id: "a$n", role: .Assistant, model: "glm", completed: 1, parts: [move part] })
+    }
+    a.chat.rev += 1
+    let _ = screen(mut a, 100, 30)
+    for _ in 0..18 {
+        let _ = press(mut a, terminal.KEY_PAGE_UP)
+        let before = screen(mut a, 100, 30)
+        let want = first_letters(before)
+        for (cols, rows) in [(60u16, 30u16), (140, 30), (100, 14), (30, 50), (50, 20)] {
+            assert packed(screen(mut a, cols, rows)).contains(want)
+        }
+        // There and back again is where it started.
+        assert screen(mut a, 100, 30) == before
+    }
+    // The newest row stays in sight at every size.
+    for _ in 0..40 { let _ = press(mut a, terminal.KEY_PAGE_DOWN) }
+    for cols in [60u16, 140, 30] { assert screen(mut a, cols, 30).contains("changed1039") && !screen(mut a, cols, 30).contains("↓") }
+}
+
+test "a late page of earlier messages goes only where it was asked for" {
+    let a = ready()
+    a.open_session("ses_1")
+    let _ = a.on(listed(.History, page(200, 200, "abc"), "ses_1"))
+    let _ = screen(mut a, 80, 30)
+    a.scroll(5000, true)
+    let _ = screen(mut a, 80, 30)
+    a.scroll(3, true)
+    // The session is left and opened again before the page comes.
+    a.open_session("ses_2")
+    a.open_session("ses_1")
+    let _ = a.on(listed(.Older, page(50, 150, "def"), "ses_1 abc"))
+    assert a.chat.messages.is_empty()
+    let _ = a.on(listed(.History, page(300, 200, "xyz"), "ses_1"))
+    let _ = a.on(listed(.Older, page(50, 150, "def"), "ses_1 abc"))
+    assert a.chat.messages.len() == 200 && a.chat.older == "xyz"
+}
+
+test "a page of earlier messages that failed can be asked for again" {
+    let a = ready()
+    a.open_session("ses_1")
+    let _ = a.on(listed(.History, page(200, 200, "abc"), "ses_1"))
+    let _ = screen(mut a, 80, 30)
+    a.scroll(5000, true)
+    let _ = screen(mut a, 80, 30)
+    a.scroll(3, true)
+    let _ = a.on(.Reply { tag: .Older, status: 500, about: "ses_1 abc", body: r#"{"message":"disk on fire"}"# })
+    let before = screen(mut a, 80, 30)
+    assert before.contains("disk on fire") && before.contains("Number 200.")
+    a.outbox.clear()
+    a.scroll(3, true)
+    assert sent(a, .Older) == "/api/session/ses_1/message?limit=200&cursor=abc"
+    assert !screen(mut a, 80, 30).contains("disk on fire")
+}
+
+test "no row is passed unseen in a low window" {
+    let a = opened()
+    a.chat.messages = [Message { id: "u1", role: .User, text: std.text.join(["line$i" for i in 1000u64..1040], "\n") }]
+    a.chat.rev += 1
+    a.chat.touched = 0
+    for rows in [10u16, 11, 12, 16] {
+        let up = screen(mut a, 60, rows)
+        for _ in 0..60 { let _ = press(mut a, terminal.KEY_PAGE_UP); up.push(screen(mut a, 60, rows)) }
+        let down = screen(mut a, 60, rows)
+        for _ in 0..60 { let _ = press(mut a, terminal.KEY_PAGE_DOWN); down.push(screen(mut a, 60, rows)) }
+        for i in 1000u64..1040 { assert up.contains("line$i") && down.contains("line$i") }
+        assert a.up == 0
+    }
+}
+
+test "paging where there is no conversation does nothing" {
+    let a = ready()
+    let _ = screen(mut a, 80, 30)
+    for key in [terminal.KEY_PAGE_UP, terminal.KEY_PAGE_UP, terminal.KEY_PAGE_DOWN, terminal.KEY_PAGE_UP] { let _ = press(mut a, key) }
+    assert a.up == 0
+    // The next session starts at its end.
+    a.open_session("ses_1")
+    let _ = press(mut a, terminal.KEY_PAGE_UP)
+    let _ = a.on(listed(.History, page(200, 200, "abc"), "ses_1"))
+    assert screen(mut a, 80, 30).contains("Number 399.")
+    let _ = press(mut a, terminal.KEY_PAGE_UP)
+    assert a.up > 0
+}

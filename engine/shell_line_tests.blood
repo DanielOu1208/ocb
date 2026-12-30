@@ -1,0 +1,30 @@
+namespace engine
+
+/// Lines as OpenCode's own reader takes them apart, from its tests and from the recording. `odd` are those that it, or
+/// only this program, does not take apart.
+test "lines are taken apart as in OpenCode" {
+    provide { std.sys.Host } {
+        let v = std.json.Value.parse(std.sys.Fs.read_text("testdata/shell.json")?)?
+        assert v.len() > 400
+        for i in 0..v.len() {
+            let x = v.at(i)?
+            let l = read_line(ocb.text_at(x, "line"))
+            if x.get_view("odd").is_some() { assert !l.odd.is_empty(); continue }
+            assert l.odd.is_empty() && l.folders == ocb.texts_at(x, "folders")
+            let parts = x.get("commands")?
+            assert parts.len() == l.parts.len()
+            for k in 0..parts.len() { assert parts.at(k)?.encode() == "[${ocb.quote(l.parts[k].text)},${ocb.quote(l.parts[k].save)}]" }
+        }
+    }
+}
+
+test "a reader that is given anything ends" {
+    let bits = ["$$(", "`", "\"", "'", "\\", "(", ")", "{", "}", "[[", "]]", "$${", "$$((", "<<E", "\n", ";", "&", "|", "if ", "then ", "fi ", "case ", "esac", " ", "a", "\u{e9}", "=", "<(", "#", "for ", "do ", "done"]
+    let seed: u64 = 7
+    for _ in 0..4_000 {
+        let line = ""
+        for _ in 0..12 { seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648; line.push(bits[(seed >> 16) % 32]) }
+        let _ = read_line(line)
+    }
+    assert !read_line(std.text.repeat("$$(", 5_000)).odd.is_empty() && !read_line(std.text.repeat("$${a:-", 5_000)).odd.is_empty() && !read_line(std.text.repeat("(", 5_000)).odd.is_empty()
+}

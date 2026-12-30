@@ -1,0 +1,142 @@
+namespace ocb
+
+/// What an editor says when something is selected.
+priv fn selected(file: str, text: str, from: (u64, u64), to: (u64, u64)) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"selection_changed\",\"params\":{\"text\":${quote(text)},\"filePath\":${quote(file)},\"selection\":{\"start\":{\"line\":${from.0},\"character\":${from.1}},\"end\":{\"line\":${to.0},\"character\":${to.1}}}}}"
+}
+
+/// The body of the last prompt that was sent.
+priv fn last_body(a: App) -> std.json.Value { let i = a.outbox.len(); while i > 0 { i -= 1; if a.outbox[i].path.ends_with("/prompt") { return std.json.Value.parse(a.outbox[i].body) ?? std.json.Value.Null } }; .Null }
+
+priv fn mark(text: str, line: u64, col: u64, to_line: u64, to_col: u64) -> FileMark { FileMark { text: text.clone(), line, col, to_line, to_col } }
+
+/// What stands under the prompt, and whether it goes along with the next one.
+priv fn beside_of(a: App) -> (str, bool) { let .Some(n) = a.beside_note() else { return ("", false) }; (n.text.clone(), n.ink == .Accent) }
+
+priv fn App.typed_text(mut a: App, text: str) { let at = a.input.caret(); let _ = a.input.replace_range(at, at, text) }
+
+priv fn read_zed(base: str, dir: str) -> Option<Beside> needs { std.sys.Fs, std.sys.Process } { Beside.read(std.json.Value.parse(zed_open(base, dir, "/usr/bin/sqlite3")) ?? std.json.Value.Null) }
+
+test "the open file has OpenCode's words, for the model and under the prompt" {
+    let none = Beside { file: "/p/src/index.ts", marks: [mark("", 4, 2, 4, 2)] }
+    assert none.words() == "<system-update>Note: The user opened the file \"/p/src/index.ts\". This may or may not be relevant to the current task.</system-update>\n"
+    assert none.label(40) == "src/index.ts"
+    let one = Beside { file: "/p/a.ts", marks: [mark("x = 1", 4, 0, 4, 5)] }
+    assert one.words() == "<system-update>Note: The user selected #4 from \"/p/a.ts\". ```x = 1```\n\n This may or may not be relevant to the current task.</system-update>\n"
+    assert one.label(40) == "a.ts#4"
+    let two = Beside { file: "/p/a.ts", marks: [mark("", 1, 1, 1, 1), mark("a", 4, 0, 6, 5), mark("b", 9, 0, 9, 1)] }
+    assert two.words() == "<system-update>Note: The user selected Selection 1: #4-6 from \"/p/a.ts\". ```a```\n\n\nNote: The user selected Selection 2: #9 from \"/p/a.ts\". ```b```\n\n This may or may not be relevant to the current task.</system-update>\n"
+    assert two.label(40) == "a.ts#4-6 +2" && two.label(8).contains("…")
+}
+
+test "what is open goes along once, and again when something else is" {
+    let a = ready()
+    a.own = .Some(Own.new())
+    a.beside_told(0, selected("/p/a.ts", "x", (1, 0), (2, 0)))
+    assert beside_of(a) == ("a.ts#1-2", true)
+    // Another connection has nothing to say, and neither has nonsense.
+    a.beside_told(7, selected("/p/b.ts", "", (1, 0), (1, 0)))
+    a.beside_told(0, "{\"method\":\"selection_changed\",\"params\":{\"filePath\":\"/p/b.ts\"}}")
+    a.beside_told(0, "nonsense")
+    a.chat.sid = "ses_1"
+    a.typed_text("hello")
+    assert !a.submit(true) && a.told_last() == "Editor context cannot be queued" && a.input.text() == "hello"
+    let _ = a.submit()
+    assert text_at(last_body(a), "before").contains("selected #1-2 from \"/p/a.ts\"") && text_at(last_body(a), "text") == "hello"
+    assert a.beside_note().is_some() && !beside_of(a).1
+    a.outbox.clear()
+    a.typed_text("more")
+    let _ = a.submit()
+    assert text_at(last_body(a), "text") == "more" && last_body(a).get_view("before").is_none()
+    a.beside_told(0, selected("/p/b.ts", "", (1, 0), (1, 0)))
+    assert beside_of(a).1
+    // A command takes nothing along, and leaves it for the next prompt.
+    a.commands.push(Item { key: "init", label: "/init" })
+    a.typed_text("/init now")
+    let _ = a.submit()
+    assert beside_of(a).1
+    // What the person takes away stays away until something else is open.
+    a.drop_beside()
+    a.beside_told(0, selected("/p/b.ts", "", (1, 0), (1, 0)))
+    assert a.beside_note().is_none() && a.beside_words().is_empty() && !a.compose_ready("prompt.editor_context.clear")
+    a.beside_told(0, selected("/p/b.ts", "", (3, 0), (3, 0)))
+    assert a.beside_note().is_some() && a.compose_ready("prompt.editor_context.clear")
+    a.options.editor = false
+    assert a.beside_note().is_none() && a.beside_words().is_empty()
+}
+
+test "OpenCode's server hears of the open file before the prompt" {
+    let a = ready()
+    a.own = .None
+    a.chat.sid = "ses_1"
+    a.beside_told(0, selected("/p/a.ts", "", (1, 0), (1, 0)))
+    a.typed_text("hello")
+    let _ = a.submit()
+    let paths = [r.path.clone() for r in a.outbox if r.method == .Post]
+    assert paths == ["/api/session/ses_1/synthetic", "/api/session/ses_1/prompt"] && last_body(a).get_view("before").is_none()
+}
+
+test "a file that is sent over from the editor becomes part of the prompt" {
+    let a = ready()
+    a.typed_text("look at ")
+    a.beside_told(0, "{\"method\":\"at_mentioned\",\"params\":{\"filePath\":${quote("${a.cwd}/src/a b.ts")},\"lineStart\":3,\"lineEnd\":9}}")
+    assert a.input.text() == "look at @src/a b.ts#3-9 "
+    assert a.mentions.chips.list[0].what == .File { uri: "file://${encoded("${a.cwd}/src/a b.ts")}?start=3&end=9", name: "src/a b.ts#3-9" }
+    a.beside_told(0, "{\"method\":\"at_mentioned\",\"params\":{\"filePath\":\"/else/c.ts\",\"lineStart\":1,\"lineEnd\":1}}")
+    assert a.input.text().ends_with("@/else/c.ts#1 ")
+}
+
+test "of the editors that are there, the one with the nearest folder counts" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ocb-beside")?
+        defer std.test.TempDir.close_quiet(move t)
+        let home = t.path()
+        assert find_beside(home, "/p/a").is_none()
+        std.sys.Fs.make_dir_all("$home/.claude/ide")?
+        let pid = std.sys.Process.pid()
+        for (port, text) in [
+            ("4001", "{\"workspaceFolders\":[\"/p\"],\"authToken\":\"one\",\"pid\":$pid}"), ("4002", "{\"workspaceFolders\":[\"/x\",\"/p/a\"],\"authToken\":\"two\",\"transport\":\"ws\"}"),
+            ("4003", "{\"workspaceFolders\":[\"/p/a\"],\"transport\":\"sse\"}"), ("4004", "{\"workspaceFolders\":[\"/p/a/b\",\"/p/ab\"]}"), ("4005", "{\"workspaceFolders\":[\"/p/a/b\"],\"pid\":99999999}"),
+            ("70000", "{\"workspaceFolders\":[\"/p/a\"]}"), ("name", "{\"workspaceFolders\":[\"/p/a\"]}"), ("4006", "broken"),
+        ] { std.sys.write_text("$home/.claude/ide/$port.lock", text)? }
+        assert find_beside(home, "/p/a") == .Some((4002, "two")) && find_beside(home, "/p") == .Some((4001, "one"))
+        assert find_beside(home, "/p/a/b/c") == .Some((4004, "")) && find_beside(home, "/q").is_none()
+    }
+}
+
+test "what is open in Zed is read from its database" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ocb-zed")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (dir, base) = (t.path(), "${t.path()}/db.sqlite")
+        std.sys.write_text("$dir/a.txt", "één\ntwo\nthree\n")?
+        let cmd = std.sys.command("/usr/bin/sqlite3")
+        cmd.args = [base.clone(), "create table items(item_id, workspace_id, pane_id, kind, active); create table panes(pane_id, workspace_id, active); create table workspaces(workspace_id, paths, timestamp); create table editors(item_id, workspace_id, buffer_path, contents); create table editor_selections(editor_id, workspace_id, start, end); insert into workspaces values (1, '$dir', '2026-01-01'), (2, '/elsewhere', '2026-02-01'); insert into panes values (5, 1, 1), (6, 2, 1); insert into items values (7, 1, 5, 'Editor', 1), (8, 2, 6, 'Editor', 1); insert into editors values (7, 1, '$dir/a.txt', null), (8, 2, '/elsewhere/b', 'x'); insert into editor_selections values (7, 1, 13, 6), (7, 1, 0, 0);"]
+        assert std.sys.Process.run(cmd)?.status == .Code { code: 0 }
+        let b = read_zed(base, "$dir/sub") ?? Beside { file: "", marks: [] }
+        assert b.file == "$dir/a.txt" && b.marks == [FileMark { text: "", line: 1, col: 1, to_line: 1, to_col: 1 }, FileMark { text: "two\nthr", line: 2, col: 1, to_line: 3, to_col: 4 }]
+        assert b.label(20).starts_with("a.txt#2-3")
+        assert zed_open(base, "/nowhere", "/usr/bin/sqlite3") == "{\"type\":\"empty\"}" && zed_open("$dir/none", dir, "/usr/bin/sqlite3") == "{\"type\":\"unavailable\"}"
+    }
+}
+
+test "a new session begins without what went along before, but for the one made for that prompt" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ocb-stays")?
+        defer std.test.TempDir.close_quiet(move t)
+        let a = ready()
+        a.home = t.path().clone()
+        a.compose.beside.asked = true
+        let dir = a.work_dir()
+        a.tend_beside(dir)
+        a.beside_told(0, selected("/p/a.ts", "", (1, 0), (1, 0)))
+        a.typed_text("hello")
+        let _ = a.submit()
+        a.chat.sid = "ses_new"
+        a.tend_beside(dir)
+        assert a.beside_note().is_some() && !beside_of(a).1
+        a.chat.sid = "ses_other"
+        a.tend_beside(dir)
+        assert a.beside_note().is_none()
+    }
+}

@@ -1,0 +1,98 @@
+namespace ocb
+
+// The loop that draws the screen and hands on keys. It is `tui.run` from the library but for one thing: after a
+// frame was drawn, and before it goes to the terminal, `after` can change its cells. That is how the conversation is
+// written, what is selected is marked and links get their address, which the library's boxes and texts know nothing of.
+// And when only a reply has grown, `grown` changes the cells of the last frame, and nothing else is drawn.
+
+/// The longest wait before a frame that did not come to rest is drawn again.
+priv const AGAIN_NS: u64 = 16_000_000
+/// How many messages are taken in before the next frame.
+priv const MOST_AT_ONCE: u64 = 256
+
+/// Lays the screen out until nothing changes any more, and draws it into the cells.
+priv fn paint<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
+    mut rt: tui.Runtime<Msg>, mut state: S, now: u64, draw: |mut S, mut tui.View<Msg>| -> (), after: |mut S, mut terminal.Grid| -> (),
+) {
+    rt.paint_with_canvas(now, { mut v => draw(mut state, mut v) }, { _, _, mut _ => {} })
+    after(mut state, mut rt.grid)
+    let _ = rt.commit()
+}
+
+/// Lays the screen out once, without drawing it, for keys and clicks that came together with others.
+priv fn place<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(mut rt: tui.Runtime<Msg>, mut state: S, now: u64, draw: |mut S, mut tui.View<Msg>| -> ()) {
+    rt.view.reset(rt.cols, rt.rows, now, rt.focus.current, rt.focus.hovered, rt.theme)
+    rt.view.width_method = rt.caps.width_method
+    rt.view.set_hover_state(rt.hover_chain, rt.mouse_col, rt.mouse_row)
+    draw(mut state, mut rt.view)
+    rt.view.finish_build()
+    rt.laid.width_method = rt.caps.width_method
+    tui.engine.layout(rt.view.decl, rt.cols, rt.rows, mut rt.laid)
+    tui.engine.sync_collapsed_focus(mut rt.view.decl, rt.laid)
+    rt.focus.sync_with_layout(rt.view.decl, rt.laid)
+    rt.layout_dirty = false
+}
+
+/// Runs the screen until `on` or `on_event` ends it, or the terminal is gone. 0 when it ended well.
+fn run_screen<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
+    mut rt: tui.Runtime<Msg>, mut state: S, config: tui.RunConfig, wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>,
+    draw: |mut S, mut tui.View<Msg>| -> (), after: |mut S, mut terminal.Grid| -> (), grown: |mut S, mut terminal.Grid| -> bool, clock: |mut S, u64| -> (tui.Action, u64),
+    on: |mut S, move Msg| -> tui.Action, on_event: |mut S, terminal.Event, [u8]| -> tui.Action,
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let h = tui.open_host(config)
+    if !h.is_tty() { return terminal.Host.close(move h) }
+    let size = h.size()
+    if size.ws_col > 0 && size.ws_row > 0 {
+        rt.resize(size.ws_col, size.ws_row)
+        rt.note_host_size(size)
+    }
+    let scratch: [u8; 4096] = [0; 4096]
+    let events = Vec.with_capacity<terminal.Event>(64)
+    let status: i32 = 0
+    let quit = false
+    while !quit && h.is_tty() {
+        let taken: u64 = 0
+        while taken < MOST_AT_ONCE {
+            let .Ok(m) = inbox.try_recv() else { break }
+            taken += 1
+            match on(mut state, move m) { .Quit => { quit = true; break }, .Redraw => rt.mark_dirty(), .None => {} }
+        }
+        if quit { break }
+        let (turned, due) = clock(mut state, std.perf.now_ns())
+        match turned { .Quit => break, .Redraw => rt.mark_dirty(), .None => {} }
+        if rt.modes.want != 0 && !h.apply(mut rt.modes) { status = 1; break }
+        let again: u64 = 0
+        if rt.is_dirty() {
+            paint(mut rt, mut state, h.now(), draw, after)
+            if !rt.flush(mut h) { status = 1; break }
+            if rt.is_dirty() { again = h.now() + AGAIN_NS }
+        } else if grown(mut state, mut rt.grid) {
+            let _ = rt.commit()
+            if !rt.flush(mut h) { status = 1; break }
+        }
+        // The two clocks need not have the same zero.
+        if due != 0 { let at = h.now() + due - std.num.min(due, std.perf.now_ns()); again = if again == 0 { at } else { std.num.min(again, at) } }
+        let until = rt.keys.wait_deadline(again)
+        rt.compact_rx()
+        let ready = rt.poll_host(mut h, wake, if taken == MOST_AT_ONCE { 1 } else { until }, mut scratch)
+        if ready < 0 { status = 1; break }
+        let now = h.now()
+        let late = rt.keys.deadline != 0 && now >= rt.keys.deadline
+        if (ready & terminal.WAIT_INPUT) == 0 && rt.rx.is_empty() && !late { continue }
+        events.clear()
+        rt.step_host_bytes(b"", false, now, mut events)
+        h.sync_input_deadline(rt.keys.deadline)
+        for ev in events {
+            // What a click meets is where the last event left it.
+            if rt.layout_dirty { place(mut rt, mut state, now, draw) }
+            let at = rt.route_event(ev)
+            let next = if at is .Some(i) { if rt.msg_at(i) is .Some(m) { on(mut state, move m) } else { tui.Action.None } } else { on_event(mut state, ev, rt.rx.view_of()) }
+            match next { .Quit => { quit = true; break }, .Redraw => rt.mark_dirty(), .None => { if at.is_none() && is_plain_ctrl_c(ev) { quit = true; break } } }
+        }
+    }
+    let ended = terminal.Host.close(move h)
+    if ended != 0 { ended } else { status }
+}
+
+/// Whether it is the Ctrl+C that nobody wanted, which ends the program.
+priv fn is_plain_ctrl_c(ev: terminal.Event) -> bool { if ev is .Key { code, mods, kind, .. } { kind != terminal.KEY_RELEASE && is_key(code, mods, "ctrl+c") } else { false } }

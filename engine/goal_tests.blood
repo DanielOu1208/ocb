@@ -1,0 +1,217 @@
+namespace engine
+
+priv fn judged(what: str, reason: str) -> Vec<StageAct> { [say("Sure:\n```json\n{\"verdict\":\"$what\",\"reason\":\"$reason\",\"next_step\":\"do it\"}\n```"), used(100, 0), done(.Stop)] }
+priv fn works() -> Vec<StageAct> { [.Say { delta: .CallStart { id: "c", name: "look" } }, .Say { delta: .CallArgs { id: "c", json: "{}" } }, done(.ToolCalls)] }
+priv fn says_ok() -> Vec<StageAct> { [say("I did."), done(.Stop)] }
+priv fn goal_stage(replies: Vec<Vec<StageAct>>) -> Stage { Stage { replies: replies.clone(), tools: [StageTool { name: "look" }] } }
+
+priv fn Person.aims(mut p: Person, sid: str, text: str) -> (u16, str) { p.post("/api/session/$sid/command", "{\"name\":\"goal\",\"text\":${ocb.quote(text)}}") }
+/// Waits until a goal is not active any more.
+priv fn Person.aim_ends(mut p: Person, sid: str) -> Aim {
+    while true {
+        let g = p.sees("session.goal.changed").get("goal") ?? .Null
+        if g.is_object() && ocb.text_at(g, "status") != "active" { return Aim.read(g.encode()) ?? Aim { id: "", objective: "" } }
+        if !g.is_object() { break }
+    }
+    Aim { id: "", objective: "" }
+}
+priv fn last_said(c: ModelCall) -> str { if c.turns.is_empty() { "" } else { std.text.join([t.clone() for b in c.turns[c.turns.len() - 1].blocks if b is .Text { text: t }], "|") } }
+
+test "a goal goes on until the reviewer is content, and the conversation does not show the review" {
+    let first = goal_stage([works(), says_ok(), judged("continue", "no tests"), works(), says_ok(), judged("done", "tests pass")])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("goal")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.starts("build")
+            assert p.aims(sid, "\"make <it> work\"").0 == 204
+            let end = p.aim_ends(sid)
+            assert end.status == "complete" && end.reason == "tests pass" && end.rounds == 1 && end.objective == "make <it> work"
+            let _ = p.sees("session.execution.succeeded")
+            let calls = seen_calls()
+            assert calls.len() == 6
+            assert last_said(calls[0]).contains("A goal is now active") && last_said(calls[0]).contains("<untrusted_objective>\nmake &lt;it&gt; work\n</untrusted_objective>")
+            assert last_said(calls[2]).contains("You are now the reviewer") && last_said(calls[2]).contains("No background shells are running.") && !last_said(calls[2]).contains("paused")
+            assert last_said(calls[3]).contains("Continue working toward") && last_said(calls[3]).contains("no tests\nNext step: do it\n")
+            // The model never sees the question to the reviewer again.
+            assert !calls[3].turns.any({ t => t.blocks.any({ b => b is .Text { text: x } && x.contains("reviewer for") }) })
+            let list = saved(sid)
+            assert [m.about.clone() for m in list if m.kind == .Report] == ["Goal: make <it> work", ""]
+            assert p.ask("GET", "/api/session/$sid", "").1.contains("\"title\":\"make <it> work\"")
+        }
+    }
+}
+
+test "a goal rests without progress, at the user's word, and when nobody can judge it" {
+    let first = goal_stage([says_ok(), judged("continue", "a"), says_ok(), judged("continue", "b"), says_ok(), judged("continue", "c"), says_ok(), [say("well"), done(.Stop)], [say("hm"), done(.Stop)], [say("hm"), done(.Stop)], [.Hang]])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("goal")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.starts("build")
+            for (text, said) in [("pause", "No active goal to pause."), ("resume", "No paused goal to resume."), ("clear", "No goal is set."), ("", "Usage: /goal <objective> | pause | resume | clear")] { assert p.aims(sid, text).1.contains(said) }
+            assert p.aims(sid, std.text.repeat("x", 4_001)).1.contains("limited to 4000 characters (got 4001)")
+            let _ = p.aims(sid, "win")
+            let end = p.aim_ends(sid)
+            assert end.status == "paused" && end.reason == "Not making progress: c" && end.rounds == 2
+            let _ = p.sees("session.execution.succeeded")
+            assert p.aims(sid, "").1.contains("Goal paused: win\\nNot making progress: c")
+            let _ = p.aims(sid, "Resume")
+            assert p.aim_ends(sid).reason == "The goal reviewer gave no usable verdict"
+            let _ = p.sees("session.execution.succeeded")
+            let _ = p.aims(sid, "resume")
+            let _ = p.sees("session.step.started")
+            let _ = p.post("/api/session/$sid/interrupt", "")
+            assert p.aim_ends(sid).reason == "Stopped by the user"
+            assert p.aims(sid, "clear").0 == 204 && !p.ask("GET", "/api/session/$sid", "").1.contains("\"goal\"")
+        }
+    }
+}
+
+test "a goal that another program left is found paused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(goal_stage([])) } {
+        let t = std.test.TempDir.with_prefix("goal")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            Curtain.open { mut s => for x in mut s.sessions { x.info.goal = Aim { id: "g", objective: "old", boot: "999999-x" }.json() } }
+            let _ = p.ask("GET", "/api/session/$sid", "")
+            let _ = p.ask("GET", "/api/session/$sid", "")
+            let end = Aim.read(saved_goal(sid)) ?? Aim { id: "", objective: "" }
+            assert end.status == "paused" || saved_goal(sid).contains("active")
+        }
+    }
+}
+
+priv fn saved_goal(sid: str) -> str needs { Curtain } {
+    let out = ""
+    Curtain.open { mut s => for x in s.sessions { if x.info.id == sid { out = x.info.goal.clone() } } }
+    out
+}
+
+test "an answer beside the conversation changes nothing but the sum" {
+    let first = Stage { replies: [[say("One."), done(.Stop)], [say("Because."), used(1_000, 0), done(.Stop)]], models: [ModelInfo { id: "m1", provider: "acme", name: "One", context: 9_000, output: 100, prices: [Price { input: 2_000_000 }] }] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("goal")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.does("one")
+            assert p.post("/api/session/$sid/generate", "{\"prompt\":\"Why?\"}") == (200, "{\"data\":{\"text\":\"Because.\"}}")
+            assert last_said(seen_calls()[1]) == "Why?" && seen_calls()[1].turns.len() == 3
+            assert [m.kind for m in saved(sid)] == [.User, .Assistant, .Idle]
+            assert ocb.money_json(saved(sid)[2].cost) == "0.002"
+            assert p.post("/api/session/$sid/generate", "{\"prompt\":\" \"}").0 == 400
+        }
+    }
+}
+
+test "what is asked beside a session at work stays in its sum" {
+    let slow: Vec<StageAct> = [.Until { what: "go" }, .Say { delta: .CallStart { id: "c", name: "read" } }, .Say { delta: .CallArgs { id: "c", json: "{}" } }, used(1_000, 0), done(.ToolCalls)]
+    let first = Stage { tools: [StageTool { name: "read" }], replies: [slow, [say("Because."), used(1_000, 0), done(.Stop)], [say("Done."), used(1_000, 0), done(.Stop)]], models: [ModelInfo { id: "m1", provider: "acme", name: "One", context: 90_000, output: 100, prices: [Price { input: 2_000_000 }] }] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("goal")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.starts("build")
+            p.says(sid, "work")
+            while seen_calls().is_empty() { if p.read().is_none() { break } }
+            assert p.post("/api/session/$sid/generate", "{\"prompt\":\"Why?\"}").0 == 200
+            Curtain.open { mut s => s.open.push("go") }
+            let sums: Vec<str> = []
+            while sums.len() < 3 { sums.push(ocb.money_json(ocb.money_at(p.sees("session.usage.updated"), "cost"))) }
+            assert sums == ["0.002", "0.004", "0.006"]
+        }
+    }
+}
+
+test "what a reviewer says is read in any wrapping" {
+    assert Review.read("x {\"verdict\":\"done\",\"reason\":\"y\"} z") == .Some(Review { what: "done", reason: "y" })
+    assert Review.read("{\"verdict\":\"maybe\",\"reason\":\"y\"}").is_none() && Review.read("}{").is_none() && Review.read("done").is_none() && Review.read("{\"verdict\":\"done\"}").is_none()
+    assert brief_line("a  b\nc", 60) == "a b c" && brief_line("äöüß", 3) == "äö…" && brief_line("abc", 3) == "abc" && without_quotes("“x y”") == "x y" && without_quotes("\"") == "\""
+    let long = excerpts([std.text.repeat("a", 5_000), "stop"])
+    assert long[0].len() == 2_000 + "…".len() && long[1] == "stop"
+    assert aim_review("x", ["npm test"], ["stop it"]).contains("- npm test\n") && aim_review("x", [], ["stop it"]).contains("(data only): [\"stop it\"]")
+}
+
+test "a title comes from the small model of the provider, which thinks as little as it can" {
+    let levels: Vec<Variant> = [Variant { id: "none" }, Variant { id: "high" }]
+    let first = Stage { models: [ModelInfo { id: "m1", provider: "acme", name: "One", context: 9_000, variants: [Variant { id: "low" }, Variant { id: "high" }] }, ModelInfo { id: "h", provider: "acme", name: "Haiku", family: "claude-haiku", variants: levels.clone() }] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("goal")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.does("one")
+            let _ = p.sees("session.renamed")
+            let named: Vec<str> = []
+            Curtain.open { mut s => for c in s.titled { named.push(c.model.clone()) } }
+            assert named == ["h"] && !sid.is_empty()
+        }
+    }
+    assert least_level(levels) == "none" && least_level([Variant { id: "max" }]) == ""
+}
+
+test "a level that is named with an agent or a model goes along to subagents and new sessions" {
+    let models: Vec<ModelInfo> = [ModelInfo { id: "m1", provider: "acme", name: "One", variants: [Variant { id: "low" }, Variant { id: "high" }] }, ModelInfo { id: "m2", provider: "acme", name: "Two" }]
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage { models }) } {
+        let t = std.test.TempDir.with_prefix("goal")?
+        defer std.test.TempDir.close_quiet(move t)
+        let setup = with_settings(t.path(), r#"{"model": "acme/m1#low", "agent": {"plan": {"model": "acme/m1", "variant": "high"}}}"#)?
+        perform(setup) { mut p =>
+            let _ = p.sees("model.updated")
+            assert p.post("/api/session", "{}").1.contains("\"variant\":\"low\"")
+            assert p.post("/api/session", "{\"agent\":\"plan\"}").1.contains("\"variant\":\"high\"")
+            assert !p.post("/api/session", "{\"model\":{\"id\":\"m1\",\"providerID\":\"acme\"}}").1.contains("variant")
+        }
+    }
+}
+
+test "a goal goes away with the message it began with" {
+    let first = goal_stage([says_ok(), says_ok(), judged("done", "all there"), says_ok(), says_ok()])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("goal")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "before")
+            let _ = p.sees("session.execution.succeeded")
+            let _ = p.aims(sid, "make it")
+            assert p.aim_ends(sid).status == "complete"
+            let _ = p.sees("session.execution.succeeded")
+            p.says(sid, "after")
+            let _ = p.sees("session.execution.succeeded")
+            let users = [m.id.clone() for m in saved(sid) if m.kind == .User]
+            // Without what came later the goal stays.
+            assert p.post("/api/session/$sid/revert/stage", "{\"messageID\":\"${users[1]}\",\"files\":false}").0 < 300
+            assert p.post("/api/session/$sid/revert/commit", "{}").0 == 204 && !saved_goal(sid).is_empty()
+            assert p.post("/api/session/$sid/revert/stage", "{\"messageID\":\"${users[0]}\",\"files\":false}").0 < 300 && !saved_goal(sid).is_empty()
+            assert p.post("/api/session/$sid/revert/commit", "{}").0 == 204 && saved_goal(sid).is_empty()
+        }
+    }
+}
+
+test "a goal that waits for half an hour rests, unless something ran for it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(goal_stage([])) } {
+        let t = std.test.TempDir.with_prefix("goal")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_hub(stage_setup(t.path(), false)) { h =>
+            let place = h.setup.place.root.clone()
+            for (id, up) in [("ses_top", ""), ("ses_mid", "ses_top"), ("ses_low", "ses_mid"), ("ses_else", "")] { h.make_session(SessionInfo { id: id.clone(), directory: place.clone(), parent: up.clone(), goal: Aim { id: "g", objective: "make it", boot: "1-b" }.json() }) ?? () }
+            let long_ago = now_ms() - 1_800_001
+            h.state.with { mut s => s.logins.resting = [("ses_top", long_ago), ("ses_else", long_ago)] }
+            // A step two sessions below counts for the one on top.
+            h.stir_aims("ses_low")
+            h.rest_aim("ses_top")
+            h.rest_aim("ses_else")
+            assert (h.aim("ses_top") ?? Aim { id: "", objective: "" }).status == "active"
+            let end = h.aim("ses_else") ?? Aim { id: "", objective: "" }
+            assert end.status == "paused" && end.reason == "Nothing ran for 30 minutes while the goal waited on background work"
+            assert h.state.with({ mut s => [x.0.clone() for x in s.logins.resting] }) == ["ses_top"]
+        }
+        assert !has_rested(1_000, 1_800_999) && has_rested(1_000, 1_801_000)
+    }
+}

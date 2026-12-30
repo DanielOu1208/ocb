@@ -1,0 +1,395 @@
+namespace ocb
+
+// The words after `ocb` on the command line: which command, its flags and what follows. Names, texts and
+// errors are OpenCode's. `cli.blood` does what they ask for.
+
+/// What a flag takes.
+@derive(Eq, Show)
+pub enum Takes {
+    Nothing
+    Text
+    /// One of these words, which go between blanks.
+    One { of: str }
+    /// A whole number from 1 on, or from `least` to `most`.
+    Count
+    Whole { least: u64, most: u64 }
+    /// `name=value`, as often as wanted.
+    Pair
+    /// A text or none: `--worktree` or `--worktree=name`.
+    Maybe
+}
+
+@derive(Eq, Show)
+pub struct Flag {
+    pub name: str
+    pub short: str = ""
+    pub takes: Takes = .Nothing
+    pub about: str
+    /// Whether it may come more than once.
+    pub many: bool = false
+}
+
+/// Something that is not a flag.
+@derive(Eq, Show)
+pub struct Operand { pub name: str, pub about: str, pub needed: bool = false, pub many: bool = false }
+
+/// A command by its whole name, such as `session list`. The program itself has none.
+@derive(Eq, Show)
+pub struct Verb { pub name: str, pub about: str, pub flags: Vec<Flag> = [], pub operands: Vec<Operand> = [] }
+
+/// No limit for a number.
+priv const ANY: u64 = 9_007_199_254_740_991
+priv const LEVELS: str = "all trace debug info warn warning error fatal none"
+
+/// The flags that every command has.
+priv fn global_flags() -> Vec<Flag> {
+    [
+        Flag { name: "help", short: "h", about: "Show help information" },
+        Flag { name: "version", short: "v", about: "Show version information" },
+        Flag { name: "completions", takes: .One { of: "bash zsh fish sh" }, about: "Print shell completion script" },
+        Flag { name: "log-level", takes: .One { of: LEVELS }, about: "Sets the minimum log level" },
+        Flag { name: "print-logs", about: "Print logs to stderr" },
+        Flag { name: "standalone", about: "Has no effect: ocb always runs by itself" },
+    ]
+}
+
+priv fn auto_flag() -> Flag { Flag { name: "auto", about: "Auto-approve permissions that are not explicitly denied" } }
+
+/// Every command. Those with others below them come before these.
+pub fn verbs() -> Vec<Verb> {
+    let (target, credential) = (Operand { name: "target", about: "Integration ID or name" }, Operand { name: "credential", about: "Credential ID or label" })
+    [
+        Verb {
+            name: "", about: "OpenCode, written in Blood",
+            flags: [
+                auto_flag(), Flag { name: "continue", short: "c", about: "Continue the last session" },
+                Flag { name: "session", short: "s", takes: .Text, about: "Session ID to continue, or to create if it does not exist" },
+                Flag { name: "prompt", short: "p", takes: .Text, about: "Prompt to use" },
+                Flag { name: "opencode", about: "Use the OpenCode server on this computer, with its logins and sessions" },
+                Flag { name: "server", takes: .Text, about: "Connect to an OpenCode server at a URL. OPENCODE_PASSWORD is its password" },
+            ],
+            operands: [Operand { name: "directory", about: "Directory to start ocb in" }],
+        },
+        Verb { name: "debug", about: "Debugging and troubleshooting tools" },
+        Verb { name: "debug config", about: "Show the settings files that are read, and what is wrong with them" },
+        Verb { name: "debug agents", about: "List all agents" },
+        Verb { name: "debug paths", about: "Show the folders that ocb uses" },
+        Verb { name: "auth", about: "manage integrations and credentials" },
+        Verb { name: "auth list", about: "list integrations and credentials", flags: [Flag { name: "format", takes: .One { of: "default json" }, about: "Output format" }] },
+        Verb {
+            name: "auth login", about: "connect an integration", flags: [Flag { name: "method", takes: .Text, about: "Authentication method ID" }],
+            operands: [Operand { name: "target", about: "Integration ID or name" }],
+        },
+        Verb { name: "auth logout", about: "log out of a saved account", operands: [target.clone(), credential.clone()] },
+        Verb { name: "auth switch", about: "switch the active account for an integration", operands: [target, credential] },
+        Verb { name: "auth export", about: "print stored credentials, including secrets, as JSON", operands: [Operand { name: "target", about: "Integration ID or name (exports every integration when omitted)" }] },
+        Verb { name: "auth import", about: "import credentials exported by auth export", operands: [Operand { name: "file", about: "JSON file to import (reads stdin when omitted)" }] },
+        Verb { name: "mcp", about: "Manage MCP (Model Context Protocol) servers" },
+        Verb { name: "mcp list", about: "List configured MCP servers and their status" },
+        Verb {
+            name: "mcp add", about: "Add an MCP server to your configuration",
+            flags: [
+                Flag { name: "url", takes: .Text, about: "URL for a remote MCP server" }, Flag { name: "header", takes: .Pair, about: "HTTP header for a remote server, as name=value", many: true },
+                Flag { name: "env", takes: .Pair, about: "Environment variable for a local server, as name=value", many: true }, Flag { name: "global", about: "Write to the global config instead of the project config" },
+            ],
+            operands: [Operand { name: "name", about: "Name of the MCP server", needed: true }, Operand { name: "command", about: "Command and arguments for a local server, passed after --", many: true }],
+        },
+        Verb { name: "mcp auth", about: "Authenticate with an OAuth-capable remote MCP server", operands: [Operand { name: "name", about: "Name of the MCP server" }] },
+        Verb { name: "mcp logout", about: "Remove stored OAuth credentials for an MCP server", operands: [Operand { name: "name", about: "Name of the MCP server", needed: true }] },
+        Verb { name: "plugin", about: "Manage plugins" },
+        Verb { name: "plugin list", about: "List plugins", flags: [Flag { name: "builtin", about: "Include built-in server plugins, of which ocb has none" }] },
+        Verb { name: "plugin add", about: "Install a plugin and add it to the global configuration", operands: [Operand { name: "package", about: "npm registry or Git package specifier", needed: true }] },
+        Verb { name: "plugin check", about: "Check package plugins for updates", operands: [Operand { name: "target", about: "Configured package target" }] },
+        Verb { name: "plugin update", about: "Update package plugins", operands: [Operand { name: "target", about: "Configured package target; omit to update all outdated plugins" }] },
+        Verb { name: "plugin remove", about: "Remove a plugin from global configuration", operands: [Operand { name: "package", about: "configured package specifier", needed: true }] },
+        Verb { name: "models", about: "List all available models" },
+        Verb {
+            name: "stats", about: "Show shareable usage statistics",
+            flags: [
+                Flag { name: "days", takes: .Whole { least: 0, most: ANY }, about: "Show the last N days; 0 means today" }, Flag { name: "year", takes: .Whole { least: 1970, most: 9999 }, about: "Show a calendar year" },
+                Flag { name: "all", about: "Show lifetime statistics" }, Flag { name: "project", takes: .Text, about: "Filter by project ID, or use \".\" for the current project" },
+                Flag { name: "models", about: "Show model usage" }, Flag { name: "tools", about: "Show tool reliability" }, Flag { name: "cost", about: "Show cost and token details" },
+                Flag { name: "full", about: "Show every detailed section" }, Flag { name: "limit", takes: .Whole { least: 1, most: ANY }, about: "Number of rows in detailed sections" }, Flag { name: "json", about: "Output statistics as JSON" },
+            ],
+        },
+        Verb { name: "reload", about: "Reload configuration" },
+        Verb {
+            name: "run", about: "Run ocb with a message",
+            flags: [
+                Flag { name: "continue", short: "c", about: "Continue the last session" }, Flag { name: "session", short: "s", takes: .Text, about: "Session ID to continue, or to create if it does not exist" },
+                Flag { name: "fork", about: "Fork the session before continuing" }, Flag { name: "worktree", short: "w", takes: .Maybe, about: "Start a new session in a new git worktree, optionally with this name" },
+                Flag { name: "model", short: "m", takes: .Text, about: "Model to use in the format provider/model#variant" }, Flag { name: "agent", takes: .Text, about: "Agent to use" },
+                Flag { name: "format", takes: .One { of: "default json" }, about: "Output format" }, Flag { name: "file", short: "f", takes: .Text, about: "File to attach to the message", many: true },
+                Flag { name: "title", takes: .Text, about: "Session title" }, Flag { name: "archived", about: "Create the session archived so it stays out of session lists (useful for scripted or CI runs)" },
+                Flag { name: "thinking", about: "Show thinking blocks" }, auto_flag(),
+            ],
+            operands: [Operand { name: "message", about: "Message to send", many: true }],
+        },
+        Verb { name: "session", about: "Manage sessions" },
+        Verb {
+            name: "session list", about: "List top-level sessions in the current project, newest first",
+            flags: [Flag { name: "max-count", short: "n", takes: .Count, about: "Limit to N most recent sessions (default: 100)" }, Flag { name: "format", takes: .One { of: "table json" }, about: "Output format" }],
+        },
+        Verb { name: "session delete", about: "Delete a session and its child sessions", operands: [Operand { name: "sessionID", about: "Session ID to delete", needed: true }] },
+        Verb {
+            name: "session export", about: "Export session data as JSON", flags: [Flag { name: "sanitize", about: "Redact sensitive transcript and file data" }],
+            operands: [Operand { name: "session", about: "Session ID to export" }],
+        },
+        Verb {
+            name: "session import", about: "Import session data from a JSON file or URL", flags: [Flag { name: "directory", takes: .Text, about: "Directory in which to import the session" }],
+            operands: [Operand { name: "file", about: "JSON file or URL to import", needed: true }],
+        },
+    ]
+}
+
+/// Commands of OpenCode's that do nothing here, each with the reason.
+priv const NOT_HERE: [(str, str); 11] = [
+    ("upgrade", "ocb is not released anywhere to update from"), ("update", "ocb is not released anywhere to update from"), ("uninstall", "ocb is one file: delete it, and ~/.local/share/ocb with its sessions and keys"),
+    ("acp", "the Agent Client Protocol is not a part of ocb"), ("api", "ocb has no server to ask"), ("serve", "ocb has no server"), ("service", "ocb has no server in the background"),
+    ("mini", "ocb has one interface: start it without a command"), ("machine", "remote machines are not a part of ocb"), ("pair", "ocb has no server to connect to"),
+    ("debug heap-dump", "ocb has no heap to dump"),
+]
+
+/// What was given on the command line.
+@derive(Eq, Show)
+pub struct Given {
+    /// The command, such as `session list`, or nothing.
+    pub verb: str = ""
+    pub flags: Vec<(str, str)> = []
+    pub operands: Vec<str> = []
+    /// What is wrong, in words for the person.
+    pub faults: Vec<str> = []
+}
+
+pub fn Given.has(g: Given, name: str) -> bool { g.flags.any({ f => f.0 == name && f.1 != "false" }) }
+/// The value of a flag, or nothing.
+pub fn Given.get(g: Given, name: str) -> str { for f in g.flags { if f.0 == name { return f.1.clone() } }; "" }
+pub fn Given.all(g: Given, name: str) -> Vec<str> { [f.1.clone() for f in g.flags if f.0 == name] }
+pub fn Given.operand(g: Given, i: u64) -> str { if i < g.operands.len() { g.operands[i].clone() } else { "" } }
+
+/// What the command line asks for.
+@derive(Eq, Show)
+pub enum Args {
+    /// The screen.
+    Open { given: Given }
+    /// A command without the screen.
+    Do { given: Given }
+    /// Something to print, and nothing else.
+    Say { text: str }
+    /// The help of a command, and what was wrong.
+    Wrong { help: str, why: Vec<str> }
+}
+
+priv fn verb_named(all: Vec<Verb>, name: str) -> Option<Verb> { for v in all { if v.name == name { return .Some(v.clone()) } }; .None }
+
+/// Whether other commands stand below this one.
+priv fn is_group(all: Vec<Verb>, name: str) -> bool { all.any({ v => v.name.starts_with("$name ") && !name.is_empty() }) }
+
+/// Words that switch something on or off.
+priv fn is_switch(word: str) -> bool { word is "true" | "yes" | "on" | "1" | "y" | "false" | "no" | "off" | "0" | "n" }
+
+/// Whether this is a flag, and not a text such as `-` or `-5`.
+priv fn is_flag(word: str) -> bool { word.starts_with("-") && word.len() > 1 && !std.text.is_ascii_digit(word.byte(1)) && word.byte(1) != '.' && !word.starts_with("--=") }
+
+/// A flag as it is written, and the value that stands in the same word.
+priv struct Written { flag: str, long: bool, value: Option<str> }
+
+/// Takes flags apart: `-cs` is `-c -s`, and the value after a `=` is the last one's.
+priv fn written(word: str) -> Vec<Written> {
+    let at = word.find("=") ?? word.len()
+    let value: Option<str> = if at < word.len() { .Some(word[at + 1..].clone()) } else { .None }
+    if word.starts_with("--") { return [Written { flag: word[2..at].clone(), long: true, value }] }
+    let out: Vec<Written> = []
+    for i in 1..at { out.push(Written { flag: word[word.floor_char_boundary(i)..word.floor_char_boundary(i + 1)].clone(), long: false, value: if i + 1 == at { value.clone() } else { .None } }) }
+    out
+}
+
+priv fn wrong_value(name: str, value: str, wants: str) -> str { "Invalid value for flag --$name: ${quote(value)}. Expected: $wants" }
+
+/// The value of a flag when it can be one, or what is wrong with it.
+priv fn check_value(f: Flag, value: str) -> str {
+    match f.takes {
+        .One { of } => if " $of ".contains(" $value ") && !value.contains(" ") { "" } else { wrong_value(f.name, value, std.text.join([quote(w) for w in of.split(" ")], " | ")) },
+        .Count => {
+            let n: Option<u64> = (try std.num.parse_u64(value)).ok()
+            if n is .Some(x) { if x > 0 { "" } else { wrong_value(f.name, value, "Schema validation failed: Expected a value greater than or equal to 1") } } else { wrong_value(f.name, value, "an integer") }
+        },
+        .Whole { least, most } => {
+            let n: Option<i64> = (try std.num.parse_i64(value)).ok()
+            let .Some(x) = n else { return wrong_value(f.name, value, "an integer") }
+            if x >= least.to_i64() && x.to_u64() <= most { "" } else { wrong_value(f.name, value, "Schema validation failed: Expected a value ${if most == ANY { "greater than or equal to $least" } else { "between $least and $most" }}") }
+        },
+        .Pair => if (value.find("=") ?? 0) > 0 { "" } else { wrong_value(f.name, value, "Invalid key=value format. Expected format: key=value, got: $value") },
+        .Nothing => if is_switch(value) { "" } else { wrong_value(f.name, value, "\"true\" | \"false\"") },
+        _ => "",
+    }
+}
+
+/// What a flag wants, when it has nothing.
+priv fn wanted(f: Flag) -> str { match f.takes { .One { of } => of.replace(" ", " | "), .Count | .Whole { .. } => "integer", .Pair => "key=value", _ => "string" } }
+
+/// Reads the command line.
+pub fn read_given(args: Vec<str>) -> Given {
+    let all = verbs()
+    let g = Given {}
+    let verb = all[0].clone()
+    let globals = global_flags()
+    let i: u64 = 0
+    // Until something else comes, a word can be the name of a command.
+    let naming = true
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if word == "--" { g.operands.append_cloned(args.slice(i, args.len())); break }
+        if !is_flag(word) {
+            let name = if g.verb.is_empty() { word.clone() } else { "${g.verb} $word" }
+            if naming && verb_named(all, name) is .Some(v) {
+                // The flags of a command do not go on to those below it.
+                for f in g.flags { if !globals.any({ x => x.name == f.0 }) { g.faults.push("Unrecognized flag: --${f.0} in command ocb $name") } }
+                g.flags.retain { f => globals.any({ x => x.name == f.0 }) }
+                g.verb = name
+                verb = v.clone()
+                continue
+            }
+            if naming && is_group(all, g.verb) { g.faults.push("Unknown subcommand \"$word\" for \"ocb ${g.verb}\"") }
+            naming = false
+            g.operands.push(word)
+            continue
+        }
+        for w in written(word) {
+            let known = [f.clone() for f in verb.flags]
+            known.append_cloned(globals)
+            let off = w.long && w.flag.starts_with("no-")
+            let found: Option<Flag> = .None
+            for f in known { if (w.long && f.name == w.flag) || (!w.long && f.short == w.flag) || (off && f.takes == .Nothing && f.name == w.flag[3..].clone()) { found = .Some(f.clone()); break } }
+            let .Some(f) = found else {
+                g.faults.push("Unrecognized flag: ${if w.long { "--" } else { "-" }}${w.flag} in command ocb${if g.verb.is_empty() { "" } else { " ${g.verb}" }}")
+                continue
+            }
+            let value = "${w.value ?? ""}"
+            if w.value.is_none() {
+                if off { value = "false" }
+                else if f.takes == .Nothing { value = "true"; if i < args.len() && is_switch(args[i]) { value = args[i].clone(); i += 1 } }
+                else if f.takes != .Maybe {
+                    if i >= args.len() || is_flag(args[i]) { g.faults.push("Missing value for flag --${f.name}. Expected: ${wanted(f)}"); continue }
+                    value = args[i].clone()
+                    i += 1
+                }
+            }
+            if f.takes != .Maybe { let why = check_value(f, value); if !why.is_empty() { g.faults.push(why); continue } }
+            if !f.many && g.flags.any({ x => x.0 == f.name }) { g.faults.push(wrong_value(f.name, "2 occurrences", "at most 1 value")); continue }
+            if f.takes == .Nothing { value = std.text.show(value is "true" | "yes" | "on" | "1" | "y") }
+            g.flags.push((f.name.clone(), value))
+        }
+    }
+    if g.faults.is_empty() && !g.has("help") && !g.has("version") { g.check_operands(verb) }
+    g
+}
+
+/// Whether there are as many words as the command takes.
+priv fn Given.check_operands(mut g: Given, v: Verb) {
+    let least = v.operands.len() - std.num.min(v.operands.len(), [o.name.clone() for o in v.operands if !o.needed].len())
+    if g.operands.len() < least { g.faults.push("Missing required argument: ${v.operands[g.operands.len()].name}"); return }
+    if v.operands.any({ o => o.many }) || g.operands.len() <= v.operands.len() { return }
+    let more = [quote(o) for o in g.operands.slice(v.operands.len(), g.operands.len())]
+    g.faults.push("Unexpected positional argument${if more.len() == 1 { "" } else { "s" }}: ${std.text.join(more, ", ")}")
+}
+
+/// Reads the command line and says what is to be done. `is_dir` tells whether a word names a folder.
+pub fn read_args(args: Vec<str>, is_dir: (str) -> bool) -> Args {
+    if !args.is_empty() { for (name, why) in NOT_HERE { if (args[0] == name && !is_dir(name)) || (args.len() > 1 && "${args[0]} ${args[1]}" == name) { return .Wrong { help: "", why: ["\"$name\" is not supported: $why"] } } } }
+    for a in args { if a == "--" { break }; for name in ["--server", "--wizard"] { if (a == name || a.starts_with("$name=")) && (name != "--server" || !read_given(args).verb.is_empty()) { return .Wrong { help: "", why: ["$name is not supported: ${if name == "--server" { "only the screen can use a server elsewhere, with ocb --server URL" } else { "ocb --help lists the commands" }}"] } } } }
+    let g = read_given(args)
+    let help = help_of(g.verb)
+    if g.has("help") { return .Say { text: help } }
+    if g.has("version") { return .Say { text: "ocb v$VERSION\n" } }
+    if !g.faults.is_empty() { return .Wrong { help, why: g.faults.clone() } }
+    if !g.get("completions").is_empty() { return .Say { text: completions(g.get("completions")) } }
+    if !g.get("server").is_empty() { for other in ["standalone", "opencode"] { if g.has(other) { return .Wrong { help: "", why: ["--server and --$other cannot be combined"] } } } }
+    if g.verb.is_empty() {
+        let dir = g.operand(0)
+        if !dir.is_empty() && !is_dir(dir) { return .Wrong { help, why: ["No directory or command named ${quote(dir)}"] } }
+        return .Open { given: g }
+    }
+    // A command that only has others below it says which.
+    if is_group(verbs(), g.verb) { return .Say { text: help } }
+    .Do { given: g }
+}
+
+// --- Help ---
+
+/// Two columns, the second one behind the widest of the first, but no further than `most`.
+priv fn columns(rows: Vec<(str, str)>, most: u64) -> str {
+    let wide: u64 = 0
+    for r in rows { wide = std.num.max(wide, width_of(r.0) + 4) }
+    let at = std.num.min(wide, most)
+    std.text.join(["  ${r.0}${std.text.repeat(" ", std.num.max(at, width_of(r.0) + 1) - width_of(r.0))}${r.1}" for r in rows], "\n")
+}
+
+priv fn flag_row(f: Flag) -> (str, str) {
+    let names = "--${f.name}${if f.short.is_empty() { "" } else { ", -${f.short}" }}"
+    let value = match f.takes { .Nothing => "", .Text => " string", .One { of } => if f.name == "format" { " choice" } else { " <${of.replace(" ", "|")}>" }, .Count | .Whole { .. } => " integer", .Pair => " key=value", .Maybe => " [=name]" }
+    let more = if f.takes is .One { of } { " (choices: ${of.replace(" ", ", ")})" } else { "" }
+    ("$names$value", "${f.about}$more")
+}
+
+/// The help of a command, laid out like OpenCode's.
+pub fn help_of(name: str) -> str {
+    let all = verbs()
+    let v = verb_named(all, name) ?? all[0].clone()
+    let below = [x.clone() for x in all if !x.name.is_empty() && (if name.is_empty() { !x.name.contains(" ") } else { x.name.starts_with("$name ") })]
+    let usage = "ocb${if name.is_empty() { "" } else { " $name" }}${if below.is_empty() { "" } else { " <subcommand>" }} [flags]"
+    for o in v.operands { let shown = "<${o.name}${if o.many { "..." } else { "" }}>"; usage.push(if o.needed { " $shown" } else { " [$shown]" }) }
+    let out: Vec<str> = ["DESCRIPTION\n  ${v.about}", "USAGE\n  $usage"]
+    if !v.operands.is_empty() { out.push("ARGUMENTS\n${columns([("${o.name}${if o.many { "..." } else { "" }} string", "${o.about}${if o.needed { "" } else { " (optional)" }}") for o in v.operands], 25)}") }
+    if !v.flags.is_empty() { out.push("FLAGS\n${columns([flag_row(f) for f in v.flags], 1_000)}") }
+    out.push("GLOBAL FLAGS\n${columns([flag_row(f) for f in global_flags()], 1_000)}")
+    if !below.is_empty() { out.push("SUBCOMMANDS\n${columns([(if name.is_empty() { x.name.clone() } else { x.name[name.len() + 1..].clone() }, x.about.clone()) for x in below], 20)}") }
+    "${std.text.join(out, "\n\n")}\n"
+}
+
+/// What is wrong, as it is told below the help.
+pub fn faults_text(why: Vec<str>) -> str { "\n${if why.len() == 1 { "ERROR" } else { "ERRORS" }}\n${std.text.join(["  ${engine.harmless(w)}" for w in why], "\n")}\n" }
+
+// --- Completions ---
+
+/// The words that can follow a command, with what they do.
+priv fn words_after(all: Vec<Verb>, v: Verb) -> Vec<(str, str)> {
+    let out = [(if v.name.is_empty() { x.name.clone() } else { x.name[v.name.len() + 1..].clone() }, x.about.clone()) for x in all if !x.name.is_empty() && (if v.name.is_empty() { !x.name.contains(" ") } else { x.name.starts_with("${v.name} ") })]
+    for f in v.flags { out.push(("--${f.name}", f.about.clone())) }
+    for f in global_flags() { out.push(("--${f.name}", f.about.clone())) }
+    out
+}
+
+/// A script that has the shell complete commands and flags.
+pub fn completions(shell: str) -> str {
+    let all = verbs()
+    if shell == "fish" {
+        let out = "complete -c ocb -f\n"
+        for v in all { for (word, about) in words_after(all, v) {
+            let at = if v.name.is_empty() { "__fish_use_subcommand" } else { "string match -q -- \"ocb ${v.name} *\" (commandline -pc)" }
+            out.push("complete -c ocb -n '$at' ${if word.starts_with("--") { "-l ${word[2..]}" } else { "-a $word" }} -d '${about.replace("'", "")}'\n")
+        } }
+        return out
+    }
+    let cases = std.text.join(["    ${quote(v.name)}) words=${quote(std.text.join([w.0.clone() for w in words_after(all, v)], " "))};;" for v in all], "\n")
+    let names = std.text.join([v.name.clone() for v in all if !v.name.is_empty()], "|")
+    let script = COMPLETES.replace("CASES", cases).replace("NAMES", names)
+    if shell == "zsh" { "#compdef ocb\nautoload -U +X compinit && compinit\nautoload -U +X bashcompinit && bashcompinit\n$script" } else { script }
+}
+
+/// Goes through the words so far for as long as they name a command. Files complete where no word fits.
+priv const COMPLETES: str = r##"_ocb() {
+  local words="" at="" i=1 next
+  while [ "$i" -lt "$COMP_CWORD" ]; do
+    next="${at:+$at }${COMP_WORDS[$i]}"
+    case "|NAMES|" in *"|$next|"*) at="$next";; *) break;; esac
+    i=$((i + 1))
+  done
+  case "$at" in
+CASES
+  esac
+  COMPREPLY=($(compgen -W "$words" -- "${COMP_WORDS[$COMP_CWORD]}"))
+}
+complete -o default -F _ocb ocb
+"##

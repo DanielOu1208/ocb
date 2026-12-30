@@ -1,0 +1,738 @@
+namespace ocb
+
+// The conversation as it is read: the sidebar, toasts, selecting, keys, clicks and the diff viewer.
+
+priv fn click_mouse(mut a: App, kind: u8, col: u32, row: u32) -> tui.Action { a.on_input(.Mouse { kind, button: 0, col, row, mods: 0 }, b"") }
+
+priv fn click(mut a: App, col: u32, row: u32) {
+    let _ = click_mouse(mut a, terminal.MOUSE_PRESS, col, row)
+    let _ = click_mouse(mut a, terminal.MOUSE_RELEASE, col, row)
+}
+
+/// Selects from one place to another, as a hand does it.
+priv fn drag(mut a: App, col: u32, row: u32, to_col: u32, to_row: u32) {
+    let _ = click_mouse(mut a, terminal.MOUSE_PRESS, col, row)
+    let _ = click_mouse(mut a, terminal.MOUSE_DRAG, to_col, to_row)
+    let _ = click_mouse(mut a, terminal.MOUSE_RELEASE, to_col, to_row)
+}
+
+/// Where a text is on the screen, as column and row.
+priv fn seen_at(s: str, text: str) -> (u32, u32) {
+    let rows = s.split("\n")
+    for i in 0..rows.len() { let at = rows[i].find(text) ?? continue; return (width_of(rows[i][..at]).to_u32(), i.to_u32()) }
+    (999, 999)
+}
+
+priv fn a_part(kind: Kind, key: str, text: str) -> Part { Part { kind, key: key.clone(), text: text.clone() } }
+
+/// A chat with some of everything, and nothing beside it.
+priv fn reading() -> App {
+    let a = opened()
+    a.options.sidebar = "hide"
+    a.chat.messages = [
+        Message { id: "u1", role: .User, text: "Look at this", created: 1_000 },
+        Message { id: "a1", role: .Assistant, agent: "build", model: "glm", created: 1_000, completed: 3_000, first_token: 1_500, streamed: 2_500, written: 42, parts: [
+            Part { took: 59, ..a_part(.Thought, "0", "**Looking**\n\nFirst the file.") },
+            Part { kind: .Tool, key: "c1", tool: "read", subject: "a.txt" }, Part { kind: .Tool, key: "c2", tool: "grep", subject: "x", exit: .Some(2) },
+            Part { kind: .Tool, key: "c3", tool: "edit", subject: "a.txt", patches: [Patch { file: "a.txt", patch: "@@ -1,2 +1,2 @@\n-hello\n+goodbye\n world", added: 1, removed: 1 }] },
+            Part { kind: .Tool, key: "c4", tool: "shell", subject: "sh test.sh", output: std.text.join(["ok $i - test number $i" for i in 1u64..25], "\n") },
+            a_part(.Text, "1", "The first words of a long line that goes on in the next row of the screen, because no window is wide enough for all of it.\n\nThen `code` and [the docs](https://example.com/docs).\n\n- one\n  - two\n\n```ts\nif (a) {\n  go()\n}\n```\n\n| Name | Count |\n|---|--:|\n| cell | 12 |"),
+        ] },
+        Message { id: "u2", role: .User, text: "And then?", created: 5_000 },
+        Message { id: "a2", role: .Assistant, agent: "build", model: "glm", created: 5_000, completed: 6_000, parts: [a_part(.Text, "0", "Nothing more.")] },
+    ]
+    a.chat.rev += 1
+    a
+}
+
+test "work is summed up in one row, and opens where it stands" {
+    let a = reading()
+    let s = screen(mut a, 90, 60)
+    assert s.contains("     + 1 command, 1 edit, 1 thought, 1 read, 1 tool\n")
+    assert s.contains("     Build · GLM 5 · 2.0s · 42.0 tok/s\n")
+    let (x, y) = seen_at(s, "+ 1 command")
+    click(mut a, x, y)
+    let open = screen(mut a, 90, 60)
+    assert seen_at(open, "− 1 command") == (x, y)
+    for text in ["     + Thought: Looking · 59ms", "     → Explored: 1 read, 1 search", "  ┃  ← Edit a.txt", "  ┃    1 - hello", "  ┃    1 + goodbye", "  ┃    2   world", "  ┃  $ sh test.sh", "  ┃  (17 earlier lines)\n  ┃  ok 18 - test number 18"] { assert open.contains(text) }
+    // What is inside opens too, and a command shows all it printed.
+    let (_, thought) = seen_at(open, "+ Thought")
+    click(mut a, 8, thought)
+    assert screen(mut a, 90, 60).contains("     - Thought · 59ms\n\n     ┃ Looking\n     ┃\n     ┃ First the file.")
+    let (_, looked) = seen_at(screen(mut a, 90, 70), "→ Explored")
+    click(mut a, 8, looked)
+    assert screen(mut a, 90, 70).contains("     → Read a.txt\n     ✱ Grep \"x\" (2 matches)")
+    let (_, earlier) = seen_at(screen(mut a, 90, 60), "(17 earlier")
+    click(mut a, 8, earlier)
+    assert screen(mut a, 90, 140).contains("  ┃  ok 1 - test number 1\n")
+    click(mut a, x, y)
+    assert screen(mut a, 90, 60).contains("     + 1 command, 1 edit")
+}
+
+test "what a reader sees stays where it is when something above it opens" {
+    let a = reading()
+    for n in 0u64..40 { a.chat.messages.insert(0, Message { id: "o$n", role: .User, text: "earlier $n" }) ?? () }
+    a.chat.rev += 1
+    let _ = screen(mut a, 90, 30)
+    for _ in 0..40 { let _ = press(mut a, terminal.KEY_UP, terminal.MOD_CTRL); let _ = click_mouse(mut a, terminal.MOUSE_SCROLL_UP, 5, 5); if screen(mut a, 90, 30).contains("+ 1 command") { break } }
+    let before = seen_at(screen(mut a, 90, 30), "+ 1 command")
+    click(mut a, before.0, before.1)
+    assert seen_at(screen(mut a, 90, 30), "− 1 command") == before
+    assert a.rows.counted > 0
+}
+
+test "how much of the work is shown is a setting" {
+    let a = reading()
+    let _ = a.run_command("session.verbosity.cycle")
+    assert a.options.verbosity == "medium" && a.title_of("session.verbosity.cycle") == "Verbosity: Medium"
+    let s = screen(mut a, 90, 140)
+    assert !s.contains("1 command") && s.contains("+ Thought: Looking · 59ms") && s.contains("→ Explored: 1 read, 1 search") && s.contains("← Edit a.txt")
+    let _ = a.run_command("session.verbosity.cycle")
+    assert screen(mut a, 90, 140).contains("→ Read a.txt")
+    let _ = a.run_command("session.toggle.thinking")
+    assert screen(mut a, 90, 140).contains("     ┃ Thought: 59ms\n\n     ┃ Looking")
+    let _ = a.run_command("session.toggle.exploration_grouping")
+    let single = screen(mut a, 90, 140)
+    assert !single.contains("Explored") && single.contains("→ Read a.txt")
+    a.set_option("session.markdown", .Str { value: "source" })
+    assert screen(mut a, 90, 140).contains("[the docs](https://example.com/docs)") && screen(mut a, 90, 140).contains("```ts")
+    assert a.ready("session.sidebar.toggle") && !a.ready("session.compaction.toggle")
+}
+
+test "changes stand side by side when there is room, and are copied from one side" {
+    let a = reading()
+    a.options.verbosity = "medium"
+    let s = screen(mut a, 150, 60)
+    let (x, y) = seen_at(s, "1 - hello")
+    let row = s.split("\n")[y.to_u64()].clone()
+    assert row.contains("1 - hello") && row.contains("1 + goodbye")
+    drag(mut a, x + 4, y, x + 12, y + 1)
+    assert a.clips[0].0 == "hello\nworld"
+    a.clips.clear()
+    let right = seen_at(s, "1 + goodbye")
+    drag(mut a, right.0 + 4, y, right.0 + 20, y + 1)
+    assert a.clips[0].0 == "goodbye\nworld"
+    a.options.diff_view = "unified"
+    assert screen(mut a, 150, 60).contains("1 - hello\n") || !screen(mut a, 150, 60).split("\n")[y.to_u64()].contains("goodbye")
+}
+
+test "selecting copies the text itself, whatever the width" {
+    let a = reading()
+    for cols in [44u16, 60, 90, 200] {
+        a.select_nothing()
+        a.read.select.presses = 0
+        a.clips.clear()
+        let s = screen(mut a, cols, 100)
+        let (x, y) = seen_at(s, "The first")
+        let (_, end) = seen_at(s, "Then code")
+        // From the second word to the end of the paragraph below.
+        drag(mut a, x + 4, y, 199, end)
+        let text = a.clips[0].0.clone()
+        assert text.starts_with("first words of a long line that goes on in the next row of the screen, because no window is wide enough for all of it.\n\nThen code and")
+        assert a.clips[0].1 == "Copied to clipboard"
+    }
+    // Code keeps its indentation, a list its marks, and cells have a tab between them.
+    a.clips.clear()
+    let s = screen(mut a, 90, 70)
+    let (from, to) = (seen_at(s, "- one"), seen_at(s, "cell"))
+    drag(mut a, from.0, from.1, 89, to.1)
+    assert a.clips[0].0 == "- one\n  - two\n\nif (a) {\n  go()\n}\n\nName\tCount\ncell\t12"
+    // The bar of a prompt is not part of it.
+    a.clips.clear()
+    let (_, said) = seen_at(s, "Look at this")
+    drag(mut a, 0, said, 89, said)
+    assert a.clips.is_empty()
+    drag(mut a, 2, said, 87, said)
+    assert a.clips[0].0 == "Look at this"
+}
+
+test "a double click takes a word and a triple click a line" {
+    let a = reading()
+    let s = screen(mut a, 60, 70)
+    let (x, y) = seen_at(s, "words of")
+    click(mut a, x + 2, y)
+    assert a.clips.is_empty() && !a.is_selecting()
+    click(mut a, x + 2, y)
+    assert a.clips[0].0 == "words"
+    click(mut a, x + 2, y)
+    assert a.clips[1].0 == "The first words of a long line that goes on in the next row of the screen, because no window is wide enough for all of it."
+    // With the button held, whole words come along.
+    a.select_nothing()
+    a.clips.clear()
+    a.read.select.presses = 0
+    click(mut a, x + 2, y)
+    let _ = click_mouse(mut a, terminal.MOUSE_PRESS, x + 2, y)
+    let _ = click_mouse(mut a, terminal.MOUSE_DRAG, x + 7, y)
+    let _ = click_mouse(mut a, terminal.MOUSE_RELEASE, x + 7, y)
+    assert a.clips[0].0 == "words of"
+}
+
+test "a selection stays with its text, and ends with Escape" {
+    let a = reading()
+    let s = screen(mut a, 60, 40)
+    let (x, y) = seen_at(s, "Nothing more")
+    drag(mut a, x, y, x + 6, y)
+    assert a.is_selecting() && a.marked_text() == "Nothing"
+    for cols in [30u16, 200, 45] {
+        let _ = screen(mut a, cols, 25)
+        assert a.marked_text() == "Nothing"
+    }
+    // The chat goes on, and earlier messages come.
+    let _ = event(mut a, "session.inbox.enqueued", r#"{"sessionID":"ses_1","inboxID":"q1","item":{"type":"user","payload":{"text":"More"}}}"#)
+    a.chat.messages.insert(0, Message { id: "o", role: .User, text: "Earlier" }) ?? ()
+    a.chat.touched = 0
+    a.chat.rev += 1
+    let _ = screen(mut a, 60, 40)
+    assert a.marked_text() == "Nothing"
+    write(mut a, "x")
+    assert !a.is_selecting() && a.input.text() == "x"
+    drag(mut a, 6, 5, 20, 8)
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    // It was only for that, and did not clear the prompt.
+    assert !a.is_selecting() && a.input.text() == "x"
+}
+
+test "only Ctrl+C copies when the settings say so" {
+    let a = reading()
+    a.options.copy = "manual"
+    let (x, y) = seen_at(screen(mut a, 60, 40), "Nothing more")
+    drag(mut a, x, y, x + 6, y)
+    assert a.clips.is_empty()
+    let _ = press(mut a, 'c', terminal.MOD_CTRL)
+    assert a.clips[0].0 == "Nothing" && a.is_selecting()
+    a.options.copy = "primary"
+    a.clips.clear()
+    drag(mut a, x, y, x + 6, y)
+    assert a.clips.is_empty() && a.read.primary == "Nothing"
+}
+
+test "what is selected is marked in the cells, and boxes are read from them" {
+    let a = reading()
+    let t = tui.TestApp.new<Msg>(60, 40)
+    t.draw { mut v => draw(mut a, mut v) }
+    let (x, y) = seen_at(t.text(), "Nothing more")
+    drag(mut a, x, y, x + 6, y)
+    t.draw { mut v => draw(mut a, mut v) }
+    assert !a.touch_up(mut t.rt.grid)
+    assert [(terminal.cell(t.rt.grid, x.to_u64() + c - 1, y.to_u64()).a & MARKED) != 0 for c in [0u64, 1, 7, 8]] == [false, true, true, false]
+    // A link has its address in the cells.
+    let l = a.read.links[0]
+    assert l.url == "https://example.com/docs" && terminal.cell_link(terminal.cell(t.rt.grid, l.x, l.y).a) == 1 && t.rt.grid.links[0] == l.url
+    // The prompt, and the text of a box over the conversation.
+    write(mut a, "typed words")
+    t.draw { mut v => draw(mut a, mut v) }
+    let typed = seen_at(t.text(), "typed words")
+    drag(mut a, typed.0, typed.1, typed.0 + 5, typed.1)
+    t.draw { mut v => draw(mut a, mut v) }
+    assert !a.touch_up(mut t.rt.grid) && a.clips[a.clips.len() - 1].0 == "typed"
+    a.show_output("sh_1", "make everything")
+    t.draw { mut v => draw(mut a, mut v) }
+    let made = seen_at(t.text(), "make everything")
+    drag(mut a, made.0 - 1, made.1, 59, made.1)
+    t.draw { mut v => draw(mut a, mut v) }
+    assert a.touch_up(mut t.rt.grid) && a.clips[a.clips.len() - 1].0 == "make everything"
+}
+
+/// Numbers that look like chance, and are the same each time.
+priv fn pick(mut seed: u64, most: u64) -> u64 {
+    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    (seed >> 33) % most
+}
+
+test "any drag at any size gives text of the chat, and nothing else happens" {
+    let seed: u64 = 7
+    for round in 0u64..60 {
+        let a = reading()
+        a.options.verbosity = ["low", "medium", "high"][round % 3].clone()
+        a.options.copy = "manual"
+        a.options.thinking = if round % 2 == 0 { "show" } else { "hide" }
+        a.options.sidebar = if round % 5 == 0 { "auto" } else { "hide" }
+        for _ in 0..6 {
+            let (cols, rows) = (pick(mut seed, 280).to_u16() + 20, pick(mut seed, 60).to_u16() + 9)
+            let _ = screen(mut a, cols, rows)
+            let _ = click_mouse(mut a, terminal.MOUSE_PRESS, pick(mut seed, cols.to_u64()).to_u32(), pick(mut seed, rows.to_u64()).to_u32())
+            for _ in 0..pick(mut seed, 4) {
+                let _ = click_mouse(mut a, terminal.MOUSE_DRAG, pick(mut seed, cols.to_u64()).to_u32(), pick(mut seed, rows.to_u64()).to_u32())
+                if pick(mut seed, 3) == 0 { let _ = screen(mut a, pick(mut seed, 280).to_u16() + 20, pick(mut seed, 60).to_u16() + 9) }
+                if pick(mut seed, 3) == 0 { a.drag_on() }
+            }
+            let text = a.marked_text()
+            assert !text.contains("┃") && !text.contains("│") && !text.contains("─")
+            a.select_nothing()
+        }
+    }
+}
+
+test "the sidebar says what the session is about" {
+    let a = reading()
+    a.options.sidebar = "auto"
+    a.chat.title = "Change the greeting"
+    a.chat.context = 24_900
+    a.chat.prompted = 24_000
+    a.chat.cached = 18_000
+    a.chat.model = "glm"
+    a.chat.provider = "zai"
+    a.chat.cost = 180_000_000_000
+    a.choose.kids_of = a.chat.sid.clone()
+    a.choose.each_kid = [("ses_k", 20_000_000_000)]
+    a.compose.branch = "main"
+    a.servers.list = [ServerRow { name: "files", status: "connected" }, ServerRow { name: "a-server-with-a-name-that-is-too-long-for-it", status: "needs_auth" }]
+    a.chat.messages[1].parts.push(Part { kind: .Tool, key: "t", tool: "todowrite", todos: [Todo { text: "Read it", status: "completed" }, Todo { text: "Change it", status: "in_progress" }, Todo { text: "Test it", status: "pending" }] })
+    let s = screen(mut a, 160, 40)
+    for text in ["Change the greeting", "Context", "24,900 tokens", "2% used", "75% cached", "$0.20 spent", "$0.02 subagents", "MCP", "• files                     Connected", "Sign in", "▼ Todo", "[✓] Read it", "[•] Change it", "[ ] Test it", "~/demo:main"] { assert s.contains(text) || (text == "~/demo:main" && s.contains(":main")) }
+    // It is beside the conversation only from 121 columns on, and 42 wide.
+    assert a.space(121, 40).side == 42 && a.space(120, 40).side == 0 && !a.space(120, 40).over
+    // A click folds a long list, and another opens the box of a server.
+    let (x, y) = seen_at(s, "▼ Todo")
+    click(mut a, x, y)
+    assert screen(mut a, 160, 40).contains("▶ Todo (2 remaining)")
+    let web = seen_at(s, "• files")
+    click(mut a, web.0 + 3, web.1)
+    assert a.menu == .Mcp
+    a.close_menu()
+    // Hidden by hand it stays away, and in a narrow window it comes over the conversation.
+    assert a.title_of("session.sidebar.toggle") == "Hide sidebar"
+    let _ = a.run_command("session.sidebar.toggle")
+    assert !screen(mut a, 160, 40).contains("24,900 tokens") && a.options.sidebar == "hide"
+    assert !screen(mut a, 90, 40).contains("24,900 tokens")
+    let _ = a.run_command("session.sidebar.toggle")
+    let over = screen(mut a, 90, 40)
+    assert over.contains("24,900 tokens") && over.contains("Nothing more.") && a.space(90, 40).over && a.space(90, 40).chat == 90
+}
+
+test "numbers in the sidebar read as OpenCode's" {
+    assert with_commas(0) == "0" && with_commas(999) == "999" && with_commas(24_900) == "24,900" && with_commas(1_234_567) == "1,234,567"
+    // The cases of its own test.
+    for (read, sent, words) in [(0u64, 1000u64, "cold start · 0% cached"), (900, 1000, "90% cached"), (99_900, 100_000, "99.9% cached"), (10_000, 10_000, "100% cached"), (99_500, 100_000, "99.5% cached"), (3000, 4200, "71% cached"), (4500, 24_500, "18% cached"), (1, 1001, "0% cached"), (985, 1000, "99% cached"), (984, 1000, "98% cached")] { assert cached_words(read, sent) == words }
+    // Below the prompt it is the same number.
+    let a = opened()
+    a.chat.context = 15_363
+    a.chat.prompted = 15_363
+    a.chat.cached = 15_310
+    assert usage_parts(a)[1] == "99.6% cache" && cached_words(a.chat.cached, a.chat.prompted) == "99.6% cached"
+    assert duration(999) == "999ms" && duration(1_050) == "1.1s" && duration(61_000) == "1m 1s" && duration(3_660_000) == "1h 1m" && duration(90_000_000) == "1d 1h"
+}
+
+test "a toast stays under the mouse, and a click takes it away" {
+    let a = reading()
+    a.tell(.Success, "Copied to clipboard")
+    let _ = screen(mut a, 80, 30)
+    let _ = click_mouse(mut a, terminal.MOUSE_MOVE, 60, 2)
+    // While the mouse is on it, what is new waits.
+    a.tell(.Error, "It went wrong", title: "Undo", act: "session.sidebar.toggle")
+    let s = screen(mut a, 80, 30)
+    assert s.split("\n")[2].ends_with("┃  Copied to clipboard  x  ┃") && s.contains("+1 more")
+    assert a.read.toast.left_ms > 0 && !a.alarms.list.any({ x => x.0 == .Toast })
+    let _ = click_mouse(mut a, terminal.MOUSE_MOVE, 10, 20)
+    assert a.read.toast.left_ms == 0 && a.alarms.list.any({ x => x.0 == .Toast })
+    let _ = screen(mut a, 80, 30)
+    click(mut a, 60, 2)
+    let next = screen(mut a, 80, 30)
+    assert next.contains("It went wrong") && next.contains("Undo") && next.contains("› Hide sidebar") || next.contains("› Show sidebar")
+    click(mut a, 60, 2)
+    assert a.toasts.is_empty() && a.read.side_open
+    // Long ones wrap, and there is nothing in a window without room.
+    a.tell(.Info, std.text.repeat("many words ", 30))
+    assert screen(mut a, 60, 30).contains("many words") && screen(mut a, 11, 30).split("\n").len() == 30
+}
+
+test "keys go through the conversation" {
+    let a = reading()
+    for n in 0u64..30 { a.chat.messages.push(Message { id: "p$n", role: .User, text: "prompt $n" }); a.chat.messages.push(Message { id: "r$n", role: .Assistant, agent: "build", model: "glm", completed: 1, parts: [a_part(.Text, "0", "reply $n\n\nand more")] }) }
+    a.chat.rev += 1
+    let _ = screen(mut a, 80, 40)
+    let (room, total) = (a.rows.room, a.rows.len())
+    let _ = press(mut a, terminal.KEY_PAGE_UP)
+    let _ = screen(mut a, 80, 40)
+    assert a.up == room
+    let _ = press(mut a, 'd', terminal.MOD_CTRL | terminal.MOD_ALT)
+    let _ = screen(mut a, 80, 40)
+    assert a.up == room - room / 2
+    let _ = press(mut a, 'y', terminal.MOD_CTRL | terminal.MOD_ALT)
+    let _ = screen(mut a, 80, 40)
+    assert a.up == room - room / 2 + 1 && screen(mut a, 80, 40).contains("Jump to latest ↓")
+    let _ = press(mut a, 'g', terminal.MOD_CTRL)
+    assert screen(mut a, 80, 40).contains("Look at this") && a.up == total - room
+    // From message to message: the prompt itself stands at the top, an answer has a row above it.
+    let _ = a.run_command("session.message.user.next")
+    assert screen(mut a, 80, 40).split("\n")[2].contains("┃  And then?")
+    let _ = a.run_command("session.message.next")
+    assert screen(mut a, 80, 40).split("\n")[2].contains("     Nothing more.")
+    let _ = a.run_command("session.message.previous")
+    assert screen(mut a, 80, 40).split("\n")[2].contains("┃  And then?")
+    let _ = press(mut a, terminal.KEY_END)
+    assert screen(mut a, 80, 40).contains("reply 29") && a.up == 0
+    // The way back at the right does the same.
+    let _ = press(mut a, terminal.KEY_HOME)
+    let s = screen(mut a, 80, 40)
+    let (x, y) = seen_at(s, "Jump to latest")
+    click(mut a, x, y)
+    assert screen(mut a, 80, 40).contains("reply 29") && a.up == 0
+}
+
+test "going to the first message reads all pages before it, and stops when one fails" {
+    let a = reading()
+    a.chat.older = "one"
+    let _ = screen(mut a, 80, 40)
+    a.outbox.clear()
+    let _ = a.run_command("session.first")
+    assert a.outbox[a.outbox.len() - 1].path.contains("cursor=one") && a.read.to_first
+    let past = Past { count: PAGE_SIZE, next: "two", messages: [Message { id: "e1", role: .User, text: "even earlier" }] }
+    a.loads.clear()
+    a.chat.load_older(mut past)
+    a.read_on()
+    assert a.outbox[a.outbox.len() - 1].path.contains("cursor=two")
+    a.loads.clear()
+    let last = Past { count: 1, messages: [Message { id: "e0", role: .User, text: "the very first" }] }
+    a.chat.load_older(mut last)
+    a.read_on()
+    assert !a.read.to_first && !a.read.read_all && screen(mut a, 80, 30).split("\n")[2].contains("the very first") || screen(mut a, 80, 30).split("\n")[3].contains("the very first")
+    a.chat.older = "bad"
+    let _ = a.run_command("session.first")
+    a.loads.clear()
+    a.read_on()
+    assert !a.read.to_first && !a.read.read_all
+}
+
+test "a wait for another try counts down" {
+    let a = running()
+    let _ = event(mut a, "session.step.started", r#"{"sessionID":"ses_1","assistantMessageID":"m","agent":"build","model":{"id":"glm","providerID":"zai"},"started":60}"#)
+    let _ = a.on(.Event { json: r#"{"type":"session.retry.scheduled","created":1000,"data":{"sessionID":"ses_1","assistantMessageID":"m","attempt":2,"at":28000,"error":{"type":"provider","message":"Slow down"}}}"# })
+    assert screen(mut a, 90, 30).contains("⚠ Retrying in 27s · attempt 2 · Slow down") && a.alarms.list.any({ x => x.0 == .Retry })
+    a.read_rang(.Retry)
+    assert screen(mut a, 90, 30).contains("Retrying in 26s")
+    a.chat.now_ms = 30_000
+    a.read_rang(.Retry)
+    assert screen(mut a, 90, 30).contains("⚠ Retry due · attempt 2")
+}
+
+test "a summary is shown while it is written, and stands for what it says" {
+    let a = running()
+    let _ = event(mut a, "session.compaction.started", r#"{"sessionID":"ses_1"}"#)
+    let _ = event(mut a, "session.compaction.delta", r#"{"sessionID":"ses_1","text":"- Change the"}"#)
+    let _ = event(mut a, "session.compaction.delta", r#"{"sessionID":"ses_1","text":" greeting"}"#)
+    let s = screen(mut a, 80, 30)
+    assert s.contains(" Compaction ───") && s.contains("     - Change the greeting")
+    let c = Chat { sid: "s" }
+    c.messages = [Message { id: "c", role: .Summary, text: "All of it", given: 24_000, written: 900, completed: 1 }, Message { id: "d", role: .Summary, error: "aborted", completed: 1 }, Message { id: "f", role: .Summary, error: "No template", given: 21_000, written: 160, completed: 1 }]
+    let rows = plain(all_rows(c, look()))
+    assert rows.contains("─ Compaction · 24.0K in · 900 out ─") && rows.contains("   All of it") && rows.contains("─ Compaction · cancelled ─") && rows.contains("─ ✗ Compaction · 21.0K in · 160 out ─") && rows.contains("   No template")
+    for i in 0..all_rows(c, look()).len() { assert width_of(all_rows(c, look()).line(i).text) <= 80 }
+}
+
+test "what was taken back is hidden, and a click brings it again" {
+    let a = reading()
+    let _ = event(mut a, "session.revert.staged", r#"{"sessionID":"ses_1","revert":{"messageID":"u2","files":[{"file":"a.txt","additions":1,"deletions":1,"status":"modified","patch":""},{"file":"src/new.ts","additions":0,"deletions":1,"status":"deleted","patch":""}]}}"#)
+    let s = screen(mut a, 80, 40)
+    assert !s.contains("And then?") && s.contains("┃  1 message reverted") && s.contains("┃  M a.txt +1 -1") && s.contains("┃  D src/new.ts -1") && s.contains("or /redo to restore")
+    let (x, y) = seen_at(s, "1 message reverted")
+    assert a.key_under(x.to_u64(), y.to_u64()) == UNDONE
+    let _ = event(mut a, "session.revert.cleared", r#"{"sessionID":"ses_1"}"#)
+    assert screen(mut a, 80, 40).contains("And then?")
+}
+
+test "a click on a prompt offers what can be done with it" {
+    let a = reading()
+    let (x, y) = seen_at(screen(mut a, 80, 60), "Look at this")
+    click(mut a, x, y)
+    assert a.menu == .Message && [i.label.clone() for i in a.items] == ["Jump to", "Revert", "Revert (keep files)", "Copy", "Fork"]
+    a.outbox.clear()
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    // The same as with /undo: the work is stopped first.
+    assert a.outbox[0].path == "/api/session/ses_1/interrupt"
+    told_back(mut a, 200, "{}")
+    told_back(mut a, 204, "")
+    assert last_call(a) == "Post /api/session/ses_1/revert/stage {\"messageID\":\"u1\"}"
+    // The prompt is only given back when that worked.
+    told_back(mut a, 409, "{\"message\":\"busy\"}")
+    assert a.input.is_empty() && a.told_last() == "busy"
+    a.read.said = "u1"
+    let _ = a.read_picked(.Message, "keep")
+    told_back(mut a, 200, "{}")
+    told_back(mut a, 204, "")
+    assert last_call(a) == "Post /api/session/ses_1/revert/stage {\"messageID\":\"u1\",\"files\":false}"
+    told_back(mut a, 200, "{\"data\":{\"messageID\":\"u1\",\"files\":[]}}")
+    assert a.input.text() == "Look at this"
+    // All prompts are listed, the newest first, and the chat goes along.
+    a.show(.Timeline)
+    assert [i.label.clone() for i in a.items] == ["And then?", "Look at this"]
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .Message && a.read.said == "u1"
+    let _ = a.read_picked(.Message, "copy")
+    assert a.clips[0].0 == "Look at this"
+}
+
+test "a link is opened by a click, and only when it leads to the web" {
+    let a = reading()
+    let (x, y) = seen_at(screen(mut a, 90, 60), "the docs")
+    click(mut a, x + 1, y)
+    assert a.read.visit == "https://example.com/docs"
+    assert is_web("http://x.org") && is_web("mailto:a@b.c") && !is_web("file:///etc/passwd") && !is_web("javascript:alert(1)")
+}
+
+test "the output of a command in the background is read to its end" {
+    let a = reading()
+    a.chat.messages[1].parts.push(Part { kind: .Tool, key: "b", tool: "shell", subject: "sh slow.sh", shell: "sh_9", background: true })
+    a.options.verbosity = "medium"
+    a.chat.rev += 1
+    a.chat.touched = 0
+    // It runs until the server says that it has ended, and not for ever because its answer said so.
+    a.turn_event("shell.created", json_text(r#"{"info":{"id":"sh_9","command":"sh slow.sh","status":"running","metadata":{"sessionID":"ses_1"}}}"#))
+    let s = screen(mut a, 100, 90)
+    assert s.contains("┃   Background") && !s.contains("$ sh slow.sh")
+    a.turn_event("shell.exited", json_text(r#"{"id":"sh_9","exit":0,"status":"exited"}"#))
+    assert screen(mut a, 100, 90).contains("┃  $ sh slow.sh")
+    // One that ran before the session was opened is in the list that is asked for then.
+    let list = r#"{"data":[{"id":"sh_9","command":"sh slow.sh","status":"running","metadata":{"sessionID":"ses_1"}}]}"#
+    a.turn_replied("list", true, list, "ses_2")
+    assert screen(mut a, 100, 90).contains("┃  $ sh slow.sh")
+    a.turn_replied("list", true, list, "ses_1")
+    assert !screen(mut a, 100, 90).contains("$ sh slow.sh")
+    let (x, y) = seen_at(s, "sh slow.sh")
+    a.outbox.clear()
+    click(mut a, x, y)
+    assert a.menu == .Output && a.outbox[0].path.starts_with("/api/shell/sh_9/output?cursor=9007199254740991") && a.outbox[1].path.starts_with("/api/shell/sh_9?")
+    assert screen(mut a, 100, 40).contains("Loading output…")
+    a.read_replied("tail", true, r#"{"data":{"output":"","cursor":70000,"size":70000}}"#, "sh_9")
+    assert a.outbox[a.outbox.len() - 1].path.contains("cursor=4464&")
+    a.read_replied("output", true, "{\"data\":{\"output\":${quote(std.text.join(["step $i" for i in 0u64..60], "\n"))},\"cursor\":70000,\"size\":70000}}", "sh_9")
+    a.read_replied("shell", true, r#"{"data":{"status":"exited","exit":0}}"#, "sh_9")
+    let box = screen(mut a, 100, 40)
+    assert box.contains("Shell output") && box.contains("Exited · code 0") && box.contains("Earlier output omitted") && box.contains("step 59") && !box.contains("step 1\n") && a.alarms.list.any({ x => x.0 == .Output })
+    let _ = press(mut a, terminal.KEY_HOME)
+    assert screen(mut a, 100, 40).contains("step 0")
+    let _ = press(mut a, 'c')
+    assert a.clips[0].0 == "sh slow.sh" && screen(mut a, 100, 40).contains("✓ copied")
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.menu == .None && a.read.output.is_none() && !a.alarms.list.any({ x => x.0 == .Output })
+}
+
+test "the output of a command that the person ran comes in while it runs" {
+    let a = opened()
+    let _ = event(mut a, "session.shell.started", r#"{"sessionID":"ses_1","shell":{"id":"sh_3","command":"make","status":"running"}}"#)
+    a.outbox.clear()
+    a.watch_running()
+    assert a.outbox[0].path.starts_with("/api/shell/sh_3/output?cursor=0")
+    a.read_replied("follow", true, r#"{"data":{"output":"one\n","cursor":4,"size":4}}"#, "sh_3")
+    a.ask_follow()
+    a.read_replied("follow", true, r#"{"data":{"output":"two\n","cursor":8,"size":8}}"#, "sh_3")
+    assert screen(mut a, 80, 30).contains("┃  one\n  ┃  two")
+    let _ = event(mut a, "session.shell.ended", r#"{"sessionID":"ses_1","shell":{"id":"sh_3","command":"make","status":"exited","exit":2},"output":{"output":"one\ntwo\nthree"}}"#)
+    a.watch_running()
+    assert a.read.follows.is_empty() && screen(mut a, 80, 30).contains("┃  $ make") && screen(mut a, 80, 30).contains("Command exited with code 2")
+}
+
+test "long commands and outputs are cut as OpenCode cuts them" {
+    assert output_shown("a\nb", 8, 800).is_none()
+    assert output_shown(std.text.join(["$i" for i in 1u64..25], "\n"), 8, 800) == .Some("(17 earlier lines)\n18\n19\n20\n21\n22\n23\n24")
+    assert output_shown("a\nb\nc", 1, 800) == .Some("(3 earlier lines)")
+    let wide = output_shown(std.text.repeat("é", 900), 8, 100) ?? ""
+    assert wide.starts_with("(1 earlier line)\né") && width_of(wide.replace("\n", "x")) == 100
+    assert command_shown("ls", 2, 80) == ("ls", 1, false)
+    assert command_shown("a\nb\nc", 2, 80).0 == "a\nb…"
+    assert command_shown(std.text.repeat("x", 50), 2, 20).0 == "${std.text.repeat("x", 39)}…"
+}
+
+priv const CHANGES: str = r#"{"data":[{"file":"src/new.ts","patch":"@@ -0,0 +1 @@\n+export const fresh = true\n","additions":1,"deletions":0,"status":"added"},{"file":"a.txt","patch":"@@ -1,2 +1,2 @@\n-hello\n+goodbye\n world\n@@ -40,2 +40,2 @@ far\n one\n-two\n+three\n","additions":2,"deletions":2,"status":"modified"},{"file":"src/deep/one/w.ts","patch":"@@ -1 +1 @@\n-x\n+y\n","additions":1,"deletions":1,"status":"modified"},{"file":"src/deep/one/v.ts","patch":"","additions":0,"deletions":3,"status":"deleted"}]}"#
+
+/// The diff viewer over the changes above.
+priv fn reviewing() -> App {
+    let a = reading()
+    a.outbox.clear()
+    let _ = a.run_command("diff.open")
+    a
+}
+
+test "the diff viewer asks for what it shows, and keeps nothing once it is closed" {
+    let a = reviewing()
+    assert a.outbox[0].path.starts_with("/api/vcs/base?") && a.reads_diff()
+    assert screen(mut a, 160, 40).contains("Loading diff…")
+    a.read_replied("base", true, r#"{"data":{"name":"main","ref":"refs/heads/main"}}"#, "1")
+    assert a.outbox[1].path.starts_with("/api/vcs/diff?mode=branch&base=refs/heads/main&context=12")
+    // An answer to an older question does not count.
+    a.read_replied("diff", true, r#"{"data":[]}"#, "1")
+    a.read_replied("diff", true, CHANGES, "2")
+    let s = screen(mut a, 160, 40)
+    for text in ["All · vs main", "0/4", "src/deep/one/w.ts", "+1 -1", "1 + export const fresh = true", "@@ -40,2 +40,2 @@ far", "ctrl+x ← focus prompt", "? see all", "Nothing more."] { assert s.contains(text) }
+    // Folders come first, and all are in the order of the list.
+    let order = if a.read.diff is .Some(d) { [d.files[i].file.clone() for i in d.order] } else { [] }
+    assert order == ["src/deep/one/v.ts", "src/deep/one/w.ts", "src/new.ts", "a.txt"]
+    // Letters are keys here, and nothing is typed.
+    write(mut a, "xyz")
+    assert a.input.is_empty()
+    let _ = press(mut a, 'f')
+    let full = screen(mut a, 160, 40)
+    for text in ["▾ src", "│ ▾ deep/one", "│ │ ≡ v.ts", "  ≡ a.txt", "? help", "1 - hello"] { assert full.contains(text) }
+    assert !full.contains("Look at this") && a.options.diff_fullscreen
+    // Both sides stand next to each other, until V.
+    let row = full.split("\n").find({ l => l.contains("1 - hello") }) ?? ""
+    assert row.contains("1 + goodbye")
+    let _ = press(mut a, 'v')
+    assert !(screen(mut a, 160, 40).split("\n").find({ l => l.contains("1 - hello") }) ?? "").contains("goodbye")
+    // A click closes a folder.
+    let (x, y) = seen_at(full, "▾ deep/one")
+    click(mut a, x, y)
+    assert screen(mut a, 160, 40).contains("▸ deep/one") && !screen(mut a, 160, 40).contains("≡ v.ts")
+    let _ = press(mut a, 'q')
+    assert a.read.diff.is_none() && screen(mut a, 160, 40).contains("Nothing more.") && !a.reads_diff()
+}
+
+/// The first row of the patches on the screen.
+priv fn top_of(a: App) -> str { if a.read.diff is .Some(d) { d.page.line(d.top).text.clone() } else { "" } }
+
+test "keys go from file to file and from change to change" {
+    let a = reviewing()
+    a.read_replied("base", true, r#"{"data":{"name":"main","ref":"main"}}"#, "1")
+    a.read_replied("diff", true, CHANGES, "2")
+    let _ = screen(mut a, 130, 16)
+    assert top_of(a).contains("v.ts")
+    let _ = press(mut a, 'n')
+    let _ = screen(mut a, 130, 16)
+    assert top_of(a).contains("w.ts")
+    let _ = press(mut a, 'n')
+    let _ = screen(mut a, 130, 16)
+    assert top_of(a).contains("new.ts")
+    let _ = press(mut a, 'p')
+    let _ = press(mut a, 'p')
+    assert top_of(a).contains("v.ts")
+    for _ in 0..4 { let _ = press(mut a, ']'); let _ = screen(mut a, 130, 16) }
+    assert screen(mut a, 130, 16).contains("- two")
+    // A file that was looked at folds, and is counted.
+    let _ = press(mut a, 'g')
+    let _ = press(mut a, 'g')
+    let _ = screen(mut a, 130, 16)
+    let _ = press(mut a, 'n')
+    let _ = press(mut a, 'm')
+    let s = screen(mut a, 130, 30)
+    assert s.contains("1/4") && s.contains("✓ +1 -1") && !s.contains("1 - x")
+    // One file at a time, and other sources.
+    let _ = press(mut a, 's')
+    assert screen(mut a, 130, 30).contains("w.ts") && !screen(mut a, 130, 30).contains("new.ts")
+    let _ = press(mut a, 'd')
+    assert a.menu == .DiffSource && [i.label.trim().clone() for i in a.items] == ["All", "Committed", "Uncommitted", "Last turn", "Base"]
+    a.outbox.clear()
+    let _ = a.read_picked(.DiffSource, "turn")
+    assert a.outbox[0].path == "/api/session/ses_1/diff?context=12"
+    a.close_menu()
+    let _ = press(mut a, '?')
+    assert a.menu == .DiffHelp && screen(mut a, 130, 40).contains("Next / previous change") && screen(mut a, 130, 40).contains("n / alt+↓")
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    // The prompt can be typed in beside it.
+    let _ = press(mut a, 'x', terminal.MOD_CTRL)
+    let _ = press(mut a, terminal.KEY_LEFT)
+    write(mut a, "hi")
+    assert a.input.text() == "hi" && a.read.diff.is_some() && !a.reads_diff()
+}
+
+test "a branch can be chosen to compare with, and is remembered" {
+    let a = reviewing()
+    a.read_replied("base", true, r#"{"data":null}"#, "1")
+    a.read_replied("diff", false, r#"{"message":"no base"}"#, "2")
+    assert screen(mut a, 160, 40).contains("Choose a base branch")
+    let _ = a.read_picked(.DiffSource, "base")
+    assert a.menu == .DiffBase && a.outbox[a.outbox.len() - 1].path.starts_with("/api/vcs/branch?search=&limit=100")
+    a.read_replied("branches", true, r#"{"data":["main","origin/other"]}"#, "")
+    assert [i.label.clone() for i in a.items] == ["main", "origin/other"]
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.outbox[a.outbox.len() - 1].path.contains("&base=origin/other&") && a.read.branches.is_empty()
+    let _ = a.run_command("diff.open")
+    a.outbox.clear()
+    let _ = a.run_command("diff.open")
+    assert a.outbox[0].path.contains("&base=origin/other&")
+}
+
+test "every box and panel fits windows of any size" {
+    for cols in [1u16, 3, 12, 20, 33, 44, 60, 88, 107, 108, 120, 121, 160, 300] {
+        for rows in [1u16, 4, 9, 15, 24, 60] {
+            let a = reading()
+            a.options.sidebar = "auto"
+            a.options.verbosity = "medium"
+            a.chat.title = "A title that is much too long for the sidebar and has to go on in the next row"
+            a.tell(.Error, "Something went wrong with a long explanation", title: "Said")
+            let check = screen(mut a, cols, rows)
+            for l in check.split("\n") { assert width_of(l) <= cols.to_u64() }
+            let _ = a.run_command("session.sidebar.toggle")
+            let _ = screen(mut a, cols, rows)
+            a.show_output("sh_1", "make everything that there is to make")
+            let _ = screen(mut a, cols, rows)
+            a.close_menu()
+            a.open_review()
+            a.read_replied("diff", true, CHANGES, "1")
+            let _ = screen(mut a, cols, rows)
+            let _ = press(mut a, ']')
+            let _ = press(mut a, terminal.KEY_PAGE_DOWN)
+            let _ = screen(mut a, cols, rows)
+            let _ = press(mut a, 'f')
+            let _ = screen(mut a, cols, rows)
+            let _ = press(mut a, '?')
+            let _ = screen(mut a, cols, rows)
+        }
+    }
+}
+
+test "prompts that wait can be moved and dropped, and those for later stand above the prompt" {
+    let a = running()
+    let _ = event(mut a, "session.inbox.enqueued", r#"{"sessionID":"ses_1","inboxID":"q1","item":{"type":"user","payload":{"text":"a second thought"}}}"#)
+    let _ = event(mut a, "session.inbox.enqueued", r#"{"sessionID":"ses_1","inboxID":"q2","item":{"type":"user","delivery":"queue","payload":{"text":"a later wish"}}}"#)
+    let s = screen(mut a, 80, 40)
+    assert s.contains("  ┃  a second thought") && s.contains("  ┃  1 queued · a later wish\n  ┃\n\n  ┃") && !s.contains("  ┃  a later wish")
+    let (x, y) = seen_at(s, "1 queued")
+    assert a.key_under(x.to_u64(), y.to_u64()) == DOCK
+    let (_, second) = seen_at(s, "a second thought")
+    click(mut a, 6, second)
+    assert a.menu == .Message && [i.label.clone() for i in a.items] == ["Move to queue", "Delete"] && screen(mut a, 80, 40).contains("Pending steer")
+    a.outbox.clear()
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.outbox[0].path == "/api/session/ses_1/inbox/q1" && a.outbox[0].body == "{\"delivery\":\"queue\"}" && a.outbox[0].method is .Patch
+    a.compose_replied("waiting", false, "{\"message\":\"gone\"}", "delete")
+    assert a.toasts[0].title == "Failed to delete pending prompt"
+}
+
+test "how a command goes to the background is said after a while" {
+    let a = running()
+    let _ = event(mut a, "session.tool.input.started", r#"{"sessionID":"ses_1","assistantMessageID":"a1","id":"t1","name":"shell"}"#)
+    let _ = event(mut a, "session.tool.called", r#"{"sessionID":"ses_1","assistantMessageID":"a1","id":"t1","input":{"command":"sleep 9"}}"#)
+    a.watch_slow()
+    assert a.read.slow == "t1" && a.alarms.list.any({ x => x.0 == .Hint }) && !a.read.hinted
+    a.read_rang(.Hint)
+    assert a.read.hinted && screen(mut a, 80, 30).contains("Running command…")
+    // Another command can wait for a yes meanwhile.
+    let _ = event(mut a, "permission.asked", r#"{"id":"p1","sessionID":"ses_1","action":"shell","resources":["git status"],"source":{"type":"tool","id":"t2"}}"#)
+    let s = screen(mut a, 80, 40)
+    assert s.contains("Permission required") && s.contains("Press ctrl+b to move running work to the background")
+    a.outbox.clear()
+    let before = a.answer
+    let _ = press(mut a, 'b', terminal.MOD_CTRL)
+    assert a.outbox.len() == 1 && a.outbox[0].path == "/api/session/ses_1/background" && a.chat.asks.len() == 1 && a.answer == before && a.box.is_empty()
+    let _ = event(mut a, "permission.replied", r#"{"requestID":"p1","sessionID":"ses_1"}"#)
+    let _ = event(mut a, "session.tool.success", r#"{"sessionID":"ses_1","assistantMessageID":"a1","id":"t1","content":[]}"#)
+    a.watch_slow()
+    assert a.read.slow.is_empty() && !a.alarms.list.any({ x => x.0 == .Hint })
+}
+
+test "calls that wait for a person stay open below the rest" {
+    let a = running()
+    let _ = event(mut a, "session.tool.input.started", r#"{"sessionID":"ses_1","assistantMessageID":"a1","id":"t1","name":"shell"}"#)
+    let _ = event(mut a, "session.tool.called", r#"{"sessionID":"ses_1","assistantMessageID":"a1","id":"t1","input":{"command":"rm -rf build"}}"#)
+    assert !screen(mut a, 90, 40).contains("rm -rf build")
+    let _ = event(mut a, "permission.asked", r#"{"id":"p1","sessionID":"ses_1","action":"shell","resources":["rm -rf build"],"source":{"type":"tool","id":"t1"}}"#)
+    let s = screen(mut a, 90, 40)
+    assert s.contains("rm -rf build\n  ┃\n") && !s.contains("Running command…") && s.contains("Permission required")
+    let _ = event(mut a, "permission.replied", r#"{"requestID":"p1","sessionID":"ses_1"}"#)
+    assert screen(mut a, 90, 40).contains("Running command…")
+}
+
+test "all keys of the viewer can be pressed while there is no file in it" {
+    let a = ready()
+    a.open_review()
+    for step in 0..2 {
+        for id in ["diff.single_patch", "diff.mark_reviewed", "diff.next_file", "diff.previous_file", "diff.next_hunk", "diff.previous_hunk", "diff.last", "diff.page.up", "diff.page.down", "diff.toggle_file_tree", "diff.mark_reviewed", "diff.single_patch", "diff.mark_reviewed"] {
+            let _ = a.review_run(id)
+            let _ = screen(mut a, 120, 30)
+        }
+    }
+    assert a.read.diff.is_some()
+}

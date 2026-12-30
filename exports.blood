@@ -1,0 +1,194 @@
+namespace ocb
+
+// A session as a file or on the clipboard: as Markdown to read, or as JSON to bring in again.
+
+/// What is done with an answer.
+@derive(Copy, Eq, Show)
+pub enum Outlet { File, Copy, Transcript }
+
+pub struct ExportState {
+    /// The highlighted row, and what is chosen.
+    pub at: u64 = 0
+    pub json: bool = false
+    pub temp: bool = false
+    pub thinking: bool = true
+    pub tools: bool = true
+    pub clean: bool = false
+    pub to: Outlet = .File
+    /// What the server gave, until `past_tend` has made something of it.
+    pub raw: str = ""
+    /// The file that was written, and whether its path was copied.
+    pub path: str = ""
+    pub copied: bool = false
+}
+
+/// The rows of the box: a name and what is chosen.
+fn ExportState.rows(e: ExportState) -> Vec<(str, str)> {
+    let rows: Vec<(str, str)> = [("Format", if e.json { "json" } else { "markdown" }), ("Location", if e.temp { "temp" } else { "project" })]
+    if e.json { rows.push(("Sanitize", if e.clean { "on" } else { "off" })) } else {
+        rows.push(("Thinking", if e.thinking { "include" } else { "exclude" }))
+        rows.push(("Tools", if e.tools { "include" } else { "exclude" }))
+    }
+    rows
+}
+
+fn App.on_export_key(mut a: App, code: u32, mods: u8) -> Option<tui.Action> {
+    let n = a.past.export.rows().len()
+    if code == terminal.KEY_ESCAPE { return .None }
+    if code == terminal.KEY_UP { a.past.export.at = (a.past.export.at + n - 1) % n }
+    if code == terminal.KEY_DOWN { a.past.export.at = (a.past.export.at + 1) % n }
+    if code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT || code == ' ' {
+        match a.past.export.rows()[a.past.export.at].0 {
+            "Format" => { a.past.export.json = !a.past.export.json },
+            "Location" => { a.past.export.temp = !a.past.export.temp },
+            "Thinking" => { a.past.export.thinking = !a.past.export.thinking },
+            "Tools" => { a.past.export.tools = !a.past.export.tools },
+            _ => { a.past.export.clean = !a.past.export.clean },
+        }
+    }
+    if code == terminal.KEY_ENTER { a.menu = .None; a.want_export(.File) }
+    if code == 'c' && mods == 0 { a.menu = .None; a.want_export(.Copy) }
+    .Some(.Redraw)
+}
+
+fn App.draw_export(a: App, cols: u64, mut v: tui.View<Msg>) {
+    let p = a.colors
+    let wide = std.num.min(60, if cols > 4 { cols - 4 } else { cols })
+    v.overlay("export", tui.Overlay { width: cells(wide), background: p.panel, padding: .xy(2, 1), backdrop_alpha: p.veil() }) { mut v =>
+        draw_title(p, "Export session", mut v)
+        let rows = a.past.export.rows()
+        for i in 0..rows.len() {
+            if i == 2 {
+                v.spacer(.Hug, .Fixed { cells: 1 })
+                v.row(tui.Box { width: .Fill, padding: .x(1) }) { mut v => v.text("Options", .{ foreground: p.ink(.Primary), bold: true }) }
+            }
+            let on = i == a.past.export.at
+            v.row_keyed("export$i", tui.Box { width: .Fill, height: .Fixed { cells: 1 }, background: if on { p.picked } else { p.panel }, padding: .x(1), gap: 2, clip: true }) { mut v =>
+                v.text(rows[i].0, .{ foreground: if on { p.on_picked } else { p.ink(.Base) }, width: .Fill })
+                v.text(if on { "‹ ${rows[i].1} ›" } else { "${rows[i].1}  " }, .{ foreground: if on { p.on_picked } else { p.ink(.Muted) } })
+            }
+        }
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        v.text("copy c   save to file enter", .{ foreground: p.ink(.Muted), width: .Fill })
+    }
+}
+
+fn App.on_exported_key(mut a: App, code: u32, mods: u8) -> Option<tui.Action> {
+    if code == terminal.KEY_ESCAPE { return .None }
+    if code == terminal.KEY_ENTER { a.menu = .None }
+    if code == 'c' && mods == 0 { a.copy_text(a.past.export.path.clone(), "Copied to clipboard"); a.past.export.copied = true }
+    .Some(.Redraw)
+}
+
+fn App.draw_exported(a: App, cols: u64, mut v: tui.View<Msg>) {
+    let p = a.colors
+    let wide = std.num.min(60, if cols > 4 { cols - 4 } else { cols })
+    v.overlay("exported", tui.Overlay { width: cells(wide), background: p.panel, padding: .xy(2, 1), backdrop_alpha: p.veil() }) { mut v =>
+        draw_title(p, "Session exported", mut v)
+        v.text("Saved to ${tidy(a.past.export.path)}", .{ foreground: p.ink(.Base), wrap: true, width: .Fill })
+        v.spacer(.Hug, .Fixed { cells: 1 })
+        v.text(if a.past.export.copied { "copied ✓" } else { "copy path c" }, .{ foreground: p.ink(.Muted), width: .Fill })
+    }
+}
+
+/// Asks for all of the session.
+fn App.want_export(mut a: App, to: Outlet) {
+    a.past.export.to = to
+    let clean = to != .Transcript && a.past.export.json && a.past.export.clean
+    a.ask_part(.Past, .Get, "/api/experimental/session/${a.chat.sid}/export${if clean { "?sanitize=true" } else { "" }}", "", "export")
+}
+
+fn App.export_came(mut a: App, ok: bool, body: str) {
+    if ok { a.past.export.raw = body.clone(); return }
+    a.tell(.Error, if a.past.export.to == .Transcript { "Failed to copy session transcript" } else { "Failed to export session" })
+}
+
+/// Makes a text of what came, and puts it where it is wanted.
+fn App.tend_export(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let raw = std.mem.take(mut a.past.export.raw)
+    let e = a.past.export
+    let whole = std.json.Value.parse(raw) ?? std.json.Value.Null
+    // OpenCode's server gives it as it is, without anything around it.
+    let v = if whole.get_view("info").is_some() { whole } else { whole.get("data") ?? std.json.Value.Null }
+    let plain = e.to == .Transcript
+    let text = if e.json && !plain { "${std.json.encode_pretty(v)}\n" } else { transcript_of(v, if plain { ExportState {} } else { e }) }
+    if plain { a.copy_text(text, "Session transcript copied to clipboard!"); return }
+    if e.to == .Copy { a.copy_text(text, "Copied to clipboard"); return }
+    let dir = if e.temp { std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp" } else { a.cwd.clone() }
+    if dir.ends_with("/") && dir.len() > 1 { dir = dir[..dir.len() - 1].clone() }
+    let path = "$dir/session-${file_uuid("$raw${std.sys.Clock.wall().ns}")}.${if e.json { "json" } else { "md" }}"
+    if (try engine.write_private(path, text)).is_err() { a.tell(.Error, "Failed to export session"); return }
+    a.past.export.path = path.clone()
+    a.past.export.copied = false
+    if a.menu == .None { a.show(.Exported) } else { a.tell(.Success, "Saved to $path") }
+}
+
+/// A name that no other file has, in the form of a UUID.
+priv fn file_uuid(seed: str) -> str {
+    let h = engine.hash_text(seed)
+    "${h[..8]}-${h[8..12]}-4${h[13..16]}-a${h[17..20]}-${h[20..32]}"
+}
+
+// --- As Markdown ---
+
+/// A session as OpenCode writes it to be read, with what the box says.
+pub fn transcript_of(v: std.json.Value, e: ExportState) -> str needs { std.sys.Clock } {
+    let info = v.get("info") ?? std.json.Value.Null
+    let time = info.get("time") ?? std.json.Value.Null
+    let body: Vec<str> = []
+    let list = v.get("messages") ?? std.json.Value.Null
+    for i in 0..(if list.is_array() { list.len() } else { 0 }) {
+        let m = list.at(i) ?? continue
+        match text_at(m, "type") {
+            "user" => body.push("## User\n\n${text_at(m, "text")}"),
+            "shell" => body.push("## Shell\n\n```\n$$ ${text_at(m, "command")}\n${if m.get_view("output") is .Some(o) { text_at(o, "output") } else { "" }}\n```"),
+            "assistant" => {
+                let said = content_of(m, e)
+                if !said.is_empty() { body.push("## Assistant\n\n${std.text.join(said, "\n\n")}") }
+            },
+            _ => {},
+        }
+    }
+    let title = text_at(info, "title")
+    "# ${if title.is_empty() { "New session - ${iso_time(num_at(time, "created"))}" } else { title }}\n\n**Session ID:** ${text_at(info, "id")}\n**Created:** ${local_time(num_at(time, "created"))}\n**Updated:** ${local_time(num_at(time, "updated"))}\n\n---\n\n${std.text.join(body, "\n\n---\n\n")}\n"
+}
+
+priv fn content_of(m: std.json.Value, e: ExportState) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = m.get_view("content") ?? return out
+    for i in 0..parts.len() {
+        let p = parts.at_view(i) ?? continue
+        match text_at(p, "type") {
+            "text" => out.push(text_at(p, "text")),
+            "reasoning" => if e.thinking { out.push("_Thinking:_\n\n${text_at(p, "text")}") },
+            "tool" => if e.tools { out.push(tool_words(text_at(p, "name"), p.get("state") ?? std.json.Value.Null)) },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn tool_words(name: str, state: std.json.Value) -> str {
+    let given = state.get("input") ?? std.json.Value.Null
+    let input = if given.as_str() is .Some(s) { s.clone() } else { std.json.encode_pretty(given) }
+    let output = ""
+    if text_at(state, "status") == "error" { if state.get_view("error") is .Some(e) { output = text_at(e, "message") } } else if state.get_view("content") is .Some(list) {
+        let said: Vec<str> = []
+        for i in 0..list.len() {
+            let c = list.at_view(i) ?? continue
+            said.push(if text_at(c, "type") == "text" { text_at(c, "text") } else if text_at(c, "name").is_empty() { text_at(c, "uri") } else { text_at(c, "name") })
+        }
+        output = std.text.join(said, "\n")
+    }
+    "**Tool: $name**\n\n**Input:**\n```json\n$input\n```\n\n$output"
+}
+
+/// `12/29/2026, 9:05:07 AM`
+priv fn local_time(ms: u64) -> str needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }
+    let civil = std.time.local(t) ?? std.time.utc(t)
+    let day = std.time.format_civil(civil, "%m/%d/%Y")
+    "${(if day.starts_with("0") { day[1..].clone() } else { day }).replace("/0", "/")}, ${half_day(civil, true)}"
+}
+
+priv fn iso_time(ms: u64) -> str { "${std.time.format_civil(std.time.utc(std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }), "%Y-%m-%dT%H:%M:%S")}.${"${ms % 1000 + 1000}"[1..]}Z" }

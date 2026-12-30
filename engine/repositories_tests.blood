@@ -1,0 +1,30 @@
+namespace engine
+
+test "a repository is read as people write it, and nothing else passes for one" {
+    for (text, host, path, remote) in [
+        ("owner/name", "github.com", "owner/name", "https://github.com/owner/name.git"), ("github:owner/name", "github.com", "owner/name", "https://github.com/owner/name.git"), ("https://github.com/owner/name.git#main", "github.com", "owner/name", "https://github.com/owner/name.git"),
+        ("GitLab.com/a/b/c/", "gitlab.com", "a/b/c", "https://gitlab.com/a/b/c.git"), ("git@host.example:a/b.git", "host.example", "a/b", "git@host.example:a/b.git"), ("ssh://git@host.example:22/a/b", "host.example:22", "a/b", "ssh://git@host.example:22/a/b"),
+        ("http://127.0.0.1:81/a/b.git", "127.0.0.1:81", "a/b", "http://127.0.0.1:81/a/b.git"), ("git+https://x.example/a", "x.example", "a", "https://x.example/a"),
+    ] {
+        let r = read_repository(text) ?? Repository { host: "", path: [], remote: "" }
+        assert r.host == host && std.text.join(r.path, "/") == path && r.remote == remote
+    }
+    for text in ["", "name", "/a/b", "file:///a/b", "ext::sh -c x", "a b/c", "https://x.example", "x.example/../b", "-oProxyCommand=x:a/b", "ssh://-oProxyCommand=x/a", "a/b/c", "https://x.example/a/..", "x.example/a\\b"] { assert read_repository(text).is_none() }
+    let r = read_repository("http://127.0.0.1:81/a/b.git") ?? Repository { host: "", path: [], remote: "" }
+    assert r.folder("/d", "") == "/d/repos/127.0.0.1/81/a/b" && r.folder("/d", "x/y") == "/d/repos/127.0.0.1/81/a/b@x%2Fy"
+    assert is_branch("feature/a-1.2_x") && is_branch("") && !is_branch("-x") && !is_branch("a..b") && !is_branch("a b")
+    assert is_safe_part("a/b.md") && !is_safe_part("../a") && !is_safe_part("a/%2e%2e/b") && !is_safe_part("/a") && !is_safe_part("a%2Fb") && !is_safe_part("") && !is_safe_part("http://x")
+}
+
+test "a password in an address is not on git's command line" {
+    let env = std.sys.EnvMap.from([("GIT_CONFIG_COUNT", "1")])?
+    let (bare, more) = bare_remote("https://me:to%40ken@git.example:8443/o/r.git", env)
+    assert bare == "https://git.example:8443/o/r.git"
+    assert more == [("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_1", "http.https://git.example:8443/.extraHeader"), ("GIT_CONFIG_VALUE_1", "Authorization: ${ocb.basic_auth("me", "to@ken")}")]
+    for plain in ["https://git.example/o/r.git", "git@git.example:o/r.git", "ssh://git@git.example/o/r.git", "https://git.example/o@2/r.git"] { assert bare_remote(plain, env) == (plain.clone(), []) }
+}
+
+test "git is not looked for in the project" {
+    assert whole_path(std.sys.EnvMap.from([("PATH", ":/usr/bin:.:bin:/bin:")])?) == ["PATH=/usr/bin:/bin"]
+    assert whole_path(std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?).is_empty() && whole_path(std.sys.EnvMap.empty()).is_empty() && whole_path(std.sys.EnvMap.from([("PATH", ".")])?) == ["PATH=/usr/bin:/bin"]
+}

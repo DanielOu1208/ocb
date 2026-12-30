@@ -1,0 +1,142 @@
+namespace ocb
+
+// Theme files, in both of OpenCode's formats. What comes out is what `TABLE` has for its own themes: a
+// row of colours for dark and one for light.
+
+/// Why a file cannot be used as a theme, for a person to read.
+pub struct ThemeFault { pub text: str }
+
+/// A theme from a file.
+@derive(Eq, Show)
+pub struct Drawn {
+    pub name: str = ""
+    pub dark: Vec<u32> = []
+    pub light: Vec<u32> = []
+    /// What of the file is not used here, in words, or nothing.
+    pub rest: str = ""
+}
+
+// What the colours of a row are called, in the older format and in the newest. The same names are in
+// bench/shades.py. The last two can be missing.
+priv const OLD: [str; 23] = [
+    "text", "markdownText", "textMuted", "primary", "error", "warning", "syntaxFunction", "markdownCode", "syntaxKeyword", "syntaxVariable",
+    "syntaxOperator", "syntaxNumber", "syntaxType", "diffHighlightAdded", "diffHighlightRemoved", "markdownLink", "background", "backgroundPanel",
+    "backgroundElement", "diffAddedBg", "diffRemovedBg", "backgroundMenu", "selectedListItemText",
+]
+priv const NEW: [str; 21] = [
+    "text.base", "markdown.text", "text.muted", "text.action.primary.$$selected", "text.feedback.error.base", "text.feedback.warning.base",
+    "syntax.function", "markdown.code", "syntax.keyword", "syntax.variable", "syntax.operator", "syntax.number", "syntax.type",
+    "diff.highlight.added", "diff.highlight.removed", "markdown.link", "background.base", "background.raised.base", "background.raised.high",
+    "diff.background.added", "diff.background.removed",
+]
+
+/// How many names may lead to one another before a colour comes. More is a circle.
+priv const MOST_STEPS: u64 = 32
+
+/// Reads a theme file.
+pub fn read_theme(name: str, text: str) -> Drawn fails { ThemeFault } {
+    let v = engine.read_jsonc(text) ?? fail ThemeFault { text: "line ${engine.fault_line(text)} is not valid JSON" }
+    if v.get_view("theme").is_some() { return Drawn { name: name.clone(), dark: old_row(v, "dark")?, light: old_row(v, "light")? } }
+    if v.get_view("base").is_none() { fail ThemeFault { text: "it has neither \"theme\" nor \"base\", so it is no theme" } }
+    let (dark, light) = (v.get_view("dark").is_some(), v.get_view("light").is_some())
+    if !dark && !light { fail ThemeFault { text: "it has neither \"dark\" nor \"light\"" } }
+    Drawn {
+        name: name.clone(), dark: new_row(v, if dark { "dark" } else { "light" })?, light: new_row(v, if light { "light" } else { "dark" })?,
+        rest: "Colours that this theme has only for dialogs, buttons and what the mouse is on are not used here.",
+    }
+}
+
+/// `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa` or no colour at all.
+priv fn colour(text: str) -> u32 fails { ThemeFault } {
+    if text == "none" || text == "transparent" { return CLEAR }
+    if !text.starts_with("#") { fail ThemeFault { text: "\"$text\" is no colour" } }
+    let digits: Vec<u32> = []
+    for b in std.bytes.of_str(text)[1..text.len()] {
+        let d = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 87 } else if b >= 'A' && b <= 'F' { b - 55 } else { fail ThemeFault { text: "\"$text\" is no colour" } }
+        digits.push(d.to_u32())
+    }
+    let n = digits.len()
+    if n != 3 && n != 4 && n != 6 && n != 8 { fail ThemeFault { text: "\"$text\" is no colour" } }
+    let parts: Vec<u32> = if n < 6 { [d * 17 for d in digits] } else { [digits[i * 2] * 16 + digits[i * 2 + 1] for i in 0..n / 2] }
+    let clear: u32 = if parts.len() == 4 { 255 - parts[3] } else { 0 }
+    (clear << 24) | (parts[0] << 16) | (parts[1] << 8) | parts[2]
+}
+
+/// Colour `n` of the 256 that terminals have by number.
+fn numbered(n: u64) -> u32 {
+    let first: [u32; 16] = [
+        0, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0,
+        0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff,
+    ]
+    if n < 16 { return first[n] }
+    if n > 255 { return 0 }
+    if n > 231 { return ((n - 232) * 10 + 8).to_u32() * 0x010101 }
+    let out: u32 = 0
+    for each in [36u64, 6, 1] {
+        let part = (n - 16) / each % 6
+        out = (out << 8) | (if part == 0 { 0 } else { part * 40 + 55 }).to_u32()
+    }
+    out
+}
+
+priv fn old_row(v: std.json.Value, mode: str) -> Vec<u32> fails { ThemeFault } {
+    let .Some(theme) = v.get_view("theme") else { return [] }
+    let out: Vec<u32> = []
+    for i in 0..ROW {
+        if theme.get_view(OLD[i]) is .Some(x) { out.push(old_colour(x, v, mode, 0)?) }
+        else if i + 2 < ROW { fail ThemeFault { text: "the colour \"${OLD[i]}\" is missing" } }
+        else { out.push(CLEAR) }
+    }
+    out
+}
+
+/// A colour of the older format: a number, a colour, the name of another one, or one for each mode.
+priv fn old_colour(x: std.json.Value, v: std.json.Value, mode: str, steps: u64) -> u32 fails { ThemeFault } {
+    if steps > MOST_STEPS { fail ThemeFault { text: "a colour leads back to itself" } }
+    if x.is_number() { return numbered(x.as_u64() ?? 256) }
+    if x.is_object() {
+        let one = x.get_view(mode) ?? fail ThemeFault { text: "a colour has no \"$mode\"" }
+        return old_colour(one, v, mode, steps + 1)?
+    }
+    let name = x.as_str() ?? fail ThemeFault { text: "a colour is neither a text nor a number" }
+    if name == "none" || name == "transparent" || name.starts_with("#") { return colour(name)? }
+    for part in ["defs", "theme"] {
+        if v.get_view(part) is .Some(d) { if d.get_view(name) is .Some(next) { return old_colour(next, v, mode, steps + 1)? } }
+    }
+    fail ThemeFault { text: "there is no colour \"$name\"" }
+}
+
+priv fn new_row(v: std.json.Value, mode: str) -> Vec<u32> fails { ThemeFault } {
+    let out: Vec<u32> = []
+    for path in NEW { out.push(new_colour(path, v, mode, 0)?) }
+    out.push(CLEAR)
+    out.push(CLEAR)
+    out
+}
+
+/// What a theme of the newest format says at a path such as `text.base`, for one mode or else for both.
+priv fn said_at(v: std.json.Value, mode: str, path: str) -> Option<str> {
+    for layer in [mode.clone(), "base"] {
+        let at = v.get_view(layer)
+        for part in path.split(".") { at = if at is .Some(x) { x.get_view(part) } else { .None } }
+        if at is .Some(x) { if x.as_str() is .Some(s) { return .Some(s) } }
+    }
+    .None
+}
+
+/// A colour of the newest format. Values that start with a dollar sign name another place, and a hue can
+/// stand for another hue.
+priv fn new_colour(path: str, v: std.json.Value, mode: str, steps: u64) -> u32 fails { ThemeFault } {
+    if steps > MOST_STEPS { fail ThemeFault { text: "the colour \"$path\" leads back to itself" } }
+    let parts = path.split(".")
+    if parts.len() == 3 && parts[0] == "hue" {
+        if said_at(v, mode, "hue.${parts[1]}") is .Some(other) { return new_colour("${other.replace("$$", "")}.${parts[2]}", v, mode, steps + 1)? }
+    }
+    let said = said_at(v, mode, path) ?? {
+        // What a theme may leave out, and what is there instead.
+        let other = if path == "text.muted" { "text.base" } else if parts[parts.len() - 1].starts_with("$$") { "${path[..path.rfind(".") ?? 0]}.base" } else { "" }
+        if other.is_empty() { fail ThemeFault { text: "the colour \"$path\" is missing" } }
+        return new_colour(other, v, mode, steps + 1)?
+    }
+    if said.starts_with("$$") { new_colour(said[1..].clone(), v, mode, steps + 1)? } else { colour(said)? }
+}

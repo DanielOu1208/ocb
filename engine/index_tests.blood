@@ -1,0 +1,142 @@
+namespace engine
+
+priv fn listed(paths: [str]) -> Vec<PathList> {
+    let l = PathList {}
+    for p in paths { l.add(p) }
+    [l]
+}
+
+/// Everything in a list, sorted.
+priv fn all_in(l: PathList) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..l.len() { out.push(std.text.from_utf8_lossy(l.path(i))) }
+    out.sort()
+    out
+}
+
+priv fn files_of_folder(root: str) -> Vec<str> needs { std.sys.Fs } { all_in(list_files(root, "", "", { _ => true }).0) }
+
+test "a name counts for more than its folders, and a beginning for more than a middle" {
+    let l = listed(["src/", "src/app.ts", "app.blood", "app_tests.blood", "lib/", "lib/apple/", "lib/apple/pie.md", "lib/wrapper.ts", "docs/", "docs/a-p-p.md", "zapp.txt", "src/mentions_tests.blood", "src/mention.ts", "lib/useAppState.ts"])
+    let found = find_paths(l, "app", .Any, 20)
+    assert found.slice(0, 5) == ["app.blood", "src/app.ts", "lib/apple/", "app_tests.blood", "lib/useAppState.ts"]
+    assert found.contains("zapp.txt") && found.contains("docs/a-p-p.md") && found.contains("lib/apple/pie.md")
+    assert !found.contains("docs/")
+    // Letters in the right order are enough, and capitals make no difference.
+    assert find_paths(l, "mntst", .Any, 1) == ["src/mentions_tests.blood"]
+    assert find_paths(l, "APPSTATE", .Any, 1) == ["lib/useAppState.ts"]
+    // With a `/` it is about the folders too.
+    assert find_paths(l, "src/app", .Any, 1) == ["src/app.ts"]
+    assert find_paths(l, "src/", .Any, 1) == ["src/"]
+    assert find_paths(l, "le/pi", .Any, 1) == ["lib/apple/pie.md"]
+    assert find_paths(l, "nothing like it", .Any, 20).is_empty()
+}
+
+test "files and folders can be asked for apart, and only so many" {
+    let l = listed(["a/", "a/b/", "a/b/c.txt", "z.txt", ".env", ".git-notes/", ".git-notes/x"])
+    assert find_paths(l, "", .Any, 20) == ["a/", "z.txt", ".env", ".git-notes/", "a/b/", ".git-notes/x", "a/b/c.txt"]
+    assert find_paths(l, "", .Folder, 20) == ["a/", ".git-notes/", "a/b/"]
+    assert find_paths(l, "", .File, 2) == ["z.txt", ".env"]
+    assert find_paths([], "x", .Any, 5).is_empty()
+}
+
+test "accents, wide characters and signs in names are found" {
+    // The second is written with a mark of its own, as the Finder does.
+    let l = listed(["Caf\u{e9}.md", "re\u{301}sume\u{301}.txt", "\u{6f22}\u{5b57}/\u{6587}\u{66f8} 1.txt", "it's \"it\".txt", "a#b@c.txt", "100% + more.txt"])
+    assert find_paths(l, "caf\u{e9}", .Any, 1) == ["Caf\u{e9}.md"] && find_paths(l, "cafe", .Any, 1) == ["Caf\u{e9}.md"]
+    assert find_paths(l, "r\u{e9}sum\u{e9}", .Any, 1) == ["re\u{301}sume\u{301}.txt"]
+    assert find_paths(l, "\u{6587}\u{66f8}", .Any, 1) == ["\u{6f22}\u{5b57}/\u{6587}\u{66f8} 1.txt"]
+    // Half of one character and half of the next are not a character.
+    assert find_paths(l, "\u{6f58}", .Any, 1).is_empty()
+    assert find_paths(l, "it's", .Any, 1) == ["it's \"it\".txt"] && find_paths(l, "#b@", .Any, 1) == ["a#b@c.txt"] && find_paths(l, "100%", .Any, 1) == ["100% + more.txt"]
+}
+
+test "what a project ignores is not listed, and links are not followed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("index")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.sys.Fs.resolve(t.path())?
+        for d in ["p/.git", "p/src/deep", "p/node_modules/x", "p/empty", "p/only-ignored", "outside"] { std.sys.Fs.make_dir_all("$root/$d")? }
+        for f in ["p/.gitignore", "p/a.txt", "p/src/deep/b.txt", "p/node_modules/x/i.js", "p/only-ignored/x.log", "p/.env", "p/.git/config", "p/wide 漢字 #1 @x 'q\".txt", "outside/secret.txt"] {
+            std.sys.write_text("$root/$f", if f.ends_with("gitignore") { "node_modules/\n*.log\n" } else { "x" })?
+        }
+        std.sys.Fs.symlink("$root/outside", "$root/p/out")?
+        std.sys.Fs.symlink("$root/outside/secret.txt", "$root/p/secret")?
+        std.sys.Fs.symlink("$root/p", "$root/p/src/round")?
+        std.sys.Fs.symlink("$root/p/loop", "$root/p/loop")?
+        assert files_of_folder("$root/p") == [".env", ".gitignore", "a.txt", "src/", "src/deep/", "src/deep/b.txt", "wide 漢字 #1 @x 'q\".txt"]
+        // Without a repository `.gitignore` means nothing, as in OpenCode.
+        std.sys.Fs.remove_tree("$root/p/.git")?
+        assert files_of_folder("$root/p").contains("node_modules/x/i.js")
+        // The home directory is listed without the folders that macOS asks about.
+        std.sys.Fs.make_dir_all("$root/p/Documents")?
+        std.sys.Fs.make_dir_all("$root/p/src/Documents")?
+        for f in ["Documents/mine", "src/Documents/work"] { std.sys.write_text("$root/p/$f", "x")? }
+        let home = all_in(list_files("$root/p", "$root/p", "", { _ => true }).0)
+        assert home.contains("src/Documents/work") && home.contains("Documents/mine") == !(std.os.target() is .MacOs)
+        assert files_of_folder("$root/none").is_empty()
+    }
+}
+
+/// Asks for files until the list is whole.
+priv fn finds(mut p: Person, query: str) -> Vec<str> {
+    while true {
+        let v = p.get("/api/fs/find?limit=20&query=${ocb.encoded(query)}")
+        let data = v.get("data") ?? std.json.Value.Null
+        let out: Vec<str> = []
+        for i in 0..data.len() { if data.at_view(i) is .Some(e) { out.push("${ocb.text_at(e, "path")} ${ocb.text_at(e, "type")}") } }
+        if !ocb.flag_at(v, "scanning") { return out }
+        if p.sees("fs.indexed").is_null() { return ["never listed"] }
+    }
+    []
+}
+
+test "the engine lists files when somebody asks, and again when the list is old" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all("${t.path()}/src")?
+        std.sys.write_text("${t.path()}/src/one.txt", "1")?
+        perform(stage_setup(t.path(), false)) { mut p =>
+            assert p.count("fs.indexed") == 0
+            assert finds(mut p, "one") == ["src/one.txt file"]
+            assert finds(mut p, "").contains("src/ directory")
+            assert p.count("fs.indexed") == 1
+            assert p.ask("GET", "/api/fs/find?query=src&type=file", "").1.contains("src/one.txt") && !p.ask("GET", "/api/fs/find?query=src&type=file", "").1.contains("directory\"}")
+            // A prompt that is sent ends the search, and the next one looks again.
+            let _ = p.does("hi")
+            assert finds(mut p, "one") == ["src/one.txt file"] && p.count("fs.indexed") == 2
+            // Another folder has a list of its own.
+            let other = p.get("/api/fs/find?query=&location%5Bdirectory%5D=${ocb.encoded("${t.path()}/src")}")
+            assert ocb.flag_at(other, "scanning")
+            let _ = p.sees("fs.indexed")
+            assert p.ask("GET", "/api/fs/find?query=&location%5Bdirectory%5D=${ocb.encoded("${t.path()}/src")}", "").1.contains("\"data\":[{\"path\":\"one.txt\"")
+            let list = p.ask("GET", "/api/fs/list?path=src", "")
+            assert list.0 == 200 && list.1.contains("\"data\":[{\"path\":\"src/one.txt\",\"type\":\"file\"}") && p.ask("GET", "/api/fs/list?path=nowhere", "").0 == 404 && p.ask("POST", "/api/fs/find", "{}").0 == 404
+        }
+    }
+}
+
+test "a list that is old is used once more while it is made anew" {
+    let x = FileIndex {}
+    let (none, due) = x.take_out("/p", 5)
+    assert none.is_empty() && due
+    let edition = x.edition
+    x.put_back(edition, none)
+    assert !x.take_out("/p", 6).1
+    // It is there before the end of the first look.
+    assert x.grow(edition, listed(["a"])[0]) && x.finish(edition, listed(["b"])[0], false, 100)
+    let (some, again) = x.take_out("/p", 100 + INDEX_AGE_MS - 1)
+    assert find_paths(some, "", .Any, 9) == ["a", "b"] && !again
+    x.put_back(edition, some)
+    let (old, late) = x.take_out("/p", 100 + INDEX_AGE_MS)
+    assert old.len() == 2 && late
+    // The new list came while the old one was searched.
+    assert x.finish(edition, listed(["c"])[0], false, 200)
+    x.put_back(edition, old)
+    assert x.lists.len() == 1 && find_paths(x.lists, "", .Any, 9) == ["c"]
+    // The same again is no news, and what was found in another folder is dropped.
+    assert !x.finish(x.edition, listed(["c"])[0], false, 300)
+    let _ = x.take_out("/q", 300)
+    assert !x.grow(edition, listed(["d"])[0]) && !x.finish(edition, listed(["d"])[0], false, 400) && x.lists.is_empty()
+}

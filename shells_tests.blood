@@ -1,0 +1,60 @@
+namespace ocb
+
+priv fn shell_news(id: str, sid: str, command: str) -> str { "{\"info\":{\"id\":\"$id\",\"status\":\"running\",\"command\":${quote(command)},\"metadata\":{\"sessionID\":\"$sid\"},\"time\":{\"started\":5}}}" }
+
+test "commands that run are counted under the prompt and listed, and can be ended there" {
+    let a = opened()
+    let _ = event(mut a, "shell.created", shell_news("sh_1", "ses_1", "npm run dev\nsecond line"))
+    let _ = event(mut a, "shell.created", shell_news("sh_9", "ses_other", "elsewhere"))
+    assert screen(mut a, 110, 30).contains("↓ 1 shell")
+    let _ = event(mut a, "shell.created", shell_news("sh_2", "ses_1", "make watch"))
+    assert screen(mut a, 110, 30).contains("↓ 2 shells")
+    // Down opens the list of commands when no subagent is at work.
+    let _ = press(mut a, terminal.KEY_DOWN)
+    assert a.menu == .Shells && [i.label.clone() for i in a.items] == ["npm run dev", "make watch"]
+    assert screen(mut a, 110, 30).contains("output enter   kill ctrl+d   tabs ←/→")
+    // The other list is a key away, and back again.
+    let _ = press(mut a, terminal.KEY_RIGHT)
+    assert a.menu == .Children
+    let _ = press(mut a, terminal.KEY_LEFT)
+    assert a.menu == .Shells
+    let _ = press(mut a, terminal.KEY_DOWN)
+    a.outbox.clear()
+    let _ = press(mut a, 'd', terminal.MOD_CTRL)
+    assert a.outbox.len() == 1 && a.outbox[0].method is .Delete && a.outbox[0].path.starts_with("/api/shell/sh_2?")
+    let _ = event(mut a, "shell.exited", r#"{"id":"sh_2","status":"killed"}"#)
+    assert [i.key.clone() for i in a.items] == ["sh_1"]
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .Output && a.read.output is .Some(o) && o.id == "sh_1"
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    let _ = event(mut a, "shell.exited", r#"{"id":"sh_1","exit":0,"status":"exited"}"#)
+    assert !screen(mut a, 110, 30).contains("shell")
+    let _ = press(mut a, terminal.KEY_DOWN)
+    assert a.menu == .Children
+}
+
+test "commands that an OpenCode server had before are asked for with the list" {
+    let a = opened()
+    let _ = event(mut a, "shell.created", shell_news("sh_1", "ses_1", "gone meanwhile"))
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let about = ""
+    for r in a.outbox { if r.path.starts_with("/api/shell?") { about = r.about.clone() } }
+    let _ = a.on(.Reply { tag: .Area, status: 200, body: r#"{"data":[{"id":"sh_7","status":"running","command":"old one","metadata":{"sessionID":"ses_1"},"time":{"started":1}}]}"#, about })
+    assert [i.label.clone() for i in a.items] == ["old one"]
+}
+
+test "ctrl+b moves what a turn waits for to the background, and only moves the caret when nothing runs" {
+    let a = opened()
+    assert a.press('b', terminal.MOD_CTRL) == .Runs { id: "input.move.left" }
+    let _ = event(mut a, "session.execution.started", r#"{"sessionID":"ses_1"}"#)
+    a.outbox.clear()
+    let _ = press(mut a, 'b', terminal.MOD_CTRL)
+    assert a.outbox.len() == 1 && a.outbox[0].path == "/api/session/ses_1/background"
+}
+
+test "the end of a command in the background is a row with what it was" {
+    let a = opened()
+    let text = quote("<background-result kind=\"shell\" id=\"sh_1\" state=\"completed\" command=\"make > a.txt\">\nok\n</background-result>")
+    let _ = event(mut a, "session.inbox.enqueued", "{\"sessionID\":\"ses_1\",\"inboxID\":\"msg_9\",\"item\":{\"type\":\"synthetic\",\"payload\":{\"text\":$text,\"description\":\"make > a.txt\"},\"delivery\":\"steer\"}}")
+    assert screen(mut a, 110, 30).contains("↳ Shell finished · make > a.txt")
+}

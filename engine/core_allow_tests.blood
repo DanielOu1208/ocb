@@ -1,0 +1,366 @@
+namespace engine
+
+priv fn asks_shell(command: str, pattern: str) -> Gate { Gate { action: "shell", resources: [command.clone()], save: [pattern.clone()] } }
+
+test "rules cover a call only when they allow all it needs" {
+    let rules: Vec<(str, str)> = [("shell", "git status *"), ("external_directory", "/etc/hosts")]
+    assert allowed(asks_shell("git status -s", "git status *"), rules)
+    assert !allowed(Gate { action: "read", resources: ["git status x"], save: [] }, rules)
+    assert !allowed(asks_shell("git status; rm x", "git status; rm x"), rules)
+    assert allowed(Gate { action: "external_directory", resources: ["/etc/hosts"] }, rules)
+}
+
+priv fn guarded(replies: Vec<Vec<StageAct>>) -> Stage {
+    Stage { replies: replies.clone(), tools: [StageTool { name: "shell" }, StageTool { name: "read" }, StageTool { name: "write" }] }
+}
+
+priv const STATUS: str = "{\"command\":\"git status\"}"
+
+test "a call waits for permission and runs once allowed" {
+    let first = guarded([calling([("shell", STATUS)])])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false).asking("{\"shell\":\"ask\"}")) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "status")
+            let ask = p.sees("permission.asked")
+            let id = ocb.text_at(ask, "id")
+            assert ocb.text_at(ask, "sessionID") == sid
+            let shown = ocb.ask_of(ask)
+            assert shown.action == "shell" && shown.resources == ["git status"] && !shown.save.is_empty()
+            assert under(ask, "source", "type") == "tool"
+            // Nothing ran, and other calls are answered meanwhile.
+            assert p.get("/api/session/$sid/permission").get_view("data") is .Some(_)
+            let waiting = p.ask("GET", "/api/permission/request", "").1
+            assert waiting.contains(id)
+            assert p.post("/api/session/$sid/permission/nope/reply", "{\"decision\":\"once\"}").0 == 404
+            assert p.post("/api/session/$sid/permission/$id/reply", "{\"decision\":\"maybe\"}").0 == 400
+            assert p.post("/api/session/$sid/permission/$id/reply", "{\"decision\":\"once\"}") == (204, "")
+            assert ocb.text_at(p.sees("permission.replied"), "requestID") == id
+            let _ = p.sees("session.execution.succeeded")
+            assert p.count("session.tool.success") == 1
+            assert p.post("/api/session/$sid/permission/$id/reply", "{\"decision\":\"once\"}").0 == 404
+            // Once is once.
+            Curtain.open { mut s => { s.replies = [calling([("shell", STATUS)])] } }
+            p.says(sid, "again")
+            let _ = p.sees("permission.asked")
+        }
+    }
+}
+
+test "always saves the patterns for this project, also after a restart" {
+    let first = guarded([calling([("shell", STATUS)]), calling([("shell", STATUS)]), [say("ok"), done(.Stop)], calling([("shell", STATUS)])])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        let setup = stage_setup(t.path(), false).asking("{\"shell\":\"ask\"}")
+        perform(setup) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "status")
+            let ask = p.sees("permission.asked")
+            assert p.post("/api/session/$sid/permission/${ocb.text_at(ask, "id")}/reply", "{\"decision\":\"always\"}").0 == 204
+            let _ = p.sees("session.execution.succeeded")
+            assert p.count("permission.asked") == 1
+            assert p.count("session.tool.success") == 2
+        }
+        assert saved_rules(setup.place.data, setup.place.root) == [("shell", "git status *")]
+        assert saved_rules(setup.place.data, "/elsewhere").is_empty()
+        perform(setup) { mut p =>
+            let _ = p.does("status")
+            assert p.count("permission.asked") == 0
+            assert p.count("session.tool.success") == 1
+        }
+    }
+}
+
+test "an always that cannot be saved is told, and the call still runs" {
+    let first = guarded([calling([("shell", STATUS)])])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        let setup = stage_setup(t.path(), false).asking("{\"shell\":\"ask\"}")
+        // A file where the directory should be.
+        std.sys.write_text(setup.place.data, "x")?
+        perform(setup) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "status")
+            let ask = p.sees("permission.asked")
+            let (status, body) = p.post("/api/session/$sid/permission/${ocb.text_at(ask, "id")}/reply", "{\"decision\":\"always\"}")
+            assert status == 500
+            assert body.contains("Could not save")
+            let _ = p.sees("session.execution.succeeded")
+            assert p.count("session.tool.success") == 1
+        }
+    }
+}
+
+test "a rejection fails the call and stops the turn" {
+    let first = guarded([calling([("shell", STATUS), ("shell", "{\"command\":\"git status -s\"}")]), [say("fine"), done(.Stop)]])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false).asking("{\"shell\":\"ask\"}")) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "status")
+            let ask = p.sees("permission.asked")
+            let _ = p.sees("permission.asked")
+            // Typed before the rejection: kept for later, like after an interrupt.
+            p.says(sid, "and then this")
+            let _ = p.post("/api/session/$sid/permission/${ocb.text_at(ask, "id")}/reply", "{\"decision\":\"reject\"}")
+            let failed = p.sees("session.tool.failed")
+            assert under(failed, "error", "message") == "The user declined this tool call"
+            assert under(failed, "error", "type") == "aborted"
+            assert ocb.text_at(p.sees("session.execution.interrupted"), "reason") == "user"
+            // Both were asked for at once, and one no is for both.
+            assert p.count("permission.asked") == 2 && p.count("permission.replied") == 2
+            Curtain.open { mut s => assert_none(s.log) }
+            // The session can go on.
+            p.says(sid, "never mind")
+            let _ = p.sees("session.execution.succeeded")
+            assert p.count("session.execution.started") == 2
+            assert [m.text.clone() for m in saved(sid)] == ["status", "", "and then this", "never mind", ""]
+        }
+    }
+}
+
+priv fn assert_none(log: Vec<str>) { assert log.is_empty() }
+
+test "a rejection with a reason goes back to the model" {
+    let first = guarded([calling([("shell", STATUS)]), [say("fine"), done(.Stop)]])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false).asking("{\"shell\":\"ask\"}")) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "status")
+            let ask = p.sees("permission.asked")
+            let _ = p.post("/api/session/$sid/permission/${ocb.text_at(ask, "id")}/reply", "{\"decision\":\"reject\",\"message\":\"Use jj\"}")
+            let _ = p.sees("session.execution.succeeded")
+            assert saved(sid)[1].pieces[0] is .Tool { state, error, args, .. } && state == .Failed && error == "Use jj" && args == STATUS
+        }
+    }
+}
+
+test "rejecting one of several questions settles them all" {
+    let first = Stage { replies: [calling([("read", "{\"path\":\"a\"}"), ("read", "{\"path\":\"b\"}")])], tools: [StageTool { name: "read" }] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false).asking("{\"read\":\"ask\"}")) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "look")
+            let ask = p.sees("permission.asked")
+            let _ = p.sees("permission.asked")
+            let _ = p.post("/api/session/$sid/permission/${ocb.text_at(ask, "id")}/reply", "{\"decision\":\"reject\"}")
+            let _ = p.sees("session.execution.interrupted")
+            assert p.count("permission.replied") == 2
+            assert p.count("session.tool.failed") == 2
+        }
+    }
+}
+
+test "--auto allows without asking" {
+    let first = guarded([calling([("shell", STATUS)])])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), true).asking("{\"shell\":\"ask\"}")) { mut p =>
+            let _ = p.does("status")
+            assert p.count("permission.asked") == 0
+            assert p.count("session.tool.success") == 1
+        }
+    }
+}
+
+test "a change that is another one since it was shown asks again" {
+    let first = guarded([calling([("write", "{\"path\":\"a.txt\",\"content\":\"new\"}")])])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.write_text("${t.path()}/a.txt", "one")?
+        perform(stage_setup(t.path(), false).asking("{\"edit\":\"ask\"}")) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "status")
+            let ask = p.sees("permission.asked")
+            assert ask.encode().contains("-one")
+            // The file changes while the person looks at the question.
+            std.sys.write_text("${t.path()}/a.txt", "two") ?? ()
+            let _ = p.post("/api/session/$sid/permission/${ocb.text_at(ask, "id")}/reply", "{\"decision\":\"once\"}")
+            let again = p.sees("permission.asked")
+            assert again.encode().contains("-two") && p.count("session.tool.success") == 0
+            let _ = p.post("/api/session/$sid/permission/${ocb.text_at(again, "id")}/reply", "{\"decision\":\"once\"}")
+            let _ = p.sees("session.execution.succeeded")
+            assert p.count("session.tool.success") == 1
+        }
+    }
+}
+
+test "several things are asked for one after the other, and a yes for good settles what waits" {
+    let first = guarded([calling([("read", "{\"path\":\"/etc/hosts\"}")]), [say("ok"), done(.Stop)], calling([("read", "{\"path\":\"/etc/hosts\"}"), ("read", "{\"path\":\"/etc/shells\"}")]), [say("ok"), done(.Stop)]])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false).asking("\"ask\"")) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "look")
+            let ask = p.sees("permission.asked")
+            assert ocb.text_at(ask, "action") == "external_directory"
+            let _ = p.post("/api/session/$sid/permission/${ocb.text_at(ask, "id")}/reply", "{\"decision\":\"once\"}")
+            let next = p.sees("permission.asked")
+            assert ocb.text_at(next, "action") == "read" && p.count("session.tool.success") == 0
+            let _ = p.post("/api/session/$sid/permission/${ocb.text_at(next, "id")}/reply", "{\"decision\":\"once\"}")
+            let _ = p.sees("session.execution.succeeded")
+            // Both wait for the same folder now, and then neither asks to read.
+            p.says(sid, "look again")
+            let one = p.sees("permission.asked")
+            let _ = p.sees("permission.asked")
+            let _ = p.post("/api/session/$sid/permission/${ocb.text_at(one, "id")}/reply", "{\"decision\":\"always\"}")
+            let read = p.sees("permission.asked")
+            assert ocb.text_at(read, "action") == "read"
+            let _ = p.post("/api/session/$sid/permission/${ocb.text_at(read, "id")}/reply", "{\"decision\":\"always\"}")
+            let _ = p.sees("session.execution.succeeded")
+            assert p.count("session.tool.success") == 3
+        }
+    }
+}
+
+test "what was allowed for good can be seen, changed and taken back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(guarded([])) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        let setup = stage_setup(t.path(), false)
+        let data = setup.place.data.clone()
+        save_rule(data, setup.place.root, "shell", "git *", "psv_a")?
+        save_rule(data, setup.place.root, "read", "*", "psv_b")?
+        // From an earlier version, which meant most of them word for word.
+        for (action, pattern) in [("shell", "rm *"), ("shell", "git log *"), ("shell", "make")] { append_log(rules_file(data), log_line { mut w => write_log_rule(mut w, SavedRule { root: setup.place.root.clone(), action: action.clone(), pattern: pattern.clone() }) }, true)? }
+        assert saved_rules(data, setup.place.root) == [("shell", "git *"), ("read", "*"), ("shell", "git log *"), ("shell", "make")]
+        perform(setup) { mut p =>
+            let path = "/api/permission/saved"
+            let list = p.get(path).get("data") ?? .Null
+            assert list.len() == 4 && list.encode().contains("\"id\":\"psv_a\"") && list.encode().contains("\"resource\":\"git *\"")
+            assert p.ask("PATCH", "$path/psv_a", "{\"resource\":\"git push *\"}").1.contains("\"resource\":\"git push *\"")
+            assert p.ask("PATCH", "$path/psv_a", "{\"action\":\"read\",\"resource\":\"*\"}").0 == 409 && p.ask("PATCH", "$path/psv_none", "{\"resource\":\"x\"}").0 == 404
+            assert p.ask("DELETE", "$path/psv_b", "") == (204, "") && p.ask("DELETE", "$path/psv_b", "").0 == 204
+        }
+        assert saved_rules(data, setup.place.root) == [("shell", "git push *"), ("shell", "git log *"), ("shell", "make")]
+    }
+}
+
+// --- Questions ---
+
+priv const TWO_QUESTIONS: str = r#"{"questions":[{"question":"Which colour?","header":"Colour","options":[{"label":"Red","description":"Like blood"},{"label":"Blue","description":"Calm"}]},{"question":"Which sizes?","header":"Sizes","options":[{"label":"S","description":"Small"}],"multiple":true}]}"#
+
+test "a question becomes a form, and the answers go back" {
+    let first = Stage { replies: [calling([("question", TWO_QUESTIONS)])] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false).asking("{\"shell\":\"ask\"}")) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "ask me")
+            let form = p.sees("form.created").get("form") ?? std.json.Value.Null
+            let id = ocb.text_at(form, "id")
+            assert ocb.text_at(form, "sessionID") == sid
+            let fields = form.get("fields") ?? std.json.Value.Null
+            assert fields.len() == 2
+            assert under(fields, "x", "y") == ""
+            assert p.ask("GET", "/api/form", "").1.contains(id)
+            assert p.ask("GET", "/api/session/$sid/form", "").1.contains("\"type\":\"multiselect\"")
+            let path = "/api/session/$sid/form/$id/reply"
+            assert p.post(path, "{\"answer\":{\"q0\":[\"Red\"]}}") == (400, "{\"_tag\":\"FormInvalidAnswerError\",\"id\":\"$id\",\"message\":\"Expected string for form field: q0\"}")
+            assert p.post(path, "{\"answer\":{\"q9\":\"x\"}}").0 == 400
+            assert p.post(path, "{}").0 == 400
+            assert p.post(path, "{\"answer\":{\"q0\":\"Green, please\",\"q1\":[\"S\",\"L\"]}}").0 == 204
+            assert under(p.sees("form.replied"), "answer", "q0") == "Green, please"
+            let _ = p.sees("session.execution.succeeded")
+            let .Tool { text, metadata, .. } = saved(sid)[1].pieces[0] else { return }
+            assert text == "User has answered your questions: \"Which colour?\"=\"Green, please\", \"Which sizes?\"=\"S, L\". You can now continue with the user's answers in mind."
+            assert metadata == "{\"answers\":[[\"Green, please\"],[\"S\",\"L\"]]}"
+            assert p.post(path, "{\"answer\":{}}").0 == 404
+        }
+    }
+}
+
+test "a dismissed question stops the turn, one with a message does not" {
+    let first = Stage { replies: [calling([("question", TWO_QUESTIONS)]), calling([("question", TWO_QUESTIONS)])] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false).asking("{\"shell\":\"ask\"}")) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "ask me")
+            let one = under(p.sees("form.created"), "form", "id")
+            assert p.ask("DELETE", "/api/session/$sid/form/$one", "").0 == 204
+            assert ocb.text_at(p.sees("form.cancelled"), "id") == one
+            assert under(p.sees("session.tool.failed"), "error", "message") == "The user dismissed this question"
+            let _ = p.sees("session.execution.interrupted")
+            p.says(sid, "ask me again")
+            let two = under(p.sees("form.created"), "form", "id")
+            assert p.ask("DELETE", "/api/session/$sid/form/$two?message=Nobody%20is%20here", "").0 == 204
+            assert under(p.sees("session.tool.failed"), "error", "message") == "Nobody is here"
+            let _ = p.sees("session.execution.succeeded")
+        }
+    }
+}
+
+test "malformed questions fail the call" {
+    let first = Stage { replies: [calling([("question", "{\"questions\":[]}"), ("question", "{\"questions\":\"what\"}")])] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), false).asking("{\"shell\":\"ask\"}")) { mut p =>
+            let _ = p.does("ask me")
+            assert p.count("form.created") == 0
+            assert p.count("session.tool.failed") == 2
+        }
+    }
+}
+
+test "a rule that is written while a question waits counts for that call" {
+    let first = guarded([calling([("shell", STATUS)]), [say("fine"), done(.Stop)]])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.write_text("${t.path()}/opencode.json", "{\"permission\":{\"bash\":\"ask\"}}")?
+        perform(stage_setup(t.path(), false)) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "status")
+            let ask = p.sees("permission.asked")
+            std.sys.write_text("${t.path()}/opencode.json", "{\"permission\":{\"bash\":{\"*\":\"ask\",\"git *\":\"deny\"}}}") ?? ()
+            let _ = p.post("/api/session/$sid/permission/${ocb.text_at(ask, "id")}/reply", "{\"decision\":\"once\"}")
+            let _ = p.sees("session.execution.succeeded")
+            assert saved(sid)[1].pieces[0] is .Tool { state, .. } && state == .Failed
+            Curtain.open { mut s => { assert_none(s.log) } }
+        }
+    }
+}
+
+test "--auto does not answer what has to be asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(guarded([])) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_hub(stage_setup(t.path(), true)) { h =>
+            let r = Run { sid: "ses_a", slot: 0, place: h.setup.place.clone(), messages: [], system: "", system_for: "" }
+            // Stopped already, a call that is asked for ends right away.
+            h.slots[0].set(true)
+            let deploy = Gate { action: "deploy", resources: ["live"] }
+            assert h.permit(r, "msg_a", "call_a", deploy) is .Free
+            assert h.permit(r, "msg_a", "call_a", Gate { metadata: "{\"required\":true}", ..deploy.clone() }) is .Stopped { .. }
+            assert h.permit(r, "msg_a", "call_a", Gate { metadata: "{\"required\":false}", ..deploy.clone() }) is .Free
+        }
+    }
+}
+
+test "a command runs in the folder that a call names as `cwd`" {
+    let first = guarded([calling([("shell", "{\"command\":\"rm x\",\"cwd\":\"build\"}")]), [say("fine"), done(.Stop)]])
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), true)) { mut p =>
+            let _ = p.does("go")
+            Curtain.open { mut s => { assert s.log.len() == 2 && s.log[0].contains("\"workdir\":\"build\"") && !s.log[0].contains("cwd") } }
+        }
+    }
+}

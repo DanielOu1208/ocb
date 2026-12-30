@@ -1,0 +1,523 @@
+namespace ocb
+
+// What is typed: the prompt, the lists above it and the list of all commands. `editing.blood` has the keys of the
+// text box, `drafts.blood` earlier prompts and those put away, `submit.blood` sending, `waiting.blood` prompts that
+// come back, `folders.blood` what `/cd` offers, and `alerts.blood` what the terminal is told.
+
+/// What this part keeps.
+pub struct ComposeState {
+    /// Where selecting began, and whether the mouse is doing it.
+    pub marked: Option<Marked> = .None
+    pub pulls: bool = false
+    /// Where the caret was before each edit that can be undone, and before the one that is being made.
+    pub carets: Vec<u64> = []
+    pub caret_was: u64 = 0
+    /// The column and row on the screen where the text of the prompt begins.
+    pub lies: Option<(u64, u64)> = .None
+    /// Whether what is typed is a command for the shell.
+    pub shell: bool = false
+    /// The session that the text in the box was typed in.
+    pub typed_in: str = ""
+    /// Prompts from before, the newest last, how many of them Up has gone back, and what was typed before that.
+    pub past: Vec<Draft> = []
+    pub back: u64 = 0
+    pub begun: Option<Draft> = .None
+    pub past_read: bool = false
+    /// Prompts that were put away, the newest last, and the one that the next Ctrl+D deletes.
+    pub stash: Vec<Stashed> = []
+    pub doomed: str = ""
+    pub out: Vec<Outgoing> = []
+    /// What `put_back` put into the box, and where.
+    pub put: Vec<(u64, str)> = []
+    pub returning: Option<Returning> = .None
+    /// What has to be done with files and programs after this key.
+    pub chores: Vec<Chore> = []
+    /// The person's editor, once it was looked up, and the file it has now.
+    pub editor: Option<str> = .None
+    pub editing: str = ""
+    /// The time of day after the last key, in milliseconds.
+    pub now: u64 = 0
+    /// Which of the examples stands in the empty prompt.
+    pub example: u64 = 1
+    pub folders: Folders = Folders {}
+    /// The person's home folder, the branch that is checked out where the session works, for which folder that is
+    pub branch: str = ""
+    pub branch_dir: str = ""
+    pub look: bool = true
+    /// The file that is open in the person's editor.
+    pub beside: BesideState = BesideState {}
+    /// Whether the window is not looked at, as far as the terminal says so.
+    pub blurred: bool = false
+    pub alerts: Vec<Alert> = []
+    /// Whether it was told that there are no sounds.
+    pub silent: bool = false
+    pub told: u64 = 0
+    /// The title and the form of the caret that the terminal knows.
+    pub titled: str = ""
+    pub caret: str = ""
+}
+
+/// Something to do outside the program.
+pub enum Chore {
+    /// Saves a prompt for Up, or reads those that were saved and goes to the last one.
+    Remember { draft: Draft }
+    Recall
+    /// Reads what was put away, puts a prompt away, or takes one out: the last one, or the one given. Only
+    /// `keep` puts it into the box.
+    ReadStash
+    Stash { draft: Draft }
+    Take { which: Option<Stashed>, keep: bool }
+    /// Lists the waiting prompts again, once the chat knows of a change.
+    Refill
+    /// Has the pictures of a prompt that comes back outlive its message.
+    Keep { draft: Draft }
+    /// Opens the editor with a text, or reads what came of it.
+    Edit { text: str }
+    Edited
+}
+
+/// Runs one of this part's commands. `None` when it does nothing.
+fn App.compose_run(mut a: App, id: str, text: str) -> Option<tui.Action> {
+    if is_edit(id) { return if a.edit_run(id) { .Some(.Redraw) } else { .None } }
+    match id {
+        "command.palette.show" => a.show(.Commands),
+        "app.exit" => return .Some(.Quit),
+        "terminal.suspend" => { a.away = .Asleep; return .Some(.Quit) },
+        // What is selected is copied first.
+        "prompt.clear" => if a.selected().is_some() { a.copy_text(a.selected_text(), "Copied to clipboard") } else { a.clear_prompt() },
+        "prompt.paste" => a.look_at(""),
+        "prompt.shell" => { a.compose.shell = true; a.compose.example += 1 },
+        "prompt.shell.exit" => { a.compose.shell = false },
+        "prompt.history.previous" | "prompt.history.next" => a.go_through(id == "prompt.history.previous"),
+        "input.submit" | "prompt.submit" => return .Some(if a.submit_soon() { .Redraw } else if a.submit() { .Quit } else { .Redraw }),
+        "prompt.queue" => {
+            // From the slash menu only what the server runs can wait.
+            if a.menu == .Slash {
+                if a.at >= a.items.len() || !a.commands.any({ c => c.key == a.items[a.at].key }) { return .Some(.None) }
+                let _ = a.pick(a.at)
+            }
+            if a.menu.is_inline() { return .Some(.None) }
+            let _ = a.submit(true)
+        },
+        "prompt.images.view" => a.tell(.Info, "Pictures cannot be shown here yet"),
+        "prompt.editor" => { a.compose.chores.push(.Edit { text: a.draft_now().whole().text }); return a.open_editor() },
+        "prompt.editor_context.clear" => a.drop_beside(),
+        "app.toggle.file_context" => a.set_option("prompt.editor", .Bool(!a.options.editor)),
+        "prompt.stash" => a.compose.chores.push(.Stash { draft: a.draft_now() }),
+        "prompt.stash.pop" => a.compose.chores.push(.Take { which: .None, keep: true }),
+        "prompt.stash.list" => a.show(.Stash),
+        "stash.delete" => a.doom_stashed(),
+        "session.queued_prompts" => a.show(.Queued),
+        "queued_prompt.undo" | "queued_prompt.delete" => { if a.at < a.items.len() { let key = a.items[a.at].key.clone(); a.cancel_waiting(key, id == "queued_prompt.undo") } },
+        "session.cd" => a.change_folder(text),
+        "terminal.title.toggle" => a.set_option("terminal.title", .Bool(!a.options.title)),
+        "app.toggle.paste_summary" => a.set_option("prompt.paste", .Str(if a.options.paste == "full" { "compact" } else { "full" })),
+        "dialog.select.submit" | "prompt.autocomplete.select" => return .Some(a.pick(a.at)),
+        // Tab goes on into a folder. Everywhere else it is the same as Enter.
+        "prompt.autocomplete.complete" => { if !(a.menu == .Files && a.open_folder()) && !(a.menu == .Folders && a.enter_folder()) { return .Some(a.pick(a.at)) } },
+        "prompt.autocomplete.hide" => a.close_menu(),
+        "dialog.select.prev" | "prompt.autocomplete.prev" => a.move_pick(1, true),
+        "dialog.select.next" | "prompt.autocomplete.next" => a.move_pick(1, false),
+        "dialog.select.page_up" => a.move_pick(10, true),
+        "dialog.select.page_down" => a.move_pick(10, false),
+        "dialog.select.home" => a.scroll(a.items.len(), true),
+        "dialog.select.end" => a.scroll(a.items.len(), false),
+        "dialog.prompt.submit" => {
+            let (m, typed) = (a.menu, a.filter.text().clone())
+            a.menu = .None
+            return .Some(a.part_picked(m, typed))
+        },
+        _ => return .None,
+    }
+    .Some(.Redraw)
+}
+
+/// Whether one of this part's commands can be used now.
+fn App.compose_ready(a: App, id: str) -> bool {
+    let typing = a.menu == .None || a.menu.is_inline()
+    match id {
+        "command.palette.show" | "app.exit" | "prompt.submit" | "prompt.editor" | "session.cd" | "terminal.title.toggle" | "app.toggle.paste_summary" | "app.toggle.file_context" => true,
+        "prompt.editor_context.clear" => a.open_file().is_some(),
+        "terminal.suspend" => std.os.target() is .MacOs,
+        "prompt.clear" => !a.input.is_empty(),
+        "prompt.paste" | "input.submit" => true,
+        "prompt.shell" => !a.compose.shell && a.input.is_empty() && a.menu == .None,
+        "prompt.shell.exit" => a.compose.shell,
+        // In a subagent's session the keys lead out of it.
+        "prompt.history.previous" => a.input.caret() > 0 || (a.can_recall(true) && a.parent_of(a.chat.sid).is_empty()),
+        "prompt.history.next" => a.input.caret() < a.input.text().len() || a.can_recall(false),
+        // It is in the list of commands all the time.
+        "prompt.queue" => !a.input.is_empty() || a.menu == .Commands,
+        "prompt.images.view" => a.mentions.chips.list.any({ m => m.what is .Pasted { mime, .. } && mime.starts_with("image/") }),
+        "prompt.stash" => !a.input.is_empty() && !a.mentions.data.is_empty(),
+        "prompt.stash.pop" | "prompt.stash.list" => !a.compose.stash.is_empty(),
+        "stash.delete" => a.menu == .Stash,
+        "session.queued_prompts" => a.chat.messages.any({ m => m.queued && m.later }),
+        "queued_prompt.undo" | "queued_prompt.delete" => a.menu == .Queued,
+        "dialog.select.prev" | "dialog.select.next" | "dialog.select.page_up" | "dialog.select.page_down" | "dialog.select.home" | "dialog.select.end" | "dialog.select.submit" => a.menu.is_list(),
+        "dialog.prompt.submit" => !typing && !a.menu.is_list(),
+        "prompt.autocomplete.prev" | "prompt.autocomplete.next" | "prompt.autocomplete.hide" | "prompt.autocomplete.select" | "prompt.autocomplete.complete" => a.menu.is_inline(),
+        _ => is_edit(id),
+    }
+}
+
+/// The title of a command when it says more than the table, such as "Hide sidebar".
+fn App.compose_title(a: App, id: str) -> Option<str> {
+    match id {
+        "terminal.title.toggle" => .Some(if a.options.title { "Disable terminal title" } else { "Enable terminal title" }),
+        "app.toggle.file_context" => .Some(if a.options.editor { "Disable file context" } else { "Enable file context" }),
+        "app.toggle.paste_summary" => .Some(if a.options.paste == "full" { "Enable paste summary" } else { "Disable paste summary" }),
+        _ => .None,
+    }
+}
+
+fn App.compose_look(a: App, m: Menu) -> ListLook {
+    match m {
+        .Stash => ListLook { title: "Stash", foot: "delete ${a.shown_keys("stash.delete")}", ranked: true },
+        .Queued => ListLook { title: "Queued prompts", hint: "Search queued prompts", in_title: true, foot: "delete ${a.shown_keys("queued_prompt.delete")}   undo ${a.shown_keys("queued_prompt.undo")}   steer enter" },
+        _ => ListLook { title: "Commands", hint: "Search commands", in_title: true, groups: true },
+    }
+}
+
+fn App.compose_items(a: App, m: Menu) -> Vec<Item> {
+    match m {
+        .Slash => a.slash_items(),
+        .Commands => a.command_items(),
+        .Files => a.file_items(),
+        .Folders => a.folder_items(),
+        .Stash => a.stash_items(),
+        .Queued => a.waiting_items(),
+        _ => [],
+    }
+}
+
+/// A menu of this part has just opened.
+fn App.compose_opened(mut a: App, m: Menu) {
+    a.compose.doomed = ""
+    // Whether there is anything put away decides which commands there are.
+    if m is .Commands | .Stash { a.compose.chores.push(.ReadStash) }
+}
+
+/// Another entry of the open menu is highlighted now.
+fn App.compose_moved(mut a: App, m: Menu) {
+    if a.compose.doomed.is_empty() { return }
+    a.compose.doomed = ""
+    a.refill()
+}
+
+/// An entry was chosen, or a text was typed in a box that asks for one. The menu is closed already.
+fn App.compose_picked(mut a: App, m: Menu, key: str) -> tui.Action {
+    match m {
+        .Files => a.file_picked(key),
+        .Folders => a.folder_picked(key),
+        .Slash => {
+            let own = command_at(key)
+            let takes_text = if own is .Some(i) { COMMANDS[i].text } else { true }
+            // What stands behind the caret stays.
+            if a.input.replace_range(0, a.input.caret(), if takes_text { "/${tidy(if own is .Some(i) { COMMANDS[i].slash } else { key })} " } else { "" }) { a.after_edit() }
+            if !takes_text { return a.run_command(key) }
+        },
+        .Commands => {
+            if key.starts_with("setting:") { a.show_settings(key[8..].clone()); return .Redraw }
+            if key.starts_with("session:") { a.visit(key[8..].clone()); return .Redraw }
+            return a.run_command(key)
+        },
+        .Stash => { if a.compose.stash.find_index({ s => stash_key(s) == key }) is .Some(i) { a.compose.chores.push(.Take { which: .Some(a.compose.stash[i].clone()), keep: true }) } },
+        .Queued => { a.menu = .Queued; a.change_waiting(key, "steer") },
+        _ => {},
+    }
+    .Redraw
+}
+
+/// The menu was left without choosing anything.
+fn App.compose_left(mut a: App, m: Menu) { a.compose.doomed = "" }
+
+/// A key in an open menu, before those of the table. `None` leaves it to them, and then to the text box.
+fn App.compose_key(mut a: App, m: Menu, code: u32, mods: u8, kind: u8) -> Option<tui.Action> {
+    if m == .Folders && is_key(code, mods, "ctrl+d") && a.forget_folder() { return .Some(.Redraw) }
+    if !m.is_inline() { return .None }
+    let picks = code == terminal.KEY_ENTER && mods == 0 || code == terminal.KEY_TAB && mods == 0
+    if !picks || a.at >= a.items.len() || !a.items[a.at].key.is_empty() { return .None }
+    // Nothing fits, so there is nothing to pick, or not yet. An `@` can also stand for itself: then Enter only
+    // closes the list.
+    if m == .Files && !a.mentions.waiting && !a.mentions.scanning { .None } else { .Some(.None) }
+}
+
+/// A paste into a menu that is not a list, `over` when it was too large to keep. False leaves it to the text box.
+fn App.compose_paste(mut a: App, m: Menu, text: str, over: bool) -> bool {
+    false
+}
+
+/// Draws a menu that is not a list.
+fn App.compose_page(mut a: App, m: Menu, cols: u64, rows: u64, mut v: tui.View<Msg>) {}
+
+/// The answer to what `ask_part` asked. `ok` is false when it was refused, and `body` says why.
+fn App.compose_replied(mut a: App, what: str, ok: bool, body: str, about: str) {
+    match what {
+        "away" => { if ok { a.compose.chores.push(.Edited) } else { a.editor_failed(body) } },
+        "folders" => a.folders_found(ok, body, about),
+        "moved" => a.folder_changed(ok, body, about),
+        "return" => a.returned(ok, body),
+        "waiting" => {
+            if !ok { a.tell(.Error, why_of(body), title: "Failed to $about pending prompt") }
+            else if a.menu == .Queued && (about == "steer" || a.waiting_prompts().len() < 2) { a.menu = .None }
+        },
+        "session" => a.session_found(ok, body, about),
+        _ => {},
+    }
+}
+
+/// An event of the server, about any session. `d` is its data.
+fn App.compose_event(mut a: App, kind: str, d: std.json.Value) {
+    a.note_alert(kind, d)
+    if kind is "session.execution.interrupted" | "session.execution.succeeded" | "session.execution.failed" {
+        a.compose.look = true
+        a.turn_stopped(text_at(d, "sessionID"), kind)
+    }
+    if kind.starts_with("session.inbox.") && a.menu == .Queued { a.compose.chores.push(.Refill) }
+}
+
+/// Notes for the row under the prompt, the most urgent first.
+fn App.compose_notes(a: App) -> Vec<Note> { [] }
+
+/// A time that `wake_in` asked for has come.
+fn App.compose_rang(mut a: App, alarm: Alarm) {
+    if alarm == .Escape { a.armed = false }
+}
+
+/// How long a first Escape counts.
+priv const ESCAPE_MS: u64 = 5_000
+
+/// After every message and key: what has to be done outside the program.
+fn App.compose_tend(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    a.compose.now = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    if a.compose.editor.is_none() {
+        a.compose.editor = .Some(std.sys.Env.var_non_empty("VISUAL") ?? std.sys.Env.var_non_empty("EDITOR") ?? "")
+        a.compose.example = std.perf.now_ns() / 1_000
+    }
+    let dir = a.work_dir()
+    a.tend_beside(dir)
+    if std.mem.replace(mut a.compose.look, false) || dir != a.compose.branch_dir {
+        a.compose.branch = tidy(engine.branch_of(engine.project_of(dir)))
+        a.compose.branch_dir = dir
+    }
+    if a.armed != a.alarms.list.any({ x => x.0 == .Escape }) { if a.armed { a.wake_in(.Escape, ESCAPE_MS) } else { a.hush(.Escape) } }
+    if !a.compose.chores.is_empty() { for c in move std.mem.take(mut a.compose.chores) { a.do_chore(move c) } }
+    // Everything has arrived, and what was pasted into it can be large.
+    if !a.compose.out.is_empty() && a.owed.is_empty() && a.starts.is_empty() { a.compose.out = [] }
+    a.tend_terminal()
+}
+
+priv fn App.do_chore(mut a: App, move c: Chore) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match move c {
+        .Remember { draft } => a.save_past(draft),
+        .Recall => { a.read_past(); a.recall(true) },
+        .ReadStash => { a.read_stash(); if a.menu is .Commands | .Stash { a.refill() } },
+        .Refill => { if a.menu == .Queued { a.refill() } },
+        .Stash { draft } => a.stash_away(draft),
+        .Take { which, keep } => {
+            let got = a.stash_take(which)
+            if keep && got is .Some(d) { a.set_draft(d.clone()) }
+            if a.menu == .Stash { a.refill() }
+        },
+        .Keep { draft } => { keep_for_box(draft, a.mentions.data); a.media_kept() },
+        .Edit { text } => a.write_for_editor(text),
+        .Edited => a.read_edited(),
+    }
+}
+
+/// The entries of the slash menu: the app's own commands, then the server's.
+priv fn App.slash_items(a: App) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for i in 0..COMMANDS.len() {
+        let c = COMMANDS[i]
+        if !c.slash.is_empty() && a.ready(c.id) { out.push(Item { key: c.id.clone(), label: "/${c.slash}", note: if about_command(c.id).is_empty() { a.title_of(c.id) } else { about_command(c.id) }, search: c.aliases.clone() }) }
+    }
+    for c in a.commands { if slash_command(c.key).is_none() { out.push(c.clone()) } }
+    out.sort_by({ x, y => name_order(x.label, y.label) })
+    out
+}
+
+/// Names in the order of a dictionary: capitals only count where nothing else differs.
+priv fn name_order(x: str, y: str) -> std.Ordering {
+    let by = std.text.cmp(lower(x), lower(y))
+    if by == .Equal { std.text.cmp(y, x) } else { by }
+}
+
+// The order in which OpenCode lists its commands in Ctrl+P: those of the prompt, of a session, of its built-in
+// plugins, and of the app. A group comes where its first command does.
+priv const OF_PROMPT: [str; 9] = ["prompt.queue", "prompt.editor_context.clear", "prompt.images.view", "prompt.editor", "prompt.skills", "session.move", "prompt.stash", "prompt.stash.pop", "prompt.stash.list"]
+priv const OF_SESSION: [str; 15] = ["session.rename", "session.timeline", "session.fork", "session.compact", "session.undo", "session.redo", "session.verbosity.cycle", "messages.copy", "session.copy.id", "session.copy", "session.export",
+    "session.queued_prompts", "session.child.first", "session.sidebar.toggle", "session.compaction.toggle"]
+priv const OF_PLUGINS: [str; 4] = ["diff.open", "stats.open", "plugins.list", "session.aside"]
+priv const OF_APP: [str; 23] = ["session.list", "session.new", "session.clear", "open.menu", "session.tab.close", "session.tab.reopen", "model.list", "agent.list", "usage.show", "mcp.list", "variant.cycle", "variant.list", "provider.connect",
+    "opencode.settings", "opencode.status", "location.reload", "opencode.debug", "theme.switch", "theme.switch_mode", "help.show", "docs.open", "app.exit", "project.settings"]
+
+/// The entries of the list of all commands, with those that are suggested on top as well. While something is typed
+/// also the settings, and the session that it is the ID of.
+priv fn App.command_items(a: App) -> Vec<Item> {
+    let (first, all): (Vec<Item>, Vec<Item>) = ([], [])
+    let typed = a.filter.text().trim().clone()
+    for i in a.commands_in_order() {
+        let c = COMMANDS[i]
+        if !c.listed || !a.ready(c.id) { continue }
+        let item = Item { key: c.id.clone(), label: a.title_of(c.id), note: about_command(c.id), group: c.group.clone(), end: std.text.join(a.keys.shown(c.id), ", "), search: "${c.id} ${about_command(c.id)}".trim().clone() }
+        // Without its heading an entry says itself where it belongs.
+        if !typed.is_empty() { item.end = if item.end.is_empty() { item.group.clone() } else { "${item.group} · ${item.end}" } }
+        if a.is_first(c.id) && typed.is_empty() { first.push(Item { group: "Suggested", ..item.clone() }) }
+        all.push(item)
+    }
+    if typed.is_empty() { first.append_move(in_groups(all)); return first }
+    for s in a.words_items(.Settings) { all.push(Item { key: "setting:${s.key}", label: s.label.clone(), group: s.group.clone(), end: "Settings · ${s.group}", search: s.search.clone() }) }
+    if a.compose.folders.session is .Some(s) { if s.key == "session:$typed" { all.push(Item { search: typed, ..s.clone() }) } }
+    all
+}
+
+/// The places of the commands in the table, in the order in which the list shows them. What has no place in
+/// OpenCode's order comes last.
+fn App.commands_in_order(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let parts: Vec<[str]> = if a.chat.sid.is_empty() { [OF_PLUGINS, OF_PROMPT, OF_APP] } else { [OF_PROMPT, OF_SESSION, OF_PLUGINS, OF_APP] }
+    for part in parts { for id in part { if command_at(id) is .Some(i) { out.push(i) } } }
+    for i in 0..COMMANDS.len() { if COMMANDS[i].listed && !out.contains(i) { out.push(i) } }
+    out
+}
+
+/// What stands behind the title of a command.
+priv fn about_command(id: str) -> str { if id == "session.aside" { "One-shot answer from the session's context without adding to the conversation" } else { "" } }
+
+/// Waits with sending while a paste is still looked at. False when there is none.
+priv fn App.submit_soon(mut a: App) -> bool {
+    if a.mentions.looks.is_empty() { return false }
+    a.mentions.sends = true
+    a.tell(.Info, "Sending once the paste is read", ms: WAITING_MS)
+    true
+}
+
+/// Moves up or down in the open list, and from one end to the other.
+fn App.move_pick(mut a: App, by: u64, up: bool) {
+    let n = a.items.len()
+    if n == 0 { return }
+    a.at = if up { if a.at < by { n - 1 } else { a.at - by } } else if a.at + by >= n { 0 } else { a.at + by }
+    a.part_moved()
+}
+
+/// Up and Down in the prompt: by the rows on the screen, then to its start or end, and from there to other prompts.
+priv fn App.go_through(mut a: App, up: bool) {
+    let end = if up { 0 } else { a.input.text().len() }
+    if a.input.caret() == end { a.recall(up); return }
+    a.compose.marked = .None
+    let _ = a.edit_run(if up { "input.move.up" } else { "input.move.down" })
+    if a.aim is .Some(m) && m.moved { return }
+    go_to(mut a.input, end)
+    a.aim = .None
+}
+
+// --- The list of what was put away ---
+
+fn stash_key(s: Stashed) -> str { "${s.at}-${std.hash.xxh64(s.draft.text, 0)}" }
+
+priv fn App.stash_items(a: App) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for s in a.compose.stash {
+        let key = stash_key(s)
+        let doomed = key == a.compose.doomed
+        let rows = s.draft.text.count("\n") + 1
+        out.push(Item { key, label: if doomed { "Press ${a.shown_keys("stash.delete")} again to confirm" } else { stash_name(s.draft.text) }, note: time_since(s.at, a.compose.now), end: if rows > 1 { "~$rows lines" } else { "" }, danger: doomed })
+    }
+    out.reverse()
+    out
+}
+
+/// The first line of a prompt that is not blank.
+priv fn stash_name(text: str) -> str {
+    for l in text.split("\n") { if !l.trim().is_empty() { return fit(tidy(l.trim().clone()), 50) } }
+    ""
+}
+
+/// How long ago something was, in OpenCode's words.
+fn time_since(at: u64, now: u64) -> str {
+    let minutes = (std.num.max(now, at) - at) / 60_000
+    if minutes < 1 { "just now" } else if minutes < 60 { "${minutes}m ago" } else if minutes < 1_440 { "${minutes / 60}h ago" } else { "${minutes / 1_440}d ago" }
+}
+
+/// Deletes the highlighted one with the second press.
+priv fn App.doom_stashed(mut a: App) {
+    if a.at >= a.items.len() { return }
+    let key = a.items[a.at].key.clone()
+    if a.compose.doomed != key { a.compose.doomed = key; a.refill(); return }
+    a.compose.doomed = ""
+    if a.compose.stash.find_index({ s => stash_key(s) == key }) is .Some(i) { a.compose.chores.push(.Take { which: .Some(a.compose.stash[i].clone()), keep: false }) }
+}
+
+// --- The person's editor ---
+
+/// Leaves the terminal to the editor, when there is one.
+priv fn App.open_editor(mut a: App) -> Option<tui.Action> {
+    let words = [w.clone() for w in (a.compose.editor ?? "").split(" ") if !w.is_empty()]
+    if words.is_empty() {
+        a.compose.chores.clear()
+        a.tell(.Error, "Set $$VISUAL or $$EDITOR to open an external editor", title: "Failed to open editor")
+        return .Some(.Redraw)
+    }
+    a.away = .Program { words, dir: a.cwd.clone(), then: .Compose }
+    .Some(.Quit)
+}
+
+/// Writes the prompt into a file for the editor, and has it opened with that.
+priv fn App.write_for_editor(mut a: App, text: str) needs { std.sys.Env, std.sys.Fs } {
+    let dir = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let (pid, seed) = std.sys.Fs.temp_seed("prompt")
+    let env = std.sys.Env.snapshot()
+    let file = "${if dir.ends_with("/") { dir[..dir.len() - 1].clone() } else { dir }}/ocb-$pid-$seed.md"
+    if (try engine.write_private(file, std.bytes.of_str(text))) is .Err(e) {
+        a.away = .None
+        a.again = true
+        a.tell(.Error, tidy(engine.io_text(e)), title: "Failed to open editor")
+        return
+    }
+    a.compose.editing = file.clone()
+    if std.mem.replace(mut a.away, .None) is .Program { words, dir: at, then } {
+        let all = words.clone()
+        // As a shell finds it, but never in the project itself.
+        if !all.is_empty() && !all[0].contains("/") { all[0] = engine.find_program(all[0], at, env) ?? "/usr/bin/${all[0]}" }
+        all.push(file)
+        a.away = .Program { words: all, dir: at.clone(), then }
+    }
+}
+
+/// Takes in what the editor made of the prompt. An empty file changes nothing.
+priv fn App.read_edited(mut a: App) needs { std.sys.Fs } {
+    let file = std.mem.take(mut a.compose.editing)
+    let bytes: Option<std.bytes.Bytes> = (try std.sys.Fs.read_regular_bounded(file, MAX_PASTE)).ok()
+    std.sys.Fs.remove(file) ?? ()
+    let .Some(b) = bytes else { a.tell(.Error, "The file cannot be read", title: "Failed to open editor"); return }
+    let text = without_break(pasted(b.view_of()))
+    if text.is_empty() { return }
+    let old = a.draft_now().whole()
+    let shell = a.compose.shell
+    a.set_draft(Draft { chips: chips_again(text, old.chips), text, shell })
+}
+
+/// The editor could not be started, or ended badly.
+priv fn App.editor_failed(mut a: App, why: str) {
+    a.compose.chores.push(.Edited)
+    let mark = " ended with "
+    let at = why.find(mark) ?? why.len()
+    a.tell(.Error, if at < why.len() { "Editor exited with code ${why[at + mark.len()..]}" } else { why.clone() }, title: "Failed to open editor")
+}
+
+/// A single line without the line break that editors put behind it.
+priv fn without_break(text: str) -> str { if text.ends_with("\n") && text.count("\n") == 1 { text[..text.len() - 1].clone() } else { text.clone() } }
+
+/// The chips whose words still stand in a text that was changed elsewhere, in the order they had.
+priv fn chips_again(text: str, chips: Vec<Chip>) -> Vec<Chip> {
+    let out: Vec<Chip> = []
+    let from: u64 = 0
+    for m in chips {
+        let at = text.find_from(m.text, from) ?? continue
+        out.push(Chip { at, ..m.clone() })
+        from = at + m.text.len()
+    }
+    out
+}

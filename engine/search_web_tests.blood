@@ -1,0 +1,47 @@
+namespace engine
+
+priv const EXA_SAID: str = "Title: First page\nURL: https://one.example/a\nPublished: 2026-11-02T00:00:00.000Z\nHighlights:\nWords of the first page.\nA second line.\n\n---\n\nTitle: Second page\nURL: https://two.example/b\nPublished: N/A\nText: Words of the second.\n\n---\n\nTitle: N/A\nURL: https://three.example/c\nPublished: N/A\nHighlights:\n\n\n---\n\nno address"
+priv const SEARCH_SAID: str = "## [First page](https://one.example/a)\nPublished: 2026-11-02T00:00:00.000Z\n\nWords of the first page.\nA second line.\n\n## [Second page](https://two.example/b)\n\nWords of the second.\n\n## [https://three.example/c](https://three.example/c)"
+
+priv fn read_hits(id: str, body: str) -> str { try { hits_text(hits_in(id, body)?) } catch { NoHits { text, rest_ms } => "$rest_ms $text" } }
+priv fn mcp_says(text: str, more: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":${ocb.quote(text)}}]$more}}" }
+
+test "what the services find reads as OpenCode gives it to models" {
+    assert read_hits("exa", mcp_says(EXA_SAID, "")) == SEARCH_SAID
+    // As events, with something else before the answer, and without the empty line at the end.
+    assert read_hits("exa", "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\nevent: message\r\ndata: ${mcp_says(EXA_SAID, "")}") == SEARCH_SAID
+    let results = r#"[{"url":"https://one.example/a","title":"First page","publish_date":"2026-11-02","excerpts":["Words of the first page.\nA second line."]},{"url":"https://two.example/b","title":"Second page","publish_date":null,"excerpts":["Words of the second."]},{"url":"https://three.example/c","title":null,"excerpts":[]}]"#
+    assert read_hits("parallel", mcp_says("x", ",\"structuredContent\":{\"results\":$results}")) == SEARCH_SAID
+    assert read_hits("firecrawl", mcp_says(r#"{"data":{"web":[{"url":"https://u.example","title":"T","description":"D"}]}}"#, "")) == "## [T](https://u.example)\n\nD"
+    assert read_hits("tinyfish", mcp_says(r#"{"results":[{"url":"https://u.example","title":"T","snippet":"S"}]}"#, "")) == "## [T](https://u.example)\n\nS"
+    assert read_hits("tavily", r#"{"results":[{"url":"https://u.example","title":"","content":"C"}]}"#) == "## [](https://u.example)\n\nC"
+    assert read_hits("perplexity", r#"{"results":[{"url":"https://u.example","title":"T","snippet":"S","date":"2026-11-02T10:00:00+02:00"}]}"#) == "## [T](https://u.example)\nPublished: 2026-11-02T08:00:00.000Z\n\nS"
+    for id in ["exa", "firecrawl", "tinyfish"] { assert read_hits(id, mcp_says("", "")) == "No search results found. Please try a different query." }
+    // A service that has had enough says so in a way that looks like an answer.
+    assert read_hits("exa", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"You have used up the free searches.\"}]}}") == "$QUOTA_REST_MS Web search failed: You have used up the free searches."
+    assert read_hits("exa", "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"message\":\"no\"}}") == "0 " && read_hits("tavily", "<html>") == "0 "
+}
+
+test "each service is asked as OpenCode asks it, and a key only goes where it belongs" {
+    for (id, key, url, header, body) in [
+        ("exa", "", "https://mcp.exa.ai/mcp", "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search_exa\",\"arguments\":{\"query\":\"tea \\\"x\\\"\",\"numResults\":8}}}"),
+        ("exa", "a&b", "https://mcp.exa.ai/mcp?exaApiKey=a%26b", "", ""),
+        ("parallel", "k", "https://search.parallel.ai/mcp", "Authorization: Bearer k", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search\",\"arguments\":{\"objective\":\"tea \\\"x\\\"\",\"search_queries\":[\"tea \\\"x\\\"\"]}}}"),
+        ("tavily", "", "https://api.tavily.com/search", "X-Tavily-Access-Mode: keyless", "{\"query\":\"tea \\\"x\\\"\",\"search_depth\":\"basic\",\"chunks_per_source\":3,\"max_results\":8}"),
+        ("tavily", "k", "https://api.tavily.com/search", "Authorization: Bearer k", ""),
+        ("perplexity", "k", "https://api.perplexity.ai/search", "Authorization: Bearer k", "{\"query\":\"tea \\\"x\\\"\",\"max_results\":8}"),
+        ("tinyfish", "k", "https://agent.tinyfish.ai/mcp", "X-API-Key: k", ""),
+    ] {
+        let found = searchers().find({ x => x.id == id })
+        let .Some(x) = found else { assert false; continue }
+        let got = search_request(x, key, "tea \"x\"")
+        assert got.0 == url && (body.is_empty() || got.2 == body)
+        assert if header.is_empty() { got.1.len() == 2 } else { got.1.len() == 3 && got.1[2] == header }
+    }
+}
+
+test "the settings say which service searches, or that none does" {
+    for (json, want) in [("false", "off"), ("{\"provider\":\"exa\"}", "exa"), ("{\"provider\":\"random\"}", "random"), ("{\"provider\":false}", "off"), ("{}", ""), ("", ""), ("true", "")] { assert choice_in(json) == want }
+    assert refused_search(HttpHead { status: 429, fields: [("retry-after", "2")] }).rest_ms == 2_000 && refused_search(HttpHead { status: 429 }).rest_ms == 60_000 && refused_search(HttpHead { status: 402 }).rest_ms == QUOTA_REST_MS
+    assert refused_search(HttpHead { status: 401 }).rest_ms == 0 && refused_search(HttpHead { status: 401 }).text == "Web search authentication failed (HTTP 401)" && refused_search(HttpHead { status: 500 }).text == "Web search request failed (HTTP 500)"
+}

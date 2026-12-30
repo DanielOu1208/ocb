@@ -1,0 +1,232 @@
+namespace ocb
+
+priv fn chosen() -> App {
+    let a = App.new("/Users/me/demo", "/Users/me")
+    a.own = .Some(Own.new())
+    let _ = a.on(.Online)
+    let _ = a.on(listed(.Providers, r#"{"data":[{"id":"zai","name":"Z.AI"},{"id":"ant","name":"Anthropic"}]}"#))
+    let _ = a.on(listed(.Models, r#"{"data":[{"id":"glm","providerID":"zai","name":"GLM 5","enabled":true,"limit":{"context":1000000},"variants":[{"id":"low"},{"id":"high"}],"cost":[{"input":0.435,"output":1.5}]},
+        {"id":"op","providerID":"ant","name":"Opus 5.5","enabled":true,"limit":{"context":200000},"cost":[{"input":4,"output":20}]},{"id":"free","providerID":"ant","name":"Gift","enabled":true,"cost":[{"input":0,"output":0}]}]}"#))
+    let _ = a.on(listed(.Agents, r#"{"data":[{"id":"build","name":"Build","mode":"primary"},{"id":"deep","name":"Deep","mode":"primary","model":{"id":"glm","providerID":"zai","variant":"high"}}]}"#))
+    a.set_model("ant", "op")
+    a.outbox.clear()
+    a
+}
+
+priv fn rows_in(a: App) -> str { std.text.join(["${if i.group.is_empty() { "" } else { "${i.group}/" }}${i.label}${if i.note.is_empty() { "" } else { " (${i.note})" }}${i.end}" for i in a.items], ", ") }
+priv fn body_of_last(a: App) -> str { if a.outbox.is_empty() { "" } else { "${a.outbox[a.outbox.len() - 1].path} ${a.outbox[a.outbox.len() - 1].body}" } }
+priv fn answered(what: str, body: str, about: str = "") -> Msg { reply_to(.Area, "Area.Choose\n$what\n$about", 200, body) }
+
+test "the list of models has favourites, those used lately, and then each provider" {
+    let a = chosen()
+    a.show(.Models)
+    assert rows_in(a) == "Anthropic/Opus 5.5, Anthropic/Gift, Z.AI/GLM 5" && a.at == 0
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, 'f', terminal.MOD_CTRL)
+    assert rows_in(a) == "Favorites/Gift (Anthropic)*, Anthropic/Opus 5.5, Z.AI/GLM 5"
+    a.used_model("zai", "glm")
+    a.fill()
+    assert rows_in(a) == "Favorites/Gift (Anthropic)*, Recent/GLM 5 (Z.AI), Anthropic/Opus 5.5"
+    let s = screen(mut a, 100, 30)
+    assert s.contains("Free") && s.contains("unfavorite ctrl+f") && s.contains("connect integration ctrl+a")
+    write(mut a, "glm")
+    assert rows_in(a) == "GLM 5 (Z.AI)" && a.items[0].more == "$$0.44/$$1.5 per 1M · 1M · Reasoning"
+}
+
+test "a model with levels asks for one, and the level is kept for it" {
+    let a = chosen()
+    a.show(.Models)
+    write(mut a, "glm")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .Variants && rows_in(a) == "Default, low, high" && a.chat.model == "glm"
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .None && a.chat.variant == "high" && screen(mut a, 100, 30).contains("GLM 5 Z.AI · high")
+    // Another model has none, and coming back brings it along.
+    a.set_model("ant", "op")
+    assert a.chat.variant == "" && !a.choose_ready("variant.cycle")
+    a.show(.Models)
+    write(mut a, "glm")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .None && a.chat.variant == "high"
+    let _ = press(mut a, 't', terminal.MOD_CTRL)
+    assert a.chat.variant == "" && a.choose.liked.levels == [("zai/glm", "default")]
+    for want in ["low", "high", ""] { let _ = press(mut a, 't', terminal.MOD_CTRL); assert a.chat.variant == want }
+}
+
+test "an agent brings its level, unless the person chose another for the model" {
+    let a = chosen()
+    a.use_agent("deep")
+    assert a.chat.model == "glm" && a.chat.variant == "high"
+    a.use_agent("build")
+    assert a.chat.model == "op" && a.chat.variant == ""
+    a.choose.liked.levels = [("zai/glm", "default")]
+    a.use_agent("deep")
+    assert a.chat.variant == ""
+    a.choose.liked.levels = [("zai/glm", "gone")]
+    a.set_model("zai", "glm")
+    assert a.chat.variant == ""
+}
+
+test "F2 goes through the models used lately, and an open session is told with the next prompt" {
+    let a = chosen()
+    for m in [("zai", "glm"), ("no", "more"), ("ant", "op")] { a.used_model(m.0, m.1) }
+    a.chat.sid = "ses_1"
+    let _ = press(mut a, terminal.KEY_F1 + 1)
+    assert a.chat.model == "glm" && a.outbox.is_empty() && a.recent[0] == ("ant", "op")
+    a.send_choice()
+    assert body_of_last(a) == "/api/session/ses_1/model {\"model\":{\"id\":\"glm\",\"providerID\":\"zai\"}}"
+    let _ = press(mut a, terminal.KEY_F1 + 1, terminal.MOD_SHIFT)
+    assert a.chat.model == "op"
+    let _ = a.run_command("model.cycle_favorite")
+    assert a.told_last() == "Add a favorite model to use this shortcut"
+}
+
+const THREE: str = r#"{"data":[{"id":"ses_a","title":"Fix the door","time":{"updated":3000},"location":{"directory":"/Users/me/demo"}},{"id":"ses_b","title":"Paint","time":{"updated":2000,"busy":5,"idle":1},"location":{"directory":"/Users/me/other"}},{"id":"ses_c","title":"Door bell","time":{"updated":1000},"location":{"directory":"/Users/me/demo"}}]}"#
+
+test "the list of sessions searches, renames, and deletes at the second press" {
+    let a = chosen()
+    let _ = a.run_command("session.list")
+    assert a.menu == .Sessions && body_of_last(a).starts_with("/api/session?limit=50&order=desc&parentID=null&archived=false&directory=/Users/me/demo ")
+    let _ = a.on(answered("sessions", THREE))
+    assert [i.label.clone() for i in a.items] == ["Fix the door", "Paint", "Door bell"] && a.items[1].mark == "⠋" && a.items[1].end == "other"
+    assert screen(mut a, 100, 30).contains("Search sessions in demo")
+    write(mut a, "door")
+    assert [i.label.clone() for i in a.items] == ["Fix the door", "Door bell"] && body_of_last(a).contains("&search=")
+    let _ = press(mut a, 'd', terminal.MOD_CTRL)
+    assert a.items[0].label == "Press ctrl+d again to confirm" && a.items[0].danger
+    // Going elsewhere takes it back.
+    let _ = press(mut a, terminal.KEY_DOWN)
+    assert a.items[0].label == "Fix the door"
+    let _ = press(mut a, terminal.KEY_UP)
+    for _ in 0u64..2 { let _ = press(mut a, 'd', terminal.MOD_CTRL) }
+    assert body_of_last(a) == "/api/session/ses_a " && a.outbox[a.outbox.len() - 1].method == .Delete
+    let _ = a.on(reply_to(.Area, "Area.Choose\ndeleted\nses_a", 204, ""))
+    assert rows_in(a) == "Door bell"
+    let _ = press(mut a, 'r', terminal.MOD_CTRL)
+    assert screen(mut a, 100, 30).contains("Rename session") && a.filter.text() == "Door bell"
+    write(mut a, "!")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert body_of_last(a) == "/api/session/ses_c {\"title\":\"Door bell!\"}" && a.menu == .Sessions
+    let _ = a.on(reply_to(.Area, "Area.Choose\nrenamed\nses_c\nDoor bell!", 204, ""))
+    assert rows_in(a).contains("Door bell!")
+    let _ = press(mut a, 'r', terminal.MOD_CTRL)
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.menu == .Sessions
+    let _ = press(mut a, 'a', terminal.MOD_CTRL)
+    assert a.all_projects() && screen(mut a, 100, 30).contains("current directory ctrl+a")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.chat.sid == "ses_c"
+}
+
+test "/open has sessions and projects, and the worktrees of one" {
+    let a = chosen()
+    write(mut a, "/open")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .Open
+    let _ = a.on(answered("projects", r#"[{"id":"p1","canonical":"/Users/me/demo","vcs":"git"},{"id":"p2","canonical":"/srv/x","name":"Shop"},{"id":"p3","canonical":"/"}]"#))
+    a.choose.lists.now = 1_000 + 3 * 3_600_000
+    a.tabs.list = ["ses_a"]
+    let _ = a.on(answered("sessions", THREE))
+    assert rows_in(a) == "Sessions/Paintother · 2h, Sessions/Door belldemo · 3h, Projects/demo~/demo →, Projects/Shop/srv/x"
+    write(mut a, "demo")
+    a.at = 0
+    while a.at < a.items.len() && !a.items[a.at].key.starts_with("project") { a.at += 1 }
+    let _ = press(mut a, terminal.KEY_RIGHT)
+    assert body_of_last(a) == "/api/worktree?projectID=p1 " && screen(mut a, 100, 30).contains("demo / Worktrees")
+    let _ = a.on(answered("trees", r#"[{"directory":"/Users/me/demo"},{"directory":"/tmp/wt/red"}]"#, "p1"))
+    assert rows_in(a) == "demo~/demo, red/tmp/wt/red"
+    let _ = press(mut a, 'n', terminal.MOD_CTRL)
+    write(mut a, "blue")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert body_of_last(a) == "/api/worktree {\"projectID\":\"p1\",\"name\":\"blue\"}"
+    let _ = a.on(answered("tree", r#"{"data":{"directory":"/tmp/wt/blue"}}"#))
+    assert a.menu == .None && a.cwd == "/tmp/wt/blue" && a.chat.sid.is_empty()
+    a.show(.Open)
+    let _ = a.on(reply_to(.Area, "Area.Choose\nprojects\n", 404, "{}"))
+    assert rows_in(a).contains("Projects/blue")
+}
+
+test "a question on the side is answered in a box" {
+    let a = chosen()
+    let _ = a.run_command("session.aside", "why")
+    assert a.told_last() == "Open a session first"
+    a.chat.sid = "ses_1"
+    write(mut a, "/btw why so?")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert body_of_last(a).starts_with("/api/session/ses_1/generate {\"prompt\":\"The user is asking a quick side question") && body_of_last(a).ends_with("\\n\\nwhy so?\"}")
+    assert a.choose_notes()[0].text.ends_with("/btw")
+    let _ = a.on(answered("aside", r#"{"data":{"text":"Because of **that**."}}"#, "why so?"))
+    let s = screen(mut a, 100, 30)
+    assert a.menu == .Answer && s.contains("why so?") && s.contains("Because of that.") && a.choose_notes().is_empty()
+    let _ = press(mut a, 'c')
+    assert a.clips.len() == 1 && screen(mut a, 100, 30).contains("✓ copied")
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    assert a.menu == .None
+    write(mut a, "/btw")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    // It can have a question behind it.
+    assert a.input.text() == "/btw "
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .SideAsk && screen(mut a, 100, 30).contains("Ask anything")
+    write(mut a, "x")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert body_of_last(a).ends_with("\\n\\nx\"}")
+}
+
+test "a goal shows under the prompt, and subagents count in what a session cost" {
+    let a = chosen()
+    a.chat.sid = "ses_1"
+    let _ = event(mut a, "session.goal.changed", r#"{"sessionID":"ses_1","goal":{"id":"g","objective":"x","status":"active","rounds":0,"maxRounds":50}}"#)
+    assert a.choose_notes()[0].text == "◎ goal"
+    let _ = event(mut a, "session.goal.changed", r#"{"sessionID":"ses_1","goal":{"id":"g","objective":"x","status":"paused","reason":"y","rounds":0,"maxRounds":50}}"#)
+    assert a.choose_notes()[0].text == "◎ goal paused"
+    a.chat.cost = DOLLAR
+    a.choose.kids_of = "ses_1"
+    let _ = a.on(answered("spent", r#"{"data":{"each":[{"id":"ses_k","cost":0.15},{"id":"ses_kk","cost":0.1}]}}"#, "ses_1"))
+    assert dollars(a.spent()) == "$$1.25"
+    a.choose.kids_of = "ses_0"
+    assert a.spent() == DOLLAR
+}
+
+test "a provider that cannot be used here says why, and one of the catalogue takes a key" {
+    let a = chosen()
+    a.show(.Connect)
+    write(mut a, "bedrock")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.told_last().starts_with("ocb cannot use Amazon Bedrock: it needs more than a key")
+    a.show(.Connect)
+    write(mut a, "cerebras")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .Key && screen(mut a, 100, 30).contains("only sent to Cerebras")
+    write(mut a, "made-up")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert body_of_last(a) == "/api/integration/cerebras/connect/key {\"key\":\"made-up\"}"
+}
+
+test "a provider with several keys lists them, and another can be used, named or forgotten" {
+    let a = chosen()
+    let two = r#"{"data":[{"id":"zai","name":"Z.AI","models":"ready","connections":[{"type":"credential","id":"c1","label":"work","method":"key"},{"type":"credential","id":"c2","label":"home","method":"key"}]}]}"#
+    let _ = a.on(reply_to(.Links, "", 200, two))
+    a.show(.Connect)
+    assert a.items[0].end == "✓ 2 connections"
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .Accounts && rows_in(a) == "Add account, Connected accounts/home, Connected accounts/work"
+    a.at = 1
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert body_of_last(a) == "/api/credential/c2/activate {}" && a.menu == .Accounts
+    let _ = press(mut a, 'r', terminal.MOD_CTRL)
+    assert screen(mut a, 100, 30).contains("Rename account") && a.filter.text() == "home"
+    write(mut a, "!")
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert body_of_last(a) == "/api/credential/c2 {\"label\":\"home!\"}"
+    a.at = 1
+    let _ = press(mut a, 'd', terminal.MOD_CTRL)
+    assert rows_in(a).contains("Press ctrl+d again to confirm")
+    let _ = press(mut a, 'd', terminal.MOD_CTRL)
+    assert a.outbox[a.outbox.len() - 1].method == .Delete
+    a.at = 0
+    let _ = press(mut a, terminal.KEY_ENTER)
+    assert a.menu == .Key
+}

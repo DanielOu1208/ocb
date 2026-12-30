@@ -1,0 +1,171 @@
+namespace ocb
+
+// Replies that are lists. The network task reads them entry by entry, and the app takes what it needs.
+
+/// What was read from a list, already in the shape the app keeps. Only the fields for the request's
+/// tag are filled.
+pub struct Found {
+    pub models: Vec<Model> = []
+    /// Provider names by ID.
+    pub providers: Vec<(str, str)> = []
+    pub agents: Vec<Agent> = []
+    pub helpers: Vec<Agent> = []
+    pub commands: Vec<Item> = []
+    pub sessions: Vec<SessionRow> = []
+    pub links: Vec<Link> = []
+    pub asks: Vec<Ask> = []
+    pub forms: Vec<Form> = []
+    /// Prompts still waiting, and the IDs of other things that are.
+    pub inbox: Vec<Message> = []
+    pub hidden: Vec<str> = []
+    pub past: Past = Past {}
+}
+
+/// No entry of the list of models takes fewer bytes.
+priv const SHORTEST_MODEL: u64 = 200
+
+/// Room for the long lists. A list that grows leaves its smaller copies behind as used memory, while
+/// room that is never written to costs next to nothing. `bytes` is how long the reply is, when that is known.
+pub fn Found.roomy(tag: Tag, bytes: u64 = std.u64.MAX) -> Found {
+    match tag {
+        .Models => Found { models: Vec.with_capacity<Model>(std.num.min(1024, bytes / SHORTEST_MODEL + 1)) },
+        .History | .Older => Found { past: Past { messages: Vec.with_capacity<Message>(PAGE_SIZE) } },
+        _ => Found {},
+    }
+}
+
+/// Whether a request loads a part of the open chat.
+fn Tag.is_load(t: Tag) -> bool { t is .Session | .Inbox | .History | .Older | .Asks | .Forms }
+
+pub fn Tag.is_list(t: Tag) -> bool {
+    t is .Inbox | .History | .Older | .Asks | .Forms | .Sessions | .Models | .Providers | .Agents | .Commands | .Links
+}
+
+/// Takes what the app needs from one entry of the list asked for as `tag`.
+pub fn Found.add(mut f: Found, tag: Tag, d: std.json.Value) {
+    match tag {
+        .History | .Older => f.past.add(d),
+        .Inbox => {
+            let id = text_at(d, "id")
+            let created = if d.get_view("time") is .Some(t) { num_at(t, "created") } else { 0 }
+            if text_at(d, "type") == "synthetic" && d.get_view("payload") is .Some(p) && !text_at(p, "description").is_empty() {
+                f.inbox.push(Message { queued: true, ..report_of(id, p, created) })
+                return
+            }
+            if text_at(d, "type") != "user" { f.hidden.push(id); return }
+            let text = if d.get_view("payload") is .Some(p) { text_at(p, "text") } else { "" }
+            let files = if d.get_view("payload") is .Some(p) { files_of(p, "files") } else { [] }
+            f.inbox.push(Message { id, role: .User, text, files, created, queued: true, later: text_at(d, "delivery") == "queue" })
+        },
+        .Asks => f.asks.push(ask_of(d)),
+        .Forms => f.forms.push(form_of(d)),
+        .Sessions => {
+            let title = text_at(d, "title")
+            f.sessions.push(SessionRow { id: text_at(d, "id"), title: if title.is_empty() { "New session" } else { title }, updated: 0 })
+        },
+        .Models => {
+            // Custom providers leave the type out; those are chat models too.
+            let sort = text_at(d, "type")
+            if !flag_at(d, "enabled") || !(sort.is_empty() || sort == "chat") { return }
+            let limit = if d.get_view("limit") is .Some(l) { num_at(l, "context") } else { 0 }
+            let m = Model { id: text_at(d, "id"), provider: text_at(d, "providerID"), name: text_at(d, "name"), limit }
+            if d.get_view("time") is .Some(t) { m.released = num_at(t, "released") }
+            if d.get_view("variants") is .Some(l) { for i in 0..(if l.is_array() { l.len() } else { 0 }) { if l.at_view(i) is .Some(v) { m.variants.push(text_at(v, "id")) } } }
+            if d.get_view("cost") is .Some(l) && l.is_array() && l.at_view(0) is .Some(c) {
+                let (input, output) = (money_at(c, "input") / 1_000_000, money_at(c, "output") / 1_000_000)
+                m.price = .Some((input, output))
+                m.free = input == 0 && output == 0
+            }
+            f.models.push(m)
+        },
+        .Providers => f.providers.push((text_at(d, "id"), text_at(d, "name"))),
+        .Agents => {
+            if flag_at(d, "hidden") { return }
+            let mode = text_at(d, "mode")
+            let a = Agent { id: text_at(d, "id"), name: text_at(d, "name"), about: text_at(d, "description") }
+            if d.get_view("model") is .Some(m) { a.provider = text_at(m, "providerID"); a.model = text_at(m, "id"); a.variant = variant_at(m) }
+            if mode is "subagent" | "all" { f.helpers.push(a.clone()) }
+            if mode != "subagent" { f.agents.push(a) }
+        },
+        .Commands => {
+            let name = text_at(d, "name")
+            f.commands.push(Item { key: name.clone(), label: "/${tidy(name)}", note: text_at(d, "description") })
+        },
+        .Links => f.links.push(link_of(d)),
+        .Created | .Sent | .Session | .Parent | .Default | .Switched | .Answered | .Keyed | .Done | .Project | .Mcp | .Plugins | .Login | .Files | .Children | .Tab | .Area => {},
+    }
+}
+
+fn App.listed(mut a: App, tag: Tag, about: str, mut f: Found) {
+    a.list_answered(tag)
+    if tag.is_load() {
+        a.loaded(tag, about)
+        // The chat may have changed while this was on its way.
+        if about != a.load_of(tag) { return }
+    }
+    match tag {
+        .Inbox => {
+            a.chat.load_inbox(mut f)
+            a.chat.replay("session.")
+        },
+        // Asked for newest first, so a long session keeps its end.
+        .History => a.chat.reload(mut f.past),
+        .Older => a.chat.load_older(mut f.past),
+        .Asks => {
+            a.chat.asks = std.mem.take(mut f.asks)
+            a.chat.replay("permission.")
+        },
+        .Forms => {
+            a.take_forms(std.mem.take(mut f.forms))
+            a.chat.replay("form.")
+        },
+        .Sessions => {
+            a.sessions = std.mem.take(mut f.sessions)
+            a.refill()
+        },
+        .Models => a.take_models(std.mem.take(mut f.models)),
+        .Providers => for p in f.providers { a.providers.insert(p.0.clone(), p.1.clone()) },
+        .Agents => {
+            a.agents = std.mem.take(mut f.agents)
+            a.helpers = std.mem.take(mut f.helpers)
+            if a.chat.agent.is_empty() && a.agents.len() > 0 { a.chat.agent = a.agents[0].id.clone() }
+            if !a.picked && a.chat.sid.is_empty() && a.agent_model(a.chat.agent).is_some() { a.first_model() }
+            a.refill()
+        },
+        .Commands => {
+            a.commands = std.mem.take(mut f.commands)
+            a.refill()
+        },
+        .Links => a.take_links(std.mem.take(mut f.links)),
+        .Created | .Sent | .Session | .Parent | .Default | .Switched | .Answered | .Keyed | .Done | .Project | .Mcp | .Plugins | .Login | .Files | .Children | .Tab | .Area => {},
+    }
+}
+
+fn App.take_models(mut a: App, move models: Vec<Model>) {
+    let old = std.mem.replace(mut a.models, move models)
+    // Older messages may still name a model that has gone.
+    for m in old { if !a.models.any({ x => x.id == m.id }) { a.names.insert(m.id.clone(), m.name.clone()) } }
+    if !a.picked && a.chat.sid.is_empty() { a.first_model() }
+    a.fall_back()
+    if a.chat.model.is_empty() && a.chat.sid.is_empty() && a.own.is_none() { a.ask(.Default, .Get, "/api/model/default?${a.here()}", "") }
+    // Replies are signed with their model's name.
+    a.chat.touched = 0
+    a.chat.rev += 1
+    a.refill()
+}
+
+/// What to call a model. Providers can share an ID, and then the last one listed wins.
+pub fn App.model_name(a: App, id: str) -> str {
+    let i = a.models.len()
+    while i > 0 {
+        i -= 1
+        if a.models[i].id == id { return a.models[i].name.clone() }
+    }
+    a.names.lookup(id) ?? id.clone()
+}
+
+/// Takes the waiting questions, keeping what was already answered in the ones known.
+fn App.take_forms(mut a: App, move forms: Vec<Form>) {
+    let old = std.mem.replace(mut a.chat.forms, move forms)
+    for form in mut a.chat.forms { for f in old { if f.id == form.id { form = f.clone() } } }
+}

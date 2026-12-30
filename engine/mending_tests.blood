@@ -1,0 +1,82 @@
+namespace engine
+
+priv fn value_of(text: str) -> std.json.Value { std.json.Value.parse(text) ?? std.json.Value.Null }
+
+test "arguments in the wrong form are put right, as in OpenCode" {
+    let schema = value_of(r#"{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"},"all":{"type":"boolean"},"tags":{"type":"array","items":{"type":"string"}},"list":{"type":"array","items":{"type":"object","properties":{"n":{"type":"number"}}}},"maybe":{"type":["integer","null"]},"more":{"type":"object"},"kind":{"type":"string","enum":["a"]}},"required":["path"],"additionalProperties":false}"#)
+    for (given, want) in [
+        (r#"{"path":"a","limit":"20","all":"false"}"#, r#"{"path":"a","limit":20,"all":false}"#),
+        (r#""{\"path\":\"a\",\"limit\":\"3\"}""#, r#"{"path":"a","limit":3}"#),
+        (r#"{"path":"a","limit":null,"all":{},"extra":1}"#, r#"{"path":"a"}"#),
+        (r#"{"path":"a","tags":"[\"x\"]","list":{"n":"1.5"}}"#, r#"{"path":"a","tags":["x"],"list":[{"n":1.5}]}"#),
+        (r#"{"path":"a","tags":"x","maybe":"2","more":"{\"k\":1}"}"#, r#"{"path":"a","tags":["x"],"maybe":2,"more":{"k":1}}"#),
+        (r#"{"path":"a","maybe":null,"kind":null,"limit":"many","more":{}}"#, r#"{"path":"a","maybe":null,"kind":null,"limit":"many","more":{}}"#),
+        // Something else may have been meant for what is missing.
+        (r#"{"file":"a"}"#, r#"{"file":"a"}"#),
+        (r#"[1]"#, r#"[1]"#),
+    ] { assert mended(value_of(given), schema).encode() == want }
+    assert with_workdir(value_of(r#"{"command":"pwd","cwd":"src"}"#)).encode() == r#"{"command":"pwd","workdir":"src"}"#
+    assert with_workdir(value_of(r#"{"cwd":"src","workdir":"b"}"#)).encode() == r#"{"cwd":"src","workdir":"b"}"#
+}
+
+test "arguments that do not fit are told in OpenCode's words" {
+    // As the real 2.6.6 answered.
+    for (tool, given, faults) in [
+        ("write", r#"{"path":"z.txt"}"#, "- content: Missing key"), ("read", r#"{"path":5}"#, "- path: Expected string"), ("read", r#"{"path":"a","offset":1.5}"#, "- offset: Expected an integer"),
+        ("glob", r#"{"pattern":"a","limit":0}"#, "- limit: Expected a value greater than 0"), ("grep", r#"{"pattern":""}"#, "- pattern: Pattern must not be empty"), ("read", "[1]", "- root: Expected object"),
+        ("edit", r#"{"path":"a","oldString":1,"newString":"x","replaceAll":"yes"}"#, "- oldString: Expected string\n- replaceAll: Expected boolean"),
+    ] {
+        let schema = "{}"
+        for s in tool_specs() { if s.name == tool { schema = s.schema.clone() } }
+        assert wrong_arguments(tool, value_of(given), value_of(schema)) == "Invalid arguments for tool \"$tool\":\n$faults\n\nArguments provided:\n${ocb.pretty(value_of(given))}\n\nUpdate the arguments and call the tool again."
+    }
+    assert wrong_arguments("question", value_of(r#"{"questions":[]}"#), value_of(QUESTION_SCHEMA)).contains("- questions: Expected a value with a length of at least 1\n")
+    assert wrong_arguments("question", value_of(r#"{"questions":[{"question":"Q","header":"H"}]}"#), value_of(QUESTION_SCHEMA)).contains("- questions[0].options: Missing key\n")
+    assert wrong_arguments("webfetch", value_of(r#"{"url":"x","format":"xml"}"#), value_of(WEBFETCH_SCHEMA)).contains("- format: Expected \"text\" | \"markdown\" | \"html\"\n")
+    for t in tool_specs() { assert !value_of(t.schema).is_null() }
+}
+
+/// The schemas of what the engine offers, and what takes a place in it for some models.
+priv fn all_schemas() -> Vec<(str, str)> {
+    let out = [(t.name.clone(), t.schema.clone()) for t in tool_specs()]
+    for (name, text) in [("question", QUESTION_SCHEMA), ("patch", PATCH_SCHEMA), ("webfetch", WEBFETCH_SCHEMA), ("websearch", WEBSEARCH_SCHEMA), ("skill", SKILL_SCHEMA), ("subagent", SUBAGENT_SCHEMA)] { out.push((name.clone(), text.clone())) }
+    out
+}
+
+/// Where two values differ.
+priv fn differences(a: std.json.Value, b: std.json.Value, at: str, mut out: Vec<str>) {
+    if !a.is_object() || !b.is_object() { if a.encode() != b.encode() { out.push(at.clone()) }; return }
+    for k in fields_of(a) { differences(a.get(k) ?? std.json.Value.Null, b.get(k) ?? std.json.Value.Null, "$at.$k", mut out) }
+    for k in fields_of(b) { if a.get_view(k).is_none() { out.push("$at.$k") } }
+}
+
+test "the tools take what OpenCode's take, with the same limits and words" {
+    provide { std.sys.Host } {
+        // As 2.6.6 sent them.
+        let theirs = std.json.Value.parse(std.sys.Fs.read_text("testdata/tools.json")?)?
+        let (seen, wrong): (u64, Vec<str>) = (0, [])
+        for (name, schema) in all_schemas() {
+            let .Some(want) = theirs.get_view(name) else { continue }
+            seen += 1
+            differences(want, value_of(schema), name, mut wrong)
+        }
+        // Without OpenCode's tool that lists models, the answer to a wrong one names them.
+        assert seen == fields_of(theirs).len() && wrong == ["subagent.properties.model.description"]
+    }
+}
+
+test "a call to bash runs as shell, one with cwd in its folder, and one that nobody offered not at all" {
+    let shell = StageTool { name: "shell", text: "ran" }
+    let first = Stage { replies: [calling([("Bash", "{\"command\":\"ls\"}"), ("nothing", "{}"), ("Read", "{}")])], tools: [shell] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("core")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(stage_setup(t.path(), true)) { mut p =>
+            let _ = p.does("go")
+            let turns = seen_calls()[1].turns
+            assert turns[2].blocks[0] == Block.Result { id: "call_0", text: "<tool-repair>\nThere is no \"Bash\" tool, so this ran as \"shell\". Call \"shell\" next time.\n</tool-repair>\nran", failed: false }
+            assert turns[2].blocks[1] == Block.Result { id: "call_1", text: "No tool named \"nothing\" is currently available. Please use a tool from the available tool list.", failed: true }
+            assert turns[2].blocks[2] is .Result { text, .. } && text == no_such_tool("Read")
+        }
+    }
+}

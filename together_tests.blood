@@ -1,0 +1,136 @@
+namespace ocb
+
+// What only shows when parts that were made apart are on the screen together.
+
+/// A session with its tab, and another one behind it.
+priv fn two_tabs() -> App {
+    let a = ready()
+    for (sid, title) in [("ses_a", "A"), ("ses_b", "B")] { go(mut a, sid, title) }
+    a.outbox.clear()
+    a
+}
+
+test "a theme that was only tried on goes when the menu makes way for a session" {
+    let a = two_tabs()
+    a.show(.Themes)
+    look_for(mut a, "nord")
+    assert themed(a) == ("nord", "blood")
+    let _ = a.on(.Tab { sid: "ses_a" })
+    assert a.chat.sid == "ses_a" && a.menu == .None && themed(a) == ("blood", "blood") && a.colors == Palette.blood()
+}
+
+test "a sign-in does not go on behind another session" {
+    let a = two_tabs()
+    a.own = .Some(Own.new())
+    a.start_login("mcp:x/y", "x/y")
+    assert sent(a, .Login) == "/api/integration/mcp%3Ax%2Fy/connect/oauth"
+    let _ = event(mut a, "integration.attempt.updated", r#"{"integrationID":"mcp:x/y","attemptID":"att_1","status":"pending","url":"https://x.example/"}"#)
+    a.outbox.clear()
+    let _ = a.on(.Tab { sid: "ses_a" })
+    assert a.menu == .None && sent(a, .Login) == "/api/integration/mcp%3Ax%2Fy/connect/oauth/att_1" && a.outbox.any({ r => r.method == .Delete })
+}
+
+test "the row under the prompt has as many notes as fit, the most urgent first" {
+    let a = opened()
+    a.project = ProjectView { trust: "open", wants: ["x"], news: ["x"] }
+    a.servers.list = [ServerRow { name: "s", status: "failed" }]
+    a.own = .Some(Own.new())
+    a.addons.list = [AddonRow { from: "/p/x.js", state: "failed" }]
+    a.addons.unseen = true
+    let _ = event(mut a, "session.created", r#"{"sessionID":"ses_k","parentID":"ses_1","title":"t","agent":"explore"}"#)
+    let _ = event(mut a, "session.execution.started", r#"{"sessionID":"ses_k"}"#)
+    let all = ["/project settings changed", "1 MCP failed /mcps", "/plugins 1 not running", "↓ 1 subagent", "ctrl+p commands"]
+    let wide = screen(mut a, 160, 30)
+    for n in all { assert wide.contains(n) }
+    // Whatever has no room is left out, and nothing is cut in two.
+    for cols in [74u16, 80, 90, 100, 110, 120] {
+        let s = screen(mut a, cols, 30)
+        let row = ""
+        for l in s.split("\n") { if l.contains("ctrl+p") { row = l.trim().clone() } }
+        assert row.contains(all[0]) && row.ends_with(all[4])
+        for n in all { row = row.replace(n, "") }
+        assert row.trim().is_empty() || row.trim().ends_with("demo")
+    }
+}
+
+test "a reason that was begun is gone when something else has to be answered" {
+    let a = two_tabs()
+    a.chat.set_parent("ses_k", "ses_b")
+    let _ = event(mut a, "permission.asked", r#"{"id":"p1","sessionID":"ses_k","action":"shell","resources":["ls"]}"#)
+    assert a.front() == .Ask { at: 0 }
+    let _ = press(mut a, terminal.KEY_ESCAPE)
+    write(mut a, "do it by")
+    assert screen(mut a, 100, 30).contains("Reject permission") && a.box.text() == "do it by"
+    // Nor does ctrl+d end the program over it. Ctrl-C empties the box and then goes back.
+    assert press(mut a, 'd', terminal.MOD_CTRL) != .Quit
+    let _ = press(mut a, 'c', terminal.MOD_CTRL)
+    assert a.box.is_empty() && screen(mut a, 100, 30).contains("Reject permission")
+    write(mut a, "again")
+    a.go_tab("ses_a")
+    let _ = event(mut a, "form.created", r#"{"form":{"id":"f1","sessionID":"ses_a","fields":[{"key":"x","type":"string","title":"X"}]}}"#)
+    a.go_tab("ses_b")
+    assert screen(mut a, 100, 30).contains("Permission required") && !screen(mut a, 100, 30).contains("Reject permission")
+}
+
+test "a question that is left half answered is as it was on coming back" {
+    let a = two_tabs()
+    let asked = r#"{"id":"f1","sessionID":"ses_b","fields":[{"key":"q0","title":"One","type":"string","options":[{"value":"x","label":"Ex"},{"value":"y","label":"Why"}]},{"key":"q1","title":"Two","type":"string"}]}"#
+    let _ = event(mut a, "form.created", "{\"form\":$asked}")
+    let _ = press(mut a, terminal.KEY_DOWN)
+    let _ = press(mut a, terminal.KEY_ENTER)
+    write(mut a, "half of it")
+    a.go_tab("ses_a")
+    assert a.front() == .Prompt && a.input.is_empty()
+    a.go_tab("ses_b")
+    // The engine tells it anew, without what was chosen here.
+    let _ = a.on(listed(.Forms, "{\"data\":[$asked]}", "ses_b"))
+    assert a.front() == .Form { at: 0 } && a.box.text() == "half of it" && a.chat.forms[0].fields[0].picked == ["\"y\""]
+}
+
+test "what is typed while a question comes up keeps the files in the prompt" {
+    let a = naming()
+    names(mut a, "see @a.t", ["a.txt"])
+    assert a.mentions.chips.list.len() == 1
+    let _ = event(mut a, "session.execution.started", r#"{"sessionID":"ses_1"}"#)
+    let _ = event(mut a, "permission.asked", r#"{"id":"p1","sessionID":"ses_1","action":"shell","resources":["ls"]}"#)
+    // These go to the prompt behind the box, and open nothing there.
+    write(mut a, "and @b")
+    assert a.menu == .None && a.input.text() == "see @a.txt and @b" && a.mentions.chips.list.len() == 1
+    for _ in 0..8 { let _ = press(mut a, terminal.KEY_BACKSPACE) }
+    assert a.input.text() == "see " && a.mentions.chips.list.is_empty()
+}
+
+test "every box takes the colours of another theme at once" {
+    let boxes: [(str, Menu); 9] = [
+        ("permission", .None), ("question", .None), ("project", .Project), ("login", .Login), ("key", .Key), ("servers", .Mcp), ("plugins", .Plugins), ("subagents", .Children), ("models", .Models),
+    ]
+    for (what, menu) in boxes {
+        let a = opened()
+        a.own = .Some(Own.new())
+        if what == "permission" { let _ = event(mut a, "permission.asked", r#"{"id":"p1","sessionID":"ses_1","action":"shell","resources":["ls"]}"#) }
+        if what == "question" { let _ = event(mut a, "form.created", r#"{"form":{"id":"f1","sessionID":"ses_1","fields":[{"key":"x","type":"string","title":"X"}]}}"#) }
+        a.project = ProjectView { trust: "open", wants: ["x"] }
+        a.menu = menu
+        a.fill()
+        // On a terminal that turns light while the box is there.
+        a.wear("github")
+        let app = tui.TestApp.new<Msg>(100, 30)
+        app.draw { mut v => draw(mut a, mut v) }
+        let dark = cells_of(app)
+        assert a.on_input(.Background { light: true, rgb: .Some(0xffffff) }, b"") == .Redraw
+        app.draw { mut v => draw(mut a, mut v) }
+        let fresh = tui.TestApp.new<Msg>(100, 30)
+        fresh.draw { mut v => draw(mut a, mut v) }
+        assert cells_of(app) == cells_of(fresh) && cells_of(app) != dark
+    }
+}
+
+/// Every letter on a screen with its colours.
+priv fn cells_of(t: tui.TestApp<Msg>) -> str {
+    let out = ""
+    for y in 0u64..30 { for x in 0u64..100 {
+        let st = terminal.cell_style(t.rt.grid, x, y)
+        out.push("${terminal.cell_text(t.rt.grid, x, y)} ${terminal.pack_color(st.fg)} ${terminal.pack_color(st.bg)} ")
+    } }
+    out
+}

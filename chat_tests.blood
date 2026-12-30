@@ -1,0 +1,310 @@
+namespace ocb
+
+pub fn recorded_events() -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let out: Vec<std.json.Value> = []
+    let all = std.sys.Fs.read_text("testdata/events.jsonl")?
+    for line in all.split("\n") {
+        if !line.is_empty() { out.push(std.json.Value.parse(line)?) }
+    }
+    out
+}
+
+const RECORDED: str = "ses_489255819ffeqLEHMdYLl0fth9"
+
+pub fn replayed() -> Chat needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let c = Chat { sid: RECORDED }
+    for ev in recorded_events()? { let _ = c.apply(ev) }
+    c
+}
+
+test "replaying the live events gives the same chat as loading it" {
+    provide { std.sys.Host } {
+        let live = replayed()?
+        let stored = Chat { sid: RECORDED }
+        let saved: Vec<std.json.Value> = []
+        let cut = Cutter.new()
+        cut.feed(std.sys.Fs.read_text("testdata/messages.json")?) { m => saved.push(m.clone()) }
+        let past = Past {}
+        // The server sends them newest first; the file keeps them oldest first.
+        while (try saved.pop()).ok() is .Some(m) { past.add(m) }
+        stored.load(mut past)
+        assert live.messages.len() == 5
+        assert stored.messages.len() == 5
+        for i in 0..5 {
+            assert live.messages[i].id == stored.messages[i].id
+            assert live.messages[i].text == stored.messages[i].text
+            assert live.messages[i].model == stored.messages[i].model
+            assert live.messages[i].parts == stored.messages[i].parts
+        }
+        assert live.context == stored.context
+        assert live.cached == stored.cached
+        assert !live.running
+        assert live.title == "Replace world with blood in notes.txt"
+    }
+}
+
+test "the edit keeps its patch and the command its output" {
+    provide { std.sys.Host } {
+        let c = replayed()?
+        let edit = c.messages[2].parts[1]
+        assert edit.tool == "edit"
+        assert edit.subject == "notes.txt"
+        assert edit.patches[0].patch.contains("+hello blood")
+        let last = c.messages[3].parts.len() - 1
+        assert c.messages[3].parts[last].subject == "cat notes.txt"
+        assert c.messages[3].parts[last].output == "hello blood\n"
+    }
+}
+
+test "another session's events are ignored" {
+    provide { std.sys.Host } {
+        let c = Chat { sid: "ses_other" }
+        for ev in recorded_events()? { assert !c.apply(ev) }
+        assert c.messages.is_empty()
+    }
+}
+
+test "an interrupted turn leaves nothing spinning" {
+    provide { std.sys.Host } {
+        let c = Chat { sid: RECORDED }
+        for ev in recorded_events()? {
+            let _ = c.apply(ev)
+            if c.messages.len() == 2 && c.messages[1].parts.len() == 2 { break }
+        }
+        assert c.running
+        let stop = std.json.Value.parse("{\"type\":\"session.execution.interrupted\",\"created\":1,\"data\":{\"sessionID\":\"$RECORDED\",\"reason\":\"user\"}}")?
+        assert c.apply(stop)
+        assert !c.running
+        for m in c.messages { for p in m.parts { assert p.status is .Done | .Failed } }
+    }
+}
+
+test "a permission request appears once and leaves when answered" {
+    let c = Chat { sid: "s" }
+    let ask = std.json.Value.parse(r#"{"type":"permission.asked","created":1,"data":{"id":"per_1","sessionID":"s","action":"shell","resources":["rm x"],"save":["rm *"]}}"#)?
+    assert c.apply(ask)
+    assert !c.apply(ask)
+    assert c.asks.len() == 1
+    assert c.asks[0].save == ["rm *"]
+    assert c.apply(std.json.Value.parse(r#"{"type":"permission.replied","created":2,"data":{"requestID":"per_1","sessionID":"s","reply":"once"}}"#)?)
+    assert c.asks.is_empty()
+}
+
+test "a list cut anywhere gives the same entries" {
+    let reply = r#"{"location":{"a":[{"id":"no"}]},"list":"data","other":[{"id":"no"}],"data":[{"id":"a\"}]","n":[{"x":1}]},{"id":"é]{"},{}],"cursor":{"next":[{"id":"no"}]}}"#
+    let bytes: [u8] = reply
+    for size in 1u64..=bytes.len() {
+        let got = ""
+        let cut = Cutter.new()
+        let at: u64 = 0
+        while at < bytes.len() {
+            let end = std.num.min(at + size, bytes.len())
+            cut.feed(bytes[at..end]) { d => got.push("<${text_at(d, "id")}>") }
+            at = end
+        }
+        assert cut.whole
+        assert got == "<a\"}]><é]{><>"
+    }
+    let short = Cutter.new()
+    short.feed(r#"{"data":[{"id":"a"}"#) { _ => {} }
+    assert !short.whole
+}
+
+test "a stored chat takes its model and tokens from the newest message that has them" {
+    let past = Past {}
+    for m in [
+        r#"{"id":"3","type":"assistant","agent":"plan","model":{"id":"new","providerID":"p"},"content":[]}"#,
+        r#"{"id":"2","type":"assistant","agent":"build","model":{"id":"old","providerID":"q"},"content":[],"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}"#,
+        r#"{"id":"1","type":"assistant","agent":"build","model":{"id":"old","providerID":"q"},"content":[],"tokens":{"input":5,"output":7,"reasoning":0,"cache":{"read":1,"write":0}}}"#,
+    ] { past.add(std.json.Value.parse(m)?) }
+    let c = Chat { sid: "s", context: 99 }
+    c.load(mut past)
+    assert c.messages[0].id == "1"
+    assert c.messages[0].model == "old"
+    assert c.agent == "plan"
+    assert c.model == "new"
+    assert c.provider == "p"
+    assert c.context == 0
+}
+
+/// Reads a page of messages, which the screen always asks for newest first.
+pub fn page_from(whole: std.json.Value, newest_first: bool) -> Past {
+    let past = Past {}
+    let .Some(list) = whole.get_view("data") else { return past }
+    for i in 0..list.len() { if list.at_view(if newest_first { i } else { list.len() - 1 - i }) is .Some(m) { past.add(m) } }
+    past
+}
+
+/// A chat after these events, each its type and its data without the session.
+priv fn after_events(list: [(str, str)]) -> Chat {
+    let c = Chat { sid: "ses_1", running: true }
+    let at: u64 = 100
+    for e in list {
+        at += 1
+        let _ = c.apply(std.json.Value.parse("{\"id\":\"evt_$at\",\"created\":$at,\"type\":\"${e.0}\",\"data\":{\"sessionID\":\"ses_1\",${e.1}}}") ?? std.json.Value.Null)
+    }
+    c
+}
+
+test "what a reply cost, when it came and why it is tried again" {
+    let start = ("session.step.started", r#""assistantMessageID":"m","agent":"build","model":{"id":"x","providerID":"p","variant":"high"},"started":90"#)
+    let retry = ("session.retry.scheduled", r#""assistantMessageID":"m","attempt":2,"at":5000,"error":{"message":"busy"}"#)
+    let waits = after_events([start.clone(), retry.clone()])
+    assert waits.messages[0].retry == .Some(Retry { attempt: 2, at: 5000, error: "busy" }) && waits.messages[0].variant == "high" && waits.variant == "high" && waits.messages[0].error.is_empty()
+    let c = after_events([start, retry, ("session.step.first-token", r#""assistantMessageID":"m""#), ("session.step.streamed", r#""assistantMessageID":"m""#), ("session.step.ended", r#""assistantMessageID":"m","cost":0.25"#), ("session.usage.updated", r#""cost":1.5"#)])
+    let m = c.messages[0]
+    assert m.retry.is_none() && m.first_token == 103 && m.streamed == 104 && m.completed == 105 && m.cost == DOLLAR / 4 && c.cost == DOLLAR * 3 / 2
+}
+
+test "a command of the person, its output while it runs, and one in the background" {
+    let started = ("session.shell.started", r#""shell":{"id":"sh_1","command":"ls","status":"running"}"#)
+    let c = after_events([started.clone(), started, ("session.shell.ended", r#""shell":{"id":"sh_1","command":"ls","status":"exited","exit":2},"output":{"output":"a\nb"}"#)])
+    assert c.messages.len() == 1 && c.messages[0].id == "msg_101" && c.messages[0].role == .Shell && c.messages[0].completed == 103 && !c.stale
+    let p = c.messages[0].parts[0]
+    assert p.shell == "sh_1" && p.subject == "ls" && p.output == "a\nb" && p.exit == .Some(2) && p.status == .Done
+    let called = ("session.tool.called", r#""assistantMessageID":"m","id":"c","input":{"command":"make"}"#)
+    let progress = ("session.tool.progress", r#""assistantMessageID":"m","id":"c","metadata":{"shellID":"sh_2","output":"one"}"#)
+    let begun = after_events([("session.tool.input.started", r#""assistantMessageID":"m","id":"c","name":"shell""#), called.clone(), progress.clone()])
+    assert begun.messages[0].parts[0].output == "one" && begun.messages[0].parts[0].shell == "sh_2" && !begun.messages[0].parts[0].background
+    let done = after_events([("session.tool.input.started", r#""assistantMessageID":"m","id":"c","name":"shell""#), called, ("session.tool.success", r#""assistantMessageID":"m","id":"c","content":[{"type":"text","text":"moved"}],"metadata":{"shellID":"sh_2","status":"running"}"#), progress])
+    assert done.messages[0].parts[0].background && done.messages[0].parts[0].output == "moved"
+}
+
+test "what was taken back, a goal, a skill, a list and a summary on its way" {
+    let c = after_events([
+        ("session.revert.staged", r#""revert":{"messageID":"msg_u","files":[{"file":"a.txt","patch":"","additions":1,"deletions":2,"status":"modified"}]}"#),
+        ("session.goal.changed", r#""goal":{"id":"g","objective":"ship","status":"active","rounds":3,"maxRounds":50}"#),
+        ("session.skill.activated", r#""id":"s","name":"Skill","text":"long""#),
+        ("session.inbox.enqueued", r#""inboxID":"msg_q","item":{"type":"user","delivery":"queue","payload":{"text":"later","files":[{"uri":"file:///p/a.txt","name":"a.txt","mime":"text/plain","mention":{"start":0,"end":6,"text":"@a.txt"}},{"uri":"data:text/plain;base64,AAAA"}]}}"#),
+        ("session.archived", r#""x":1"#), ("session.compaction.delta", r#""text":"so far""#), ("session.compaction.delta", r#""text":" and on""#),
+        ("session.tool.input.started", r#""assistantMessageID":"m","id":"c","name":"todowrite""#), ("session.tool.called", r#""assistantMessageID":"m","id":"c","input":{"todos":[{"content":"one","status":"pending"}]}"#),
+    ])
+    assert c.revert is .Some(r) && r.message == "msg_u" && r.files[0].removed == 2 && c.goal is .Some(g) && g.most == 50 && c.archived && c.compacting && c.summary == "so far and on"
+    assert c.messages[0].role == .Skill && c.messages[0].text == "Skill" && c.messages[1].parts[0].todos == [Todo { text: "one", status: "pending" }]
+    let q = c.messages[2]
+    assert q.later && q.files[0] == FileNote { name: "a.txt", mime: "text/plain", uri: "file:///p/a.txt", mention: "@a.txt", start: 0, end: 6 } && q.files[1].uri.is_empty()
+    let after = after_events([("session.revert.staged", r#""revert":{"messageID":"msg_u"}"#), ("session.revert.cleared", r#""x":1"#), ("session.inbox.enqueued", r#""inboxID":"msg_q","item":{"type":"user","delivery":"queue","payload":{"text":"later"}}"#), ("session.inbox.delivery.changed", r#""inboxID":"msg_q","delivery":"steer""#)])
+    assert after.revert.is_none() && !after.messages[0].later
+}
+
+/// The rows of a file that a call wrote, as OpenCode's server tells it.
+priv fn seen_written(text: str) -> str {
+    let out = Page.new()
+    put_written(both_ways(std.json.Value.parse("{\"type\":\"tool\",\"id\":\"w\",\"name\":\"write\",\"state\":{\"status\":\"completed\",\"input\":{\"path\":\"a\",\"content\":${quote(text)}},\"metadata\":{\"truncated\":false}}}") ?? std.json.Value.Null)[0].patches[0], Frame { width: 40 }, mut out)
+    plain(out)
+}
+
+/// A stored reply with one part, and the same as it is heard: the call begins, gets what it is given, and ends.
+priv fn both_ways(part: std.json.Value) -> [Part; 2] {
+    let past = Past {}
+    past.add(std.json.Value.parse("{\"id\":\"m\",\"type\":\"assistant\",\"agent\":\"build\",\"content\":[${part.encode()}]}") ?? std.json.Value.Null)
+    let of = "\"assistantMessageID\":\"m\",\"id\":\"${text_at(part, "id")}\""
+    let state = part.get("state") ?? std.json.Value.Null
+    let end = state.encode()
+    let c = after_events([
+        ("session.tool.input.started", "$of,\"name\":\"${text_at(part, "name")}\""), ("session.tool.called", "$of,\"input\":${(state.get("input") ?? std.json.Value.Null).encode()}"),
+        ("session.tool.success", "$of,${end[1..end.len() - 1]}"),
+    ])
+    [past.messages[0].parts[0].clone(), c.messages[0].parts[0].clone()]
+}
+
+test "a file that OpenCode's server says it wrote is shown with what is in it" {
+    provide { std.sys.Host } {
+        for p in both_ways(std.json.Value.parse(std.sys.Fs.read_text("testdata/opencode.write-part.json")?)?) {
+            assert p.patches.len() == 1 && p.patches[0].added == 20 && p.text.is_empty()
+            let c = Chat { sid: "s" }
+            c.messages.push(Message { id: "m", role: .Assistant, parts: [p.clone()] })
+            let got = plain(all_rows(c, Look { detail: .High, dir: "/private/tmp/shop", ..look() }))
+            assert got.contains("   # Wrote shop/voucher.py\n") && got.contains("    1 \"\"\"Percentage") && got.contains("    6 class Voucher:\n") && got.contains("   20         return cart.discounted(self.percent)\n   21\n")
+        }
+        // As 2.6.6 draws them: an editor has an empty line behind the last line break.
+        assert seen_written("") == " 1 \n" && seen_written("\n") == " 1 \n 2\n" && seen_written("one\n\nno end") == " 1 one\n 2 \n 3 no end\n"
+    }
+}
+
+test "the texts a command came back with stand on lines of their own" {
+    provide { std.sys.Host } {
+        for p in both_ways(std.json.Value.parse(std.sys.Fs.read_text("testdata/opencode.failed-shell-part.json")?)?) {
+            assert p.output.ends_with("FAILED (failures=2)\n\nExit code: 1")
+            let out = Page.new()
+            put_command(p, false, look(), mut out)
+            assert plain(out).contains("(20 earlier lines)\n") && plain(out).contains("   FAILED (failures=2)\n   \n   Exit code: 1\n")
+        }
+    }
+}
+
+/// Stored messages, given oldest first, as a page that was read.
+priv fn stored_chat(list: [str]) -> Chat {
+    let past = Past {}
+    for i in 0..list.len() { past.add(std.json.Value.parse(list[list.len() - 1 - i]) ?? std.json.Value.Null) }
+    let c = Chat { sid: "ses_1" }
+    c.load(mut past)
+    c
+}
+
+priv const NO_TOKENS: str = "{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}"
+priv fn tokens_for(all: u64) -> str { "\"tokens\":{\"input\":${all - 30},\"output\":15,\"reasoning\":5,\"cache\":{\"read\":7,\"write\":3}}" }
+priv fn saved_prompt(id: str) -> str { "{\"id\":\"$id\",\"type\":\"user\",\"text\":\"go\",\"time\":{\"created\":1}}" }
+priv fn saved_reply(id: str, more: str) -> str { "{\"id\":\"$id\",\"type\":\"assistant\",\"agent\":\"build\",\"finish\":\"stop\",\"content\":[],\"time\":{\"created\":2,\"completed\":3},$more}" }
+priv fn saved_summary(status: str) -> str { "{\"id\":\"s\",\"type\":\"compaction\",\"status\":\"$status\",\"summary\":\"All\",\"error\":{\"message\":\"no\"},\"time\":{\"created\":4}}" }
+
+/// The events of a step that used so many tokens.
+priv fn step_events(id: str, tokens: str) -> [(str, str); 2] {
+    [("session.step.started", "\"assistantMessageID\":\"$id\",\"agent\":\"build\",\"started\":90"), ("session.step.ended", "\"assistantMessageID\":\"$id\",\"finish\":\"stop\",$tokens")]
+}
+
+priv fn full(c: Chat) -> (u64, u64, u64) { (c.context, c.cached, c.prompted) }
+
+test "the context is as full as the last reply left it that still counts" {
+    // What was sent, what is stored of it, and what the context has then. The events say the same.
+    let (done, broken) = (("session.compaction.ended", r#""text":"All""#), ("session.compaction.failed", r#""x":1"#))
+    let (one, two) = (step_events("a1", tokens_for(100)), step_events("a2", tokens_for(300)))
+    let (first, second) = (saved_reply("a1", tokens_for(100)), saved_reply("a2", tokens_for(300)))
+    assert full(after_events(one)) == (100, 7, 80) && full(stored_chat([first.clone()])) == (100, 7, 80)
+    // Nothing is known after a summary until the next reply.
+    assert full(after_events([one[0].clone(), one[1].clone(), done.clone()])) == (0, 0, 0) && full(stored_chat([first.clone(), saved_summary("completed")])) == (0, 0, 0)
+    assert full(after_events([one[0].clone(), one[1].clone(), done, two[0].clone(), two[1].clone()])) == (300, 7, 280)
+    assert full(stored_chat([first.clone(), saved_summary("completed"), second])) == (300, 7, 280)
+    // One that failed or still runs changes nothing, and nor does a reply that does not say what it used.
+    assert full(after_events([one[0].clone(), one[1].clone(), broken])) == (100, 7, 80)
+    for status in ["failed", "running"] { assert full(stored_chat([first.clone(), saved_summary(status)])) == (100, 7, 80) }
+    assert full(stored_chat([first.clone(), saved_reply("a2", "\"cost\":0")])) == (100, 7, 80)
+    assert full(stored_chat([first, saved_reply("a2", "\"tokens\":$NO_TOKENS")])) == (0, 0, 0)
+}
+
+/// The chat after one more event.
+priv fn hearing(old: Chat, kind: str, more: str) -> Chat {
+    let c = old.clone()
+    let _ = c.apply(std.json.Value.parse("{\"id\":\"evt_1\",\"created\":9,\"type\":\"$kind\",\"data\":{\"sessionID\":\"ses_1\"$more}}") ?? std.json.Value.Null)
+    c
+}
+
+test "a reply that was taken back does not count, and does again when it is back" {
+    let c = stored_chat([saved_prompt("u1"), saved_reply("a1", tokens_for(100)), saved_prompt("u2"), saved_reply("a2", tokens_for(300))])
+    let back = hearing(c, "session.revert.staged", ",\"revert\":{\"messageID\":\"u2\"}")
+    assert c.context == 300 && back.context == 100 && hearing(back, "session.revert.cleared", "").context == 300
+    assert hearing(c, "session.revert.staged", ",\"revert\":{\"messageID\":\"u1\"}").context == 0
+    // The same when the session is opened like that.
+    c.read_info(std.json.Value.parse(r#"{"id":"ses_1","revert":{"messageID":"u2"}}"#)?)
+    assert c.context == 100
+}
+
+priv fn rests(outcome: str) -> str { "{\"id\":\"i$outcome\",\"type\":\"idle\",\"outcome\":\"$outcome\",\"time\":{\"created\":5}}" }
+priv fn finished(id: str, finish: str) -> (str, str) { ("session.step.ended", "\"assistantMessageID\":\"$id\",\"finish\":\"$finish\"") }
+
+test "a chat knows how its turns ended, stored and as it is heard" {
+    let more = "\"cost\":0"
+    let open = saved_reply("a1", more).replace("\"stop\"", "\"tool-calls\"")
+    let c = stored_chat([saved_prompt("u1"), open, saved_reply("a2", more), rests("succeeded"), saved_prompt("u2"), rests("interrupted"), saved_prompt("u3"), rests("title")])
+    assert [m.idle for m in c.messages] == [false, false, true, true, false] && [m.ends_turn() for m in c.messages] == [false, false, true, false, false] && c.says_idle
+    assert !stored_chat([saved_prompt("u1"), saved_reply("a2", more)]).says_idle
+    // It may stand at the end of the page before.
+    let first = Chat { sid: "ses_1", older: "x", idle_first: true }
+    let past = Past {}
+    past.add(std.json.Value.parse(saved_reply("a0", more))?)
+    first.load_older(mut past)
+    assert first.messages[0].idle && !first.idle_first
+    let over = ("session.execution.succeeded", "\"x\":0")
+    let live = after_events([finished("a1", "tool-calls"), finished("a2", "stop"), over])
+    assert [m.goes_on for m in live.messages] == [true, false] && [m.idle for m in live.messages] == [false, true] && live.says_idle
+}

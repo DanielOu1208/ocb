@@ -1,0 +1,138 @@
+namespace ocb
+
+/// The app with this as the answer to what it asked the server for `what`.
+priv fn words_came(mut a: App, what: str, data: str) { a.words_replied(what, true, "{\"data\":$data}", a.words.of.clone()); a.outbox.clear() }
+
+priv const TWO_SKILLS: str = "[{\"id\":\"look\",\"name\":\"Look up\",\"description\":\"How to\\n look\"},{\"id\":\"tidy\",\"name\":\"tidy\"}]"
+
+test "the box with the settings changes them with left and right, and remembers which one it was" {
+    let a = by_itself()
+    a.option_files.own = "/data/cli.json"
+    a.input.set_text("/settings")
+    let _ = pressed(mut a, terminal.KEY_ENTER)
+    if a.menu != .Settings { let _ = pressed(mut a, terminal.KEY_ENTER) }
+    assert a.menu == .Settings && a.items.len() == SETTINGS.len() && a.items[0].end == "blood ↵" && a.items[1].end == "system"
+    let seen = on_screen(mut a, 100, 60)
+    for part in ["Search settings", "Appearance", "blood ↵", "Color theme used across the interface"] { assert seen.contains(part) }
+    for _ in 0..8 { let _ = pressed(mut a, terminal.KEY_DOWN) }
+    assert a.items[a.at].label == "Verbosity" && a.items[a.at].end == "‹ low ›" && a.items[0].end == "blood"
+    let _ = pressed(mut a, terminal.KEY_RIGHT)
+    assert a.options.verbosity == "medium" && a.items[a.at].end == "‹ medium ›" && a.option_files.changed.len() == 1
+    let _ = pressed(mut a, terminal.KEY_LEFT)
+    let _ = pressed(mut a, terminal.KEY_LEFT)
+    assert a.options.verbosity == "high"
+    // Enter goes on, and the box stays open. What is typed finds one by other words, too.
+    let _ = pressed(mut a, terminal.KEY_ENTER)
+    assert a.options.verbosity == "low" && a.menu == .Settings
+    for c in ["l", "e", "a", "d", "e", "r"] { let _ = a.on_key(c.byte(0).to_u32(), 0, 0) }
+    assert a.items[0].label == "Leader timeout" && a.items[0].end == "‹ 2000 ms ›"
+    let _ = pressed(mut a, terminal.KEY_RIGHT)
+    assert a.options.leader_ms == 2_250 && a.items[a.at].end == "‹ 2250 ms ›" && a.filter.text() == "leader"
+}
+
+test "every setting has a value that can be shown, goes round, and counts at once" {
+    let a = by_itself()
+    for s in SETTINGS {
+        if s.sort == .Theme { continue }
+        let first = a.setting_shown(s)
+        assert a.setting_value(s) == s.usual || s.path == "terminal.copy"
+        a.change_setting(s.path, true)
+        assert a.setting_shown(s) != first && !a.option_at(s.path).is_null()
+        a.change_setting(s.path, false)
+        assert a.setting_shown(s) == first && !first.is_empty()
+    }
+    a.set_option("scroll.speed", std.json.Value.from_f64(0.25))
+    a.change_setting("scroll.speed", false)
+    let speed = setting_at("scroll.speed")
+    assert speed is .Some(s) && a.setting_shown(s) == "0.25"
+    // Something that is none of its values is as good as nothing.
+    a.set_option("session.verbosity", .Str("loud"))
+    assert setting_at("session.verbosity") is .Some(s) && a.setting_value(s) == "low"
+}
+
+test "a theme that is chosen from the settings leads back there" {
+    let a = by_itself()
+    a.show_settings("theme.name")
+    let _ = pressed(mut a, terminal.KEY_ENTER)
+    assert a.menu == .Themes
+    let _ = pressed(mut a, terminal.KEY_DOWN)
+    let _ = pressed(mut a, terminal.KEY_ENTER)
+    assert a.menu == .Settings && a.looks.name != "blood" && a.items[a.at].end == "${a.looks.name} ↵"
+    let _ = pressed(mut a, terminal.KEY_ENTER)
+    let _ = pressed(mut a, terminal.KEY_ESCAPE)
+    assert a.menu == .Settings
+    let _ = pressed(mut a, terminal.KEY_ESCAPE)
+    let _ = a.run_command("theme.switch")
+    let _ = pressed(mut a, terminal.KEY_ESCAPE)
+    assert a.menu == .None
+}
+
+test "skills are listed when somebody asks, and one goes into the prompt as a piece" {
+    let a = by_itself()
+    let _ = a.run_command("prompt.skills")
+    assert a.menu == .Skills && a.outbox.len() == 2 && a.outbox[0].path == "/api/skill?location%5Bdirectory%5D=/p" && on_screen(mut a, 100, 30).contains("Loading skills…")
+    words_came(mut a, "skills", TWO_SKILLS)
+    assert a.items.len() == 2 && a.items[1].label == "tidy   " && a.items[0].note == "How to look"
+    let _ = pressed(mut a, terminal.KEY_ENTER)
+    assert a.menu == .None && a.input.text() == "@look " && a.mentions.chips.list == [Chip { at: 0, text: "@look", what: .Skill { id: "look" } }]
+    a.put_skill("look")
+    assert a.input.text() == "@look "
+    assert a.mention_fields("@look now") == ",\"skills\":[{\"id\":\"look\",\"mention\":{\"start\":0,\"end\":5,\"text\":\"@look\"}}]"
+}
+
+test "a skill counts that is only typed, and not one that is a part of something else" {
+    let a = by_itself()
+    a.ask_named()
+    words_came(mut a, "skills", TWO_SKILLS)
+    for (text, ids) in [("use @look, then @tidy.", "look 4 tidy 16"), ("(@look)", ""), ("me@look", ""), ("@looks", ""), ("@look @look", "look 0"), ("é @tidy)!", "tidy 3"), ("@", ""), ("@,", "")] {
+        assert std.text.join(["${n.0} ${n.1}" for n in a.skills_named(text, [])], " ") == ids
+    }
+    // With a server places are counted as JavaScript does it.
+    a.own = .None
+    assert a.mention_fields("🌍 @tidy") == ",\"skills\":[{\"id\":\"tidy\",\"mention\":{\"start\":3,\"end\":8,\"text\":\"@tidy\"}}]"
+}
+
+test "a reference is found by its name, and what is in it behind that" {
+    let a = by_itself()
+    a.ask_named()
+    words_came(mut a, "skills", "[]")
+    words_came(mut a, "references", "[{\"name\":\"lib\",\"path\":\"/x y/lib\"},{\"name\":\"docs\",\"path\":\"/d\",\"source\":{\"type\":\"git\",\"repository\":\"a/docs\"}},{\"name\":\"no\",\"path\":\"/n\",\"hidden\":true}]")
+    write(mut a, "see @")
+    assert [i.label.clone() for i in a.items][..2] == ["@lib", "@docs"] && a.items[1].note == "a/docs" && a.items[0].end == "reference"
+    write(mut a, "lib")
+    assert a.items.len() == 1 && a.items[0].key == "reference:lib"
+    a.outbox.clear()
+    write(mut a, "/in/")
+    assert a.outbox.len() > 0 && a.outbox[a.outbox.len() - 1].path.starts_with("/api/fs/list?path=/x%20y/lib/in&") && a.items[0].label == "Searching…"
+    a.reference_listed(true, "{\"data\":[{\"path\":\"../x y/lib/in/deep/\",\"type\":\"directory\"},{\"path\":\"../x y/lib/in/b.txt\",\"type\":\"file\"}]}", "lib/in/")
+    assert [i.label.clone() for i in a.items] == ["lib/in/deep/", "lib/in/b.txt"]
+    write(mut a, "B")
+    assert [i.label.clone() for i in a.items] == ["lib/in/b.txt"]
+    let _ = pressed(mut a, terminal.KEY_ENTER)
+    assert a.input.text() == "see @lib/in/b.txt " && a.mentions.chips.list[0].what == .File { uri: "file:///x%20y/lib/in/b.txt", name: "lib/in/b.txt" }
+    // Nothing leads out of it.
+    a.outbox.clear()
+    write(mut a, "@lib/../../etc/")
+    assert !a.outbox.any({ r => r.path.contains("..") || r.path.contains("etc") })
+}
+
+test "status, help and debug are shown, and reloading says how it went" {
+    let a = by_itself()
+    a.servers.list = [ServerRow { name: "one", status: "connected" }, ServerRow { name: "two", status: "failed", error: "It fell over" }]
+    let _ = a.run_command("opencode.status")
+    for part in ["Status", "2 MCP servers", "one", "Connected", "It fell over"] { assert on_screen(mut a, 100, 30).contains(part) }
+    let _ = a.run_command("help.show")
+    assert on_screen(mut a, 100, 30).contains("to see all available actions")
+    let _ = a.on_key('x', 0, 0)
+    assert a.menu == .Help && a.input.is_empty()
+    let _ = pressed(mut a, terminal.KEY_ENTER)
+    assert a.menu == .None
+    let _ = a.run_command("opencode.debug")
+    a.words.facts = [("Version", "1"), ("Model", "a/b")]
+    let _ = a.on_key('c', 0, 0)
+    assert a.clips == [("Version: 1\nModel: a/b", "Debug info copied to clipboard")] && on_screen(mut a, 100, 30).contains("✓ copied")
+    let _ = a.run_command("location.reload")
+    assert a.menu == .None && a.told_last() == "Reloading configuration…" && a.outbox[a.outbox.len() - 1].path.starts_with("/api/location/reload?")
+    a.words_replied("reload", true, "", "")
+    assert a.told_last() == "Configuration reloaded"
+}

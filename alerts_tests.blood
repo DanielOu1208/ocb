@@ -1,0 +1,111 @@
+namespace ocb
+
+test "the window has the title of its session, as OpenCode cuts it" {
+    let a = opened()
+    a.chat.title = "Short"
+    assert a.window_title() == "OC | Short"
+    a.chat.title = "A title that is a good deal longer than forty letters"
+    assert a.window_title() == "OC | A title that is a good deal longer th…"
+    a.chat.title = "One\u{1b}]0;evil\u{7}"
+    assert !a.window_title().contains("\u{1b}") && !a.window_title().contains("\u{7}")
+    a.chat.sid = ""
+    assert a.window_title() == "OpenCode"
+    a.options.title = false
+    assert a.window_title().is_empty()
+}
+
+priv fn told(a: App) -> str { std.text.join(["${n.title}: ${n.text}" for n in a.compose.alerts], ", ") }
+
+test "whoever looks away hears of the end, of questions and of requests, but not from subagents" {
+    let a = opened()
+    a.chat.title = "Mine"
+    a.options.notifications = true
+    let end = r#"{"sessionID":"ses_1"}"#
+    let _ = event(mut a, "session.execution.succeeded", end)
+    assert told(a).is_empty()
+    let _ = a.on_input(.Focus { gained: false }, b"")
+    let _ = event(mut a, "session.execution.succeeded", end)
+    let _ = event(mut a, "permission.asked", r#"{"id":"p","sessionID":"ses_1","action":"shell","resources":["ls"]}"#)
+    let _ = event(mut a, "form.created", r#"{"form":{"id":"f","sessionID":"ses_1","title":"Which one","fields":[]}}"#)
+    let _ = event(mut a, "session.execution.failed", r#"{"sessionID":"ses_9","error":{"type":"x","message":"No\ncredit"}}"#)
+    assert told(a) == "Mine: Session done, Mine: Permission needs input, Which one: Input needs response, OpenCode: No credit"
+    a.compose.alerts.clear()
+    let _ = event(mut a, "session.created", r#"{"sessionID":"ses_k","parentID":"ses_1","title":"t","agent":"explore"}"#)
+    let _ = event(mut a, "session.execution.started", r#"{"sessionID":"ses_k"}"#)
+    // It is not done while a subagent still works for it.
+    let _ = event(mut a, "session.execution.succeeded", end)
+    let _ = event(mut a, "session.execution.succeeded", r#"{"sessionID":"ses_k"}"#)
+    assert told(a).is_empty()
+    let _ = event(mut a, "session.execution.succeeded", end)
+    let _ = a.on_input(.Focus { gained: true }, b"")
+    let _ = event(mut a, "session.execution.succeeded", end)
+    assert told(a) == "Mine: Session done"
+    // Sounds are asked for in the same place. That there are none is told once.
+    a.options.sound = true
+    for _ in 0..2 { let _ = event(mut a, "session.execution.succeeded", end) }
+    assert a.told_last().contains("Sounds are not supported") && a.toasts.len() == 1
+}
+
+test "folders are looked for where the words lead" {
+    for (typed, root, prefix, word) in [("", "/w/p", "", ""), ("sr", "/w/p", "", "sr"), ("src/de", "/w/p/src", "src/", "de"), ("../x", "/w", "../", "x"), ("..", "/w", "../", ""), ("../..", "/", "../../", ""), ("~", "/h", "~/", ""), ("~/a/b", "/h/a", "~/a/", "b"), ("/et", "/", "/", "et"), ("/usr/l", "/usr", "/usr/", "l")] {
+        let got = folder_search(typed, "/w/p", "/h")
+        assert got == (root.clone(), prefix.clone(), word.clone())
+    }
+}
+
+/// Answers the last question about folders.
+priv fn look_now(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    let r = a.outbox[a.outbox.len() - 1].clone()
+    a.outbox.clear()
+    let _ = a.on(look_at_paste(r))
+}
+
+test "the next session starts in the folder of /cd, and folders used lately are offered first" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("ocb-cd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let top = std.sys.Fs.resolve(t.path())?
+        for d in ["p/.git", "p/.hid", "p/Src/in side", "p/tests", "data"] { std.sys.Fs.make_dir_all("$top/$d")? }
+        std.sys.write_text("$top/p/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("$top/p/readme", "x")?
+        let a = App.new("$top/p", top)
+        a.online = true
+        a.mentions.data = "$top/data"
+        a.home = top.clone()
+        a.compose.now = 5
+        write(mut a, "/cd ")
+        look_now(mut a)
+        assert a.menu == .Folders && [i.label.clone() for i in a.items] == ["Src/", "tests/"]
+        write(mut a, "s")
+        look_now(mut a)
+        assert [i.label.clone() for i in a.items] == ["Src/"]
+        let _ = press(mut a, terminal.KEY_TAB)
+        look_now(mut a)
+        assert a.input.text() == "/cd Src/" && [i.label.clone() for i in a.items] == ["Src/", "Src/in side/"]
+        let _ = press(mut a, terminal.KEY_DOWN)
+        let _ = press(mut a, terminal.KEY_ENTER)
+        assert a.menu == .None && a.input.text() == "/cd Src/in side/"
+        let _ = press(mut a, terminal.KEY_ENTER)
+        look_now(mut a)
+        assert a.cwd == "$top/p/Src/in side" && a.place == "~/p/Src/in side" && a.input.is_empty()
+        assert a.outbox.any({ r => r.path.contains(encoded(a.cwd)) })
+        write(mut a, "/cd ")
+        a.outbox.retain { r => r.path == LOOK }
+        look_now(mut a)
+        assert a.items[0].label == "~/p/Src/in side" && a.items[0].note == "recent"
+        for _ in 0..2 { let _ = press(mut a, 'd', terminal.MOD_CTRL) }
+        look_now(mut a)
+        assert a.items.len() == 1 && a.items[0].key.is_empty() && !(std.sys.Fs.read_text("$top/data/directory-recents.json")?.contains("in side"))
+        let _ = press(mut a, 'c', terminal.MOD_CTRL)
+        a.fill_input("/cd nowhere")
+        let _ = press(mut a, terminal.KEY_ENTER)
+        look_now(mut a)
+        assert a.told_last() == "Directory not found: $top/p/Src/in side/nowhere" && a.cwd.ends_with("in side")
+        // An open session is moved by the engine.
+        a.chat.sid = "ses_1"
+        a.fill_input("/cd ..")
+        a.outbox.clear()
+        let _ = press(mut a, terminal.KEY_ENTER)
+        assert a.outbox[0].path == "/api/session/ses_1/move" && a.outbox[0].body == "{\"directory\":\"..\"}"
+    }
+}

@@ -1,0 +1,140 @@
+namespace ocb
+
+// Telling the person something for a while, and waking up later. There is one sleeping task for everything
+// that has to happen at some time, in `main.blood`, and it only wakes when something is due.
+
+/// How something that is told is meant.
+@derive(Copy, Eq, Show)
+pub enum Tone { Info, Success, Warning, Error }
+
+@derive(Eq, Show)
+pub struct Toast {
+    pub tone: Tone
+    pub title: str = ""
+    pub text: str
+    /// The command that a click on it runs, or nothing.
+    pub act: str = ""
+    pub ms: u64
+}
+
+/// How long a toast stays, unless it says so itself.
+pub const TOAST_MS: u64 = 5_000
+/// How long one stays that says what is being waited for. It is taken away when that is over.
+const WAITING_MS: u64 = 60_000
+/// The most that wait for their turn. Something that goes wrong again and again must not fill the memory.
+priv const MOST_TOASTS: u64 = 20
+
+/// What else can be said about a toast: `a.tell(.Info, "Restarted", title: "Server", ms: 3_000)`.
+pub struct Telling {
+    pub title: str = ""
+    pub act: str = ""
+    pub ms: u64 = TOAST_MS
+}
+
+/// Tells something: `Copied`, `Agent not found`. It takes the place of what was told before, as in OpenCode, and only
+/// waits for its turn while the mouse is on that or others wait already. The first of `App.toasts` is the one to show.
+/// Nothing happens for an empty text.
+pub fn App.tell(mut a: App, tone: Tone, text: str, more: Telling = Telling {}) {
+    let (title, act, ms) = (more.title.clone(), more.act.clone(), more.ms)
+    if text.is_empty() || a.toasts.any({ t => t.text == text && t.title == title }) { return }
+    a.toasts.retain { t => t.ms != WAITING_MS }
+    if a.toasts.len() == 1 && a.read.toast.left_ms == 0 { a.toasts.clear() }
+    if a.toasts.len() >= MOST_TOASTS { let _ = std.Vec.remove(mut a.toasts, 1) ?? return }
+    a.toasts.push(Toast { tone, title, text: text.clone(), act, ms })
+    if a.toasts.len() == 1 { a.read.toast.left_ms = 0; a.wake_in(.Toast, ms) }
+}
+
+/// Takes the first toast away, and starts the time of the next one.
+pub fn App.next_toast(mut a: App) {
+    if !a.toasts.is_empty() { let _ = std.Vec.remove(mut a.toasts, 0) ?? return }
+    if a.toasts.is_empty() { a.hush(.Toast) } else { a.wake_in(.Toast, a.toasts[0].ms) }
+}
+
+/// Takes everything away that was told.
+pub fn App.forget_told(mut a: App) {
+    a.toasts.clear()
+    a.hush(.Toast)
+}
+
+/// What was told last, or why there is no connection.
+pub fn App.told_last(a: App) -> str { if a.toasts.is_empty() { a.notice.clone() } else { a.toasts[a.toasts.len() - 1].text.clone() } }
+
+// --- Waking up ---
+
+/// What the app wakes up for.
+@derive(Copy, Eq, Show)
+pub enum Alarm {
+    /// The toast on the screen has been there long enough.
+    Toast
+    /// No key came after the leader.
+    Leader
+    /// The first Escape is forgotten.
+    Escape
+    /// A wait before another try is counted down.
+    Retry
+    /// The output of a command is looked at again.
+    Output
+    /// A second press that confirms something does so no more.
+    Confirm
+    /// The mouse is held at the edge of the conversation, which goes on.
+    Drag
+    /// A command has run for long enough to say how it goes to the background.
+    Hint
+    /// The goal of the session may have waited for too long.
+    Goal
+}
+
+/// What the app wakes up for, and when.
+pub struct Alarms {
+    pub list: Vec<(Alarm, u64)> = []
+    /// When the spinner turns next, or 0 while nothing runs.
+    pub turn_ns: u64 = 0
+}
+
+/// Has `P_rang` called with `alarm` after a while. Asked for again, only the new time counts.
+pub fn App.wake_in(mut a: App, alarm: Alarm, ms: u64) {
+    a.hush(alarm)
+    a.alarms.list.push((alarm, std.perf.now_ns() + ms * 1_000_000))
+}
+
+/// Takes back what `wake_in` asked for.
+pub fn App.hush(mut a: App, alarm: Alarm) { a.alarms.list.retain { x => x.0 != alarm } }
+
+/// Does what is due: that is up to whoever draws the screen, before it sleeps. Says what the screen should do, and
+/// when something is due again, or 0.
+fn App.look_at_clock(mut a: App, now: u64) -> (tui.Action, u64) {
+    let next = tui.Action.None
+    if a.alarms.turn_ns != 0 && now >= a.alarms.turn_ns {
+        a.alarms.turn_ns = 0
+        next = a.on(.Tick)
+    }
+    if a.alarms.list.any({ x => x.1 <= now }) { next = a.on(.Rang) }
+    if a.alarms.turn_ns == 0 && a.ticks() { a.alarms.turn_ns = now + (TURN_MS - FRAME_MS.to_u64()) * 1_000_000 }
+    (next, a.next_time())
+}
+
+/// How long the spinner shows one of its signs.
+priv const TURN_MS: u64 = 80
+
+/// When something is due next, or 0.
+fn App.next_time(a: App) -> u64 {
+    // Text being streamed redraws within a frame and turns the spinner too, so it has a frame more.
+    let next = if a.alarms.turn_ns == 0 { 0 } else { a.alarms.turn_ns + FRAME_MS.to_u64() * 1_000_000 }
+    for x in a.alarms.list { if next == 0 || x.1 < next { next = x.1 } }
+    next
+}
+
+/// Does what is due of what `wake_in` asked for.
+fn App.rang(mut a: App) {
+    let now = std.perf.now_ns()
+    let due = [x.0 for x in a.alarms.list if x.1 <= now]
+    for alarm in due {
+        a.hush(alarm)
+        match alarm {
+            .Leader => { a.held_keys = Held {} },
+            .Toast => a.next_toast(),
+            _ => {},
+        }
+        a.part_rang(alarm)
+    }
+}

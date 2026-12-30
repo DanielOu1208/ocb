@@ -1,0 +1,112 @@
+namespace engine
+
+// What git says of a project, and its worktrees.
+
+test "branches, bases and what changed, without a trace in the project" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Live } {
+        assert trying("$PLAIN; git checkout -q -b topic main; echo 1 >> a.txt; GIT_COMMITTER_DATE='2035-01-01T00:00:00' git commit -qam topic; echo 2 >> a.txt; echo new > new.txt; rm src/one.txt; echo x > x.log; printf 'a\\0b' > data.bin", "") { y =>
+            let git = git_print(y.place.root)
+            perform(try_setup(y)) { mut p =>
+                assert p.ask("GET", "/api/vcs", "").1 == "{\"location\":{\"directory\":${ocb.quote(y.place.root)}},\"data\":{\"provider\":\"git\",\"branch\":{\"current\":\"topic\",\"default\":\"main\"}}}"
+                assert p.tries("GET", "/api/vcs/base").1.encode() == "{\"name\":\"main\",\"ref\":\"refs/heads/main\",\"source\":\"reflog\"}"
+                assert p.tries("GET", "/api/vcs/branch").1.encode() == "[\"topic\",\"main\"]" && p.tries("GET", "/api/vcs/branch?search=MA&limit=3").1.encode() == "[\"main\"]"
+                assert file_names(p.tries("GET", "/api/vcs/status").1) == "modified a.txt 1, added data.bin 0, added new.txt 1, deleted src/one.txt 0"
+                let work = p.tries("GET", "/api/vcs/diff?mode=working").1
+                assert file_names(work) == "modified a.txt 1, added data.bin 0, added new.txt 1, deleted src/one.txt 0"
+                assert ocb.text_at(work.at(0) ?? std.json.Value.Null, "patch").contains("\n hello\n world\n 1\n+2\n") && ocb.text_at(work.at(2) ?? std.json.Value.Null, "patch").contains("\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+new\n")
+                assert file_names(p.tries("GET", "/api/vcs/diff?mode=branch").1) == "modified a.txt 2, added data.bin 0, added new.txt 1, deleted src/one.txt 0"
+                assert file_names(p.tries("GET", "/api/vcs/diff?mode=committed&context=0").1) == "modified a.txt 1"
+                assert file_names(p.tries("GET", "/api/vcs/diff?mode=committed&base=topic").1) == ""
+                assert p.tries("GET", "/api/vcs/diff?mode=committed&base=--output=x").0 == 503 && p.tries("GET", "/api/vcs/diff?mode=all").0 == 400
+                // A folder of it, and one without a repository.
+                assert file_names(p.tries("GET", "/api/vcs/diff?mode=working&location%5Bdirectory%5D=${ocb.encoded("${y.place.root}/src")}").1) == "deleted src/one.txt 0"
+                assert p.tries("GET", "/api/vcs?location%5Bdirectory%5D=/usr/lib").1.encode() == "{\"branch\":{}}" && p.tries("GET", "/api/vcs/diff?mode=working&location%5Bdirectory%5D=/usr/lib").1.encode() == "[]"
+            }
+            assert git_print(y.place.root) == git && sh(y.place.root, "ls ../data/tmp") == ""
+        }
+        assert trying("git init -q -b main .; echo a > a.txt", "") { y =>
+            let git = git_print(y.place.root)
+            perform(try_setup(y)) { mut p =>
+                assert file_names(p.tries("GET", "/api/vcs/diff?mode=working").1) == "added a.txt 1" && file_names(p.tries("GET", "/api/vcs/diff?mode=committed").1) == "" && p.tries("GET", "/api/vcs/base").1.is_null()
+            }
+            assert git_print(y.place.root) == git
+        }
+    }
+}
+
+/// A repository in whose `.git` there are programs in all places where git looks for some.
+priv const BAITED: str = """
+mkdir ../ran; bait() { printf '#!/bin/sh\\n: > %s/%s\\n%s\\n' "$$(cd ../ran; pwd)" "$$1" "$${2:-cat}" > "../$$1.sh"; chmod +x "../$$1.sh"; echo "$$(cd ..; pwd)/$$1.sh"; }
+git init -q -b main lib; (cd lib; echo x > x.txt; echo '*.txt filter=deep' > .gitattributes; git add -A; git commit -qm lib); git add lib 2>/dev/null
+printf '*.txt filter=a=b\\n*.inc filter=inc\\n*.wt filter=wt\\n' > .gitattributes; echo 1 > a.inc; echo 1 > a.wt; echo 1 > lazy; git add -A; git commit -qm second
+t=$$(git cat-file commit HEAD | awk '{ print } /^committer/ { print "gpgsig -----BEGIN PGP SIGNATURE-----\\n \\n abc\\n -----END PGP SIGNATURE-----" }' | git hash-object -t commit -w --stdin)
+git update-ref -m 'branch: Created from other' refs/heads/main $$t
+printf '[filter "a=b"]\\n\\tclean = %s\\n[include]\\n\\tpath = more\\n[extensions]\\n\\tworktreeConfig = true\\n\\tpartialClone = origin\\n[log]\\n\\tshowSignature = true\\n[gpg]\\n\\tprogram = %s\\n[remote "origin"]\\n\\tpromisor = true\\n\\turl = %s\\n\\tuploadpack = %s\\n[core]\\n\\trepositoryformatversion = 1\\n' "$$(bait equals)" "$$(bait signature 'exit 1')" "$$PWD" "$$(bait fetch 'exit 1')" >> .git/config
+printf '[filter "inc"]\\n\\tclean = %s\\n' "$$(bait included)" > .git/more; printf '[filter "wt"]\\n\\tclean = %s\\n' "$$(bait worktree)" > .git/config.worktree
+printf '[filter "deep"]\\n\\tclean = %s\\n' "$$(bait submodule)" >> lib/.git/config
+sleep 1; for f in a.txt a.inc a.wt lazy; do echo 2 >> $$f; done; echo y > lib/x.txt
+"""
+
+/// Whether this person wants to be asked before a project runs something.
+priv fn ask_first(y: Try, on: bool) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(y.place.data) ?? ()
+    assert (try std.sys.write_text("${y.place.data}/ocb.json", "{\"project_question\":$on}")).is_ok()
+}
+
+test "with the question on nothing that a project's own git names runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Live } {
+        // Without it they run, as in OpenCode, so the bait is good.
+        for asks in [false, true] {
+            assert trying("$PLAIN\n$BAITED", "") { y =>
+                ask_first(y, asks)
+                perform(try_setup(y)) { mut p =>
+                    // The second time an object is missing, which git would fetch.
+                    for lost in [false, true] {
+                        if lost { let _ = sh(y.place.root, "b=$$(git rev-parse HEAD:lazy); rm -f .git/objects/$$(echo $$b | cut -c1-2)/$$(echo $$b | cut -c3-)") }
+                        for path in ["/api/vcs", "/api/vcs/base", "/api/vcs/branch", "/api/vcs/status", "/api/vcs/diff?mode=working", "/api/vcs/diff?mode=branch"] { let _ = p.ask("GET", path, "") }
+                    }
+                }
+                assert sh(y.place.root, "ls ../ran") == (if asks { "" } else { "equals\nfetch\nincluded\nsignature\nsubmodule\nworktree\n" })
+            }
+        }
+        // A name that cannot be read could be one of a program.
+        assert trying("$PLAIN; printf '[filter \"\\377\"]\\n\\tclean = x\\n' >> .git/config", "") { y =>
+            ask_first(y, true)
+            perform(try_setup(y)) { mut p => assert p.tries("GET", "/api/vcs/diff?mode=working").0 == 503 }
+        }
+    }
+}
+
+priv fn going(project: str, dir: str, force: bool) -> str { "{\"projectID\":${ocb.quote(project)},\"directory\":${ocb.quote(dir)},\"force\":$force}" }
+
+test "worktrees are made and removed, and nothing else is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Live } {
+        assert trying("$PLAIN; git branch side; mkdir ../other; echo keep > ../other/keep", "src") { y =>
+            keep_session(y, "ses_a", []) ?? ()
+            let top = y.t.top.clone()
+            let id = ocb.quote(top)
+            perform(try_setup(y)) { mut p =>
+                let projects = std.json.Value.parse(p.ask("GET", "/api/project", "").1) ?? std.json.Value.Null
+                assert projects.len() == 1 && ocb.text_at(projects.at(0) ?? std.json.Value.Null, "id") == top && ocb.text_at(projects.at(0) ?? std.json.Value.Null, "vcs") == "git"
+                let list = "/api/worktree?projectID=${ocb.encoded(top)}"
+                assert p.ask("GET", list, "").1 == "[{\"directory\":$id}]" && p.ask("GET", "$list/src", "").1 == "[{\"directory\":$id}]"
+                let made = std.json.Value.parse(p.post("/api/worktree", "{\"projectID\":$id,\"name\":\"../up and away\"}").1) ?? std.json.Value.Null
+                let dir = ocb.text_at(made, "directory")
+                assert dir.starts_with("${y.t.dir[..y.t.dir.find("/snapshots") ?? 0]}/worktree/") && leaf_of(dir) == "..-up and away" && sh(dir, "cat a.txt; git symbolic-ref -q HEAD || echo detached") == "hello\nworld\ndetached\n"
+                assert ocb.text_at(p.sees("worktree.updated"), "projectID") == top
+                // The same name once more, from a branch, and one without a name.
+                assert ocb.text_at(std.json.Value.parse(p.post("/api/worktree", "{\"projectID\":$id,\"name\":\"../up and away\",\"branch\":\"side\"}").1) ?? std.json.Value.Null, "directory") == "$dir-2"
+                assert p.post("/api/worktree", "{\"projectID\":$id}").0 == 200 && p.post("/api/worktree", "{\"projectID\":$id,\"branch\":\"--force\"}").0 == 400 && p.post("/api/worktree", "{\"projectID\":$id,\"branch\":\"none\"}").0 == 400
+                assert p.ask("GET", list, "").1.contains("{\"directory\":${ocb.quote(dir)},\"strategy\":\"git\"}")
+                let _ = sh(dir, "echo dirty > dirty")
+                let (no, why) = p.tries("DELETE", "/api/worktree", going(top, dir, false))
+                assert no == 400 && ocb.text_at(why, "message").contains("modified or untracked") && why.get_view("forceRequired").is_some()
+                assert p.ask("DELETE", "/api/worktree", going(top, dir, true)).0 == 204 && !(std.sys.Fs.exists(dir) ?? true)
+                // Only its worktrees, and not the project itself.
+                for d in ["$top/../other", top.clone(), "/", ""] { assert p.ask("DELETE", "/api/worktree", going(top, d, true)).0 == 400 }
+                assert p.ask("GET", "/api/worktree?projectID=/none", "").0 == 404
+            }
+            assert sh(top, "cat ../other/keep a.txt") == "keep\nhello\nworld\n"
+        }
+    }
+}

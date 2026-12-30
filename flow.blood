@@ -1,0 +1,208 @@
+namespace ocb
+
+/// A text or thought that is still being written. Finished blocks and lines keep their rows, so new
+/// text costs only as much as the block it lands in. The rows are always the ones `markdown` gives for
+/// all of it.
+pub struct Flow {
+    pub rows: Page
+    /// Rows to show: all but the blank ones that `markdown` leaves off the end.
+    pub shown: u64 = 0
+    priv base: Frame
+    priv stream: md.EventStream
+    priv lists: Lists = Lists {}
+    /// Rows of finished blocks. The rest belong to the open one and may change.
+    priv firm: u64 = 0
+    priv open: Open
+    /// Bytes of the source read so far, and how many more they became when their tabs were widened.
+    priv read: u64 = 0
+    priv extra: u64 = 0
+    /// Where a line may define a link that text above it uses, as in `[label]: url`.
+    priv doubts: Vec<u64> = []
+    /// Lays everything out again each time, because new text may change finished blocks.
+    priv whole: bool = false
+    /// Where showing the source can go on.
+    priv spot: Option<Spot> = .None
+}
+
+/// How the open block was drawn last time. Its text only grows, so the blocks inside it that still
+/// start and end where they did still look the same.
+priv struct Open {
+    blocks: Vec<md.Block> = []
+    places: Vec<md.Span> = []
+    /// How wide the numbers are that start with each.
+    digits: Vec<u64> = []
+    /// Rows there were before each, and after the last.
+    rows: Vec<u64> = []
+    /// Where the code block or the table at `code` can go on.
+    code: u64 = 0
+    spot: Option<Spot> = .None
+    table: Option<TableSpot> = .None
+}
+
+pub fn Flow.new(base: Frame) -> Flow {
+    let stream = md.EventStream.new(.Gfm)
+    // A fresh stream holds blocks back while a later line could define their links. After an
+    // index pass, here over nothing, it hands each one out as it ends; `doubts` covers the links.
+    let start = stream.begin_index()
+    stream.rewind(move start)
+    Flow { rows: Page.new(), base, stream, open: Open {} }
+}
+
+/// Reads the Markdown added to the end of `src` since the last call.
+pub fn Flow.grow(mut f: Flow, src: str) {
+    let from = f.read
+    f.read = src.len()
+    let piece = untab(src[from..src.len()].clone())
+    let added = terminal.sanitize(piece)
+    // Only a dropped character changes the length. An escape code may even span two pieces.
+    if added.len() != piece.len() { f.whole = true }
+    if f.whole || !f.add(src, from, added) {
+        f.whole = true
+        f.rows.clear()
+        markdown(clean(src), f.base, mut f.rows)
+    }
+    f.shown = f.rows.len()
+    while f.shown > 0 && f.rows.is_blank(f.shown - 1) { f.shown -= 1 }
+}
+
+/// Reads what was added to the end of `src`, and shows it as it was written.
+pub fn Flow.show_source(mut f: Flow, src: str) {
+    let from = f.spot ?? Spot { lexer: syntax.start("markdown") }
+    let whole = terminal.has_term_hazard(src) || src.contains("\t")
+    f.rows.truncate(if whole { 0 } else { from.rows })
+    if whole { let _ = code_lines(clean(src), Spot { lexer: syntax.start("markdown") }, f.base, mut f.rows); f.spot = .None } else { f.spot = .Some(code_lines(src, from, f.base, mut f.rows)) }
+    f.shown = f.rows.len()
+}
+
+/// Lays out only what `added` can change. False when it may define a link for text already done.
+priv fn Flow.add(mut f: Flow, src: str, from: u64, added: str) -> bool {
+    let base = f.base
+    let rows = std.mem.replace(mut f.rows, Page.new())
+    let lists = std.mem.replace(mut f.lists, Lists {})
+    let doubts = std.mem.take(mut f.doubts)
+    find_doubts(src, from, mut f.extra, mut doubts)
+    let open = std.mem.replace(mut f.open, Open {})
+    let firm = f.firm
+    let bytes = std.bytes.of_str(added)
+    f.stream.feed(bytes) { batch, mut inlines =>
+        // The open block is finished, so what was drawn of it makes way.
+        rows.truncate(firm)
+        put_batch(batch, mut inlines, base, mut lists, mut rows)
+        clear_doubts(batch, mut doubts)
+        firm = rows.len()
+        open = Open {}
+    }
+    f.firm = firm
+    f.lists = lists.clone()
+    f.doubts = doubts.clone()
+    // The open block is drawn as if the text ended here, on a copy so that it can go on.
+    let end = f.stream.clone()
+    let first = true
+    end.finish { batch, mut inlines =>
+        if first { put_open(batch, mut inlines, base, mut lists, mut open, mut rows) }
+        else { put_batch(batch, mut inlines, base, mut lists, mut rows) }
+        first = false
+        clear_doubts(batch, mut doubts)
+    }
+    if first { rows.truncate(firm) }
+    f.open = open
+    f.rows = rows
+    doubts.is_empty()
+}
+
+/// Whether block `i` is the code or the table drawn last, now longer, and so can go on from its last line. The
+/// language of code may still be arriving too.
+priv fn Open.goes_on(o: Open, i: u64, ev: md.Block, place: md.Span) -> bool {
+    if i != o.code || place.start != o.places[i].start { return false }
+    match (o.blocks[i], ev) {
+        (.Code { info: a, .. }, .Code { info: b, .. }) => a == b,
+        (.Table { text: a, layout: x }, .Table { text: b, layout: y }) => a.start == b.start && x == y,
+        _ => false,
+    }
+}
+
+/// Draws the open block, starting at the first block inside it that differs from last time.
+priv fn put_open(
+    batch: md.Batch, mut inlines: md.Inlines, base: Frame, mut ls: Lists, mut open: Open, mut out: Page,
+) {
+    let old = open.blocks.len()
+    let same: u64 = 0
+    while same < old && same < batch.events.len() && open.blocks[same] == batch.events[same] && open.places[same] == batch.sources[same] {
+        if open.digits[same] != digits_at(batch.events, same) { break }
+        ls.pass(batch.events[same], open.digits[same])
+        same += 1
+    }
+    let goes_on = same < old && same < batch.events.len() && open.goes_on(same, batch.events[same], batch.sources[same])
+    let spot = if goes_on { open.spot } else { Option<Spot>.None }
+    let table = std.mem.replace(mut open.table, .None)
+    if !goes_on { table = .None }
+    let before = if old > 0 { open.rows[same] } else { out.len() }
+    out.truncate(if spot is .Some(at) { at.rows } else if table is .Some(t) { t.rows } else { before })
+    open.blocks.truncate(same)
+    open.places.truncate(same)
+    open.digits.truncate(same)
+    open.rows.truncate(same)
+    open.spot = .None
+    for i in same..batch.events.len() {
+        let ev = batch.events[i]
+        open.blocks.push(ev)
+        open.places.push(batch.sources[i])
+        open.rows.push(if i == same { before } else { out.len() })
+        open.digits.push(digits_at(batch.events, i))
+        if i > same { spot = .None; table = .None }
+        let f = if spot.is_some() || table.is_some() { ls.frame(base) } else { ls.begin(ev, base, mut out) }
+        if ev is .Code { info, text } {
+            open.spot = .Some(put_code(batch, info, text, spot, f, mut out))
+            open.code = i
+        } else if ev is .Table { text, layout } {
+            open.table = put_table(batch, mut inlines, text, layout, table, f, mut out)
+            open.code = i
+        } else { put_block(batch, ev, mut inlines, f, mut out) }
+        ls.pass(ev, open.digits[i])
+    }
+    open.rows.push(out.len())
+}
+
+/// Notes each `]:` at or after `from` whose label starts a line, not counting list and quote marks.
+/// The places are in the text as it was read, `extra` bytes further on than in the source.
+priv fn find_doubts(src: str, from: u64, mut extra: u64, mut doubts: Vec<u64>) {
+    let b: [u8] = src
+    for i in from..b.len() {
+        if b[i] == '\t' { extra += 3 }
+        if b[i] == ':' && i > 0 && b[i - 1] == ']' && starts_label(b, i - 1) { doubts.push(i + extra) }
+    }
+}
+
+priv fn starts_label(b: [u8], close: u64) -> bool {
+    let i = close
+    while i > 0 {
+        i -= 1
+        if b[i] == '[' {
+            let at = i
+            while at > 0 && is_mark(b[at - 1]) { at -= 1 }
+            if at == 0 || b[at - 1] == '\n' { return true }
+            // A label cannot hold another bracket unless that one is escaped.
+            if b[i - 1] != '\\' { return false }
+        }
+    }
+    false
+}
+
+/// What can stand before a paragraph on its first line: spaces, `>`, bullets and numbers.
+priv fn is_mark(c: u8) -> bool {
+    match c {
+        ' ' | '\t' | '>' | '-' | '*' | '+' | '.' | ')' => true,
+        _ => c >= '0' && c <= '9',
+    }
+}
+
+/// Code defines no links, whatever it looks like.
+priv fn clear_doubts(batch: md.Batch, mut doubts: Vec<u64>) {
+    if doubts.is_empty() { return }
+    for i in 0..batch.events.len() {
+        if batch.events[i] is .Code { .. } {
+            let s = batch.sources[i]
+            doubts.retain({ at => at < s.start || at >= s.end })
+        }
+    }
+}

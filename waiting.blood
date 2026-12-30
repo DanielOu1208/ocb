@@ -1,0 +1,119 @@
+namespace ocb
+
+// Prompts that were sent and come back: those that wait until all the work is done, in a list of their own, and
+// the last one when it is stopped before there was any answer.
+
+/// The prompts that wait until all the work is done, the first one first.
+fn App.waiting_prompts(a: App) -> Vec<Message> { [m.clone() for m in a.chat.messages if m.queued && m.later] }
+
+fn App.waiting_items(a: App) -> Vec<Item> {
+    let all = a.waiting_prompts()
+    [Item { key: all[i].id.clone(), label: all[i].text.replace("\n", " "), end: "${i + 1} of ${all.len()}" } for i in 0..all.len()]
+}
+
+/// Changes when a waiting prompt is delivered: `steer` is with the next step.
+fn App.change_waiting(mut a: App, id: str, delivery: str) {
+    a.ask_part(.Compose, .Patch, "/api/session/${a.chat.sid}/inbox/$id", "{\"delivery\":\"$delivery\"}", "waiting", delivery)
+}
+
+/// Takes a waiting prompt back: for good, or into the box.
+fn App.cancel_waiting(mut a: App, id: str, undo: bool) {
+    let sid = a.chat.sid.clone()
+    if !undo { a.ask_part(.Compose, .Delete, "/api/session/$sid/inbox/$id", "", "waiting", "delete"); return }
+    if a.compose.shell && !a.input.is_empty() { a.tell(.Error, "Leave shell mode before undoing a queued prompt"); return }
+    if a.compose.returning.is_some() { return }
+    let .Some(i) = a.chat.messages.find_index({ m => m.id == id }) else { return }
+    let message = a.chat.messages[i].clone()
+    a.compose.chores.push(.Keep { draft: a.draft_from(message) })
+    a.compose.returning = .Some(Returning { sid, message, step: .Cancel })
+}
+
+// --- Stopped before there was an answer ---
+
+@derive(Copy, Eq, Show)
+pub enum BackStep {
+    /// The stop was sent, and the turn has not ended yet.
+    Stops
+    /// It has ended, and the last events of it are waited for.
+    Waits
+    Stage
+    Commit
+    /// It never was part of the conversation, and is taken out of those that wait.
+    Cancel
+}
+
+/// A message on its way back into the box, and how far that is.
+pub struct Returning { pub sid: str, pub message: Message, pub step: BackStep }
+
+/// Notes that the turn is being stopped. When nothing is typed or waiting, whoever stops before there is an answer
+/// most likely wants to say it in other words.
+fn App.stops_turn(mut a: App) {
+    if !a.input.is_empty() || a.compose.shell || a.chat.sid.is_empty() || a.chat.messages.any({ m => m.queued }) { return }
+    if a.unanswered() is .Some(m) { a.compose.returning = .Some(Returning { sid: a.chat.sid.clone(), message: m.clone(), step: .Stops }) }
+}
+
+/// The last prompt, when nothing came after it that would be lost with it.
+priv fn App.unanswered(a: App) -> Option<Message> {
+    let i = a.chat.messages.len()
+    while i > 0 {
+        i -= 1
+        let m = a.chat.messages[i]
+        match m.role {
+            .User => return .Some(m.clone()),
+            .Assistant => { if m.parts.any({ p => p.kind == .Tool || (p.kind == .Text && !p.text.trim().is_empty()) }) { return .None } },
+            // Something else started this turn.
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+/// The turn of a session has ended.
+fn App.turn_stopped(mut a: App, sid: str, kind: str) {
+    let .Some(r) = a.compose.returning else { return }
+    if r.sid != sid || r.step != .Stops { return }
+    if kind != "session.execution.interrupted" { a.compose.returning = .None; return }
+    a.go_on_returning(.Waits)
+    a.ask_part(.Compose, .Post, "/api/experimental/session/$sid/wait", "", "return")
+}
+
+priv fn App.go_on_returning(mut a: App, step: BackStep) { if a.compose.returning is .Some(r) { a.compose.returning = .Some(Returning { step, ..r.clone() }) } }
+
+/// The pictures of a message that comes back are safe now.
+fn App.media_kept(mut a: App) {
+    let .Some(r) = a.compose.returning else { return }
+    let (sid, id, step) = (r.sid.clone(), r.message.id.clone(), r.step)
+    if step == .Cancel { a.ask_part(.Compose, .Delete, "/api/session/$sid/inbox/$id", "", "return") }
+    // No tool was called, so a file that changed meanwhile was changed by the person.
+    if step == .Stage { a.ask_part(.Compose, .Post, "/api/session/$sid/revert/stage", "{\"messageID\":${quote(id)},\"files\":false}", "return") }
+}
+
+/// The server did one of the steps, or refused it.
+fn App.returned(mut a: App, ok: bool, body: str) {
+    let .Some(r) = a.compose.returning else { return }
+    let (sid, message, step) = (r.sid.clone(), r.message.clone(), r.step)
+    if !ok {
+        a.compose.returning = .None
+        a.tell(.Error, why_of(body), title: if step == .Cancel { "Failed to undo pending prompt" } else { "The prompt cannot be taken back" })
+        return
+    }
+    match step {
+        .Waits => {
+            // Something may have arrived since.
+            if a.chat.sid == sid && !(a.unanswered() is .Some(m) && m.id == message.id) { a.compose.returning = .None; return }
+            a.go_on_returning(.Stage)
+            a.compose.chores.push(.Keep { draft: a.draft_from(message) })
+        },
+        .Stage => {
+            a.go_on_returning(.Commit)
+            a.ask_part(.Compose, .Post, "/api/session/$sid/revert/commit", "{}", "return")
+        },
+        .Commit | .Cancel => {
+            a.compose.returning = .None
+            if a.menu == .Queued { a.menu = .None }
+            a.give_message(sid, message)
+            if a.chat.sid == sid { a.compose.put.clear() }
+        },
+        .Stops => {},
+    }
+}

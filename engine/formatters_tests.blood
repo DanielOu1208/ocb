@@ -1,0 +1,72 @@
+namespace engine
+
+priv fn json_said(s: str) -> std.json.Value { std.json.Value.parse(s) ?? std.json.Value.Null }
+
+test "what files say about formatters adds up" {
+    assert formatter_over("", json_said("true")) == "true"
+    assert formatter_over("{\"a\":{\"command\":[\"x\"]}}", json_said("false")) == "false"
+    assert formatter_over("true", json_said("{\"a\":{\"disabled\":true}}")) == "{\"a\":{\"disabled\":true}}"
+    let sum = formatter_over("{\"a\":{\"command\":[\"x\"],\"environment\":{\"A\":\"1\",\"B\":\"2\"}},\"b\":{\"disabled\":true}}", json_said("{\"a\":{\"extensions\":[\".q\"],\"environment\":{\"B\":\"3\"}},\"b\":{\"disabled\":false}}"))
+    assert sum == "{\"a\":{\"command\":[\"x\"],\"extensions\":[\".q\"],\"environment\":{\"A\":\"1\",\"B\":\"3\"}},\"b\":{\"disabled\":false}}"
+}
+
+test "which formatters are for a file" {
+    assert [f.name.clone() for f in formatters_for("true", "/p/a.py")] == ["ruff", "uv"]
+    assert [f.name.clone() for f in formatters_for("true", "/p/a.b/c.ts")] == ["oxfmt", "prettier", "biome"]
+    assert formatters_for("true", "/p/a.b/Makefile").is_empty() && formatters_for("true", "/p/.go").is_empty()
+    assert formatters_for("", "a.go").is_empty() && formatters_for("false", "a.go").is_empty()
+    let own = "{\"ruff\":{\"disabled\":true},\"mine\":{\"command\":[\"mine\",\"$$FILE\"],\"extensions\":[\".py\"],\"environment\":{\"A\":\"1\"}},\"gofmt\":{\"extensions\":[\".py\"]}}"
+    let list = formatters_for(own, "a.py")
+    assert [f.name.clone() for f in list] == ["gofmt", "uv", "mine"]
+    assert list[2].command == ["mine", "$$FILE"] && list[2].env == [("A", "1")] && formatters_for(own, "a.go").is_empty()
+}
+
+/// A program for tests, that does what `lines` say.
+priv fn make_program(path: str, lines: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(folder_of(path))?
+    std.sys.write_text(path, "#!/bin/sh\n$lines\n")?
+    let _ = std.sys.Process.run(command_of("/bin/chmod", ["755", path.clone()]))?
+}
+
+test "a file is put in order after a change, by the first formatter that can" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("format")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.sys.Fs.resolve(t.path())?
+        let dir = "$base/p"
+        for d in ["$base/home/.config/opencode", "$dir/.git", "$dir/sub"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("$dir/.git/HEAD", "ref: refs/heads/main\n")?
+        make_program("$base/bin/gofmt", "exit 1")?
+        make_program("$base/bin/mine", "echo \"$$WORD $$HOME_ONLY $$(pwd)\" > \"$$1\"")?
+        make_program("$base/bin/uv", "[ \"$$2\" = --help ] || echo uv > \"$$3\"")?
+        make_program("$dir/node_modules/.bin/prettier", "echo pretty > \"$$2\"")?
+        std.sys.write_text("$dir/package.json", "{\"devDependencies\":{\"prettier\":\"3\"}}")?
+        std.sys.write_text("$base/home/.config/opencode/opencode.json", "{\"formatter\":{\"mine\":{\"command\":[\"mine\",\"$$FILE\"],\"extensions\":[\".go\"],\"environment\":{\"WORD\":\"done\"}}}}")?
+        let env = std.sys.EnvMap.empty().set("PATH", "$base/bin:/usr/bin:/bin")?.set("HOME_ONLY", "yes")?
+        let setup = Setup { place: Place { root: dir.clone(), home: "$base/home", data: "$base/data" }, env, auth_file: "$base/auth.json", auto: false }
+        with_hub(setup) { h =>
+            for (name, want) in [("a.go", "done yes $dir\n"), ("sub/a.ts", "pretty\n"), ("a.py", "uv\n"), ("a.rs", "as it was"), ("a.c", "as it was")] {
+                std.sys.write_text("$dir/$name", "as it was") ?? ()
+                h.file_changed(h.setup.place, name)
+                assert (std.sys.Fs.read_text("$dir/$name") ?? "") == want
+            }
+            // One that the project is set up for and that is not there is told of, once.
+            assert !told_so_far(h).contains("formatter.missing")
+            std.sys.write_text("$dir/package.json", "{\"devDependencies\":{\"oxfmt\":\"3\"}}") ?? ()
+            for _ in 0..2 { h.file_changed(h.setup.place, "sub/a.ts") }
+            assert told_so_far(h).count("formatter.missing") == 1 && h.state.with({ mut s => s.no_formatters.clone() }) == ["oxfmt"]
+        }
+        // Somebody who wants to be asked before a project runs something is asked about its programs, too.
+        std.sys.write_text("$dir/package.json", "{\"devDependencies\":{\"prettier\":\"3\"}}")?
+        std.sys.Fs.make_dir_all("$base/data")?
+        std.sys.write_text("$base/data/ocb.json", "{\"project_question\":true}")?
+        with_hub(setup) { h =>
+            assert h.settings_for(dir).wants.any({ c => c.words == "run node_modules/.bin/prettier of this project after a change, because your settings have formatters on" })
+            for (name, want) in [("a.go", "done yes $dir\n"), ("sub/a.ts", "as it was")] {
+                std.sys.write_text("$dir/$name", "as it was") ?? ()
+                h.file_changed(h.setup.place, name)
+                assert (std.sys.Fs.read_text("$dir/$name") ?? "") == want
+            }
+        }
+    }
+}

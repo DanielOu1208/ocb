@@ -1,0 +1,243 @@
+namespace ocb
+
+// Which model answers and how hard it thinks: favourites, those used lately, and the level that was last used with
+// each. OpenCode keeps all three in `model.json`, and so does ocb, in a file of its own.
+
+/// What is remembered of models.
+pub struct Liking {
+    pub file: str = ""
+    pub favorites: Vec<(str, str)> = []
+    /// The level by `provider/model`. `default` is the usual one, chosen on purpose.
+    pub levels: Vec<(str, str)> = []
+    /// What changed and is not saved yet. Another window may have changed something else meanwhile.
+    pub changes: Vec<Change> = []
+}
+
+@derive(Eq, Show)
+pub enum Change {
+    Used { provider: str, model: str }
+    Liked { provider: str, model: str, on: bool }
+    Level { key: str, level: str }
+}
+
+/// Reads what was remembered.
+pub fn App.read_preferences(mut a: App, file: str) needs { std.sys.Fs } {
+    let v = std.json.Value.parse(std.sys.Fs.read_text(file) ?? "") ?? std.json.Value.Null
+    a.recent = models_in(v, "recent")
+    a.choose.liked = Liking { file: file.clone(), favorites: models_in(v, "favorite"), levels: levels_in(v) }
+}
+
+priv fn models_in(v: std.json.Value, key: str) -> Vec<(str, str)> { [(text_at(r, "providerID"), text_at(r, "modelID")) for r in objects_of(v, key) if !text_at(r, "providerID").is_empty() && !text_at(r, "modelID").is_empty()] }
+
+priv fn levels_in(v: std.json.Value) -> Vec<(str, str)> {
+    let .Some(all) = v.get_view("variant") else { return [] }
+    [(k.clone(), text_at(all, k)) for k in engine.fields_of(all) if !text_at(all, k).is_empty()]
+}
+
+/// A list with this one first, or without it.
+priv fn first_in(list: Vec<(str, str)>, provider: str, model: str, on: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if on { out.push((provider.clone(), model.clone())) }
+    for x in list { if x.0 != provider || x.1 != model { out.push(x.clone()) } }
+    out
+}
+
+priv fn set_in(list: Vec<(str, str)>, key: str, level: str) -> Vec<(str, str)> {
+    let out = [x.clone() for x in list if x.0 != key]
+    out.push((key.clone(), level.clone()))
+    out
+}
+
+priv fn models_json(list: Vec<(str, str)>) -> str { "[${std.text.join(["{\"providerID\":${quote(r.0)},\"modelID\":${quote(r.1)}}" for r in list], ",")}]" }
+
+/// What the file has to say after the changes. Whatever else is in it stays.
+pub fn changed_preferences(text: str, changes: Vec<Change>) -> str {
+    let v = std.json.Value.parse(text) ?? std.json.Value.Null
+    let (recent, liked, levels) = (models_in(v, "recent"), models_in(v, "favorite"), levels_in(v))
+    for c in changes {
+        match c {
+            .Used { provider, model } => { recent = first_in(recent, provider, model, true); recent.truncate(std.num.min(recent.len(), 10)) },
+            .Liked { provider, model, on } => { liked = first_in(liked, provider, model, on) },
+            .Level { key, level } => { levels = set_in(levels, key, level) },
+        }
+    }
+    let parts: Vec<str> = ["\"recent\":${models_json(recent)}", "\"favorite\":${models_json(liked)}", "\"variant\":{${std.text.join(["${quote(x.0)}:${quote(x.1)}" for x in levels], ",")}}"]
+    for k in engine.fields_of(v) { if !(k is "recent" | "favorite" | "variant") && v.get_view(k) is .Some(x) { parts.push("${quote(k)}:${x.encode()}") } }
+    "{${std.text.join(parts, ",")}}\n"
+}
+
+/// Saves what changed. Only a convenience, so nobody needs to hear when it cannot be saved. OpenCode's own file is
+/// never written.
+fn App.keep_preferences(mut a: App) needs { std.sys.Fs } {
+    let changes = std.mem.take(mut a.choose.liked.changes)
+    if a.own.is_none() || a.choose.liked.file.is_empty() { return }
+    let text = changed_preferences(std.sys.Fs.read_text(a.choose.liked.file) ?? "", changes)
+    std.sys.Fs.write_atomic(a.choose.liked.file, std.bytes.of_str(text)) ?? ()
+}
+
+/// Puts a model first among those used lately.
+fn App.used_model(mut a: App, provider: str, id: str) {
+    a.recent = first_in(a.recent, provider, id, true)
+    a.recent.truncate(std.num.min(a.recent.len(), 10))
+    a.choose.liked.changes.push(.Used { provider: provider.clone(), model: id.clone() })
+}
+
+// --- The list of models ---
+
+fn App.is_liked(a: App, m: Model) -> bool { a.choose.liked.favorites.any({ f => f.0 == m.provider && f.1 == m.id }) }
+
+fn App.models_look(a: App) -> ListLook {
+    let one = a.choose.only
+    let liked = a.at < a.items.len() && a.items[a.at].end == LIKED
+    let more = "${if a.own.is_some() { "connect integration ${a.shown_keys("model.dialog.provider")}   " } else { "" }}${if liked { "unfavorite" } else { "favorite" }} ${a.shown_keys("model.dialog.favorite")}"
+    ListLook {
+        title: if one.is_empty() { "Select model" } else { a.providers.lookup(one) ?? one.clone() }, hint: "Search models", in_title: one.is_empty(), groups: true, ranked: false,
+        current: "${a.chat.provider}/${a.chat.model}", foot: more, empty: if a.models.is_empty() { "No models yet" } else { "No results" },
+    }
+}
+
+/// The sign of a favourite.
+const LIKED: str = "*"
+
+fn App.provider_name(a: App, id: str) -> str { a.providers.lookup(id) ?? id.clone() }
+
+/// The models: favourites, those used lately, and then by provider, the newest first. While something is typed they
+/// stand by how well they fit, favourites first.
+fn App.model_items(a: App) -> Vec<Item> {
+    let one = a.choose.only
+    let typed = a.filter.text().trim().clone()
+    let all = [m.clone() for m in a.models if one.is_empty() || m.provider == one]
+    if !typed.is_empty() {
+        let found = fit_list([a.model_item(m, a.provider_name(m.provider), "") for m in all], typed, true, 0.0)
+        let out = [i.clone() for i in found if i.end == LIKED]
+        for i in found { if i.end != LIKED { out.push(i.clone()) } }
+        return out
+    }
+    let out: Vec<Item> = []
+    let apart: Vec<(str, str)> = []
+    if one.is_empty() {
+        for (list, group) in [(a.choose.liked.favorites.clone(), "Favorites"), (a.recent.clone(), "Recent")] {
+            for r in list {
+                if apart.contains(r) { continue }
+                for m in all { if m.provider == r.0 && m.id == r.1 { out.push(a.model_item(m, a.provider_name(m.provider), group)); apart.push(r.clone()) } }
+            }
+        }
+    }
+    let names: Vec<(str, str)> = []
+    for m in all { if !names.any({ n => n.1 == m.provider }) { names.push((lower(a.provider_name(m.provider)), m.provider.clone())) } }
+    // OpenCode's own stand first.
+    let rank = [("opencode-go", 0u64), ("opencode", 1)]
+    names.sort_by { x, y => place_in(rank, x.1).cmp(place_in(rank, y.1)).then(x.0.cmp(y.0)) }
+    for n in names { for m in all { if m.provider == n.1 && !apart.contains((m.provider.clone(), m.id.clone())) { out.push(a.model_item(m, "", a.provider_name(m.provider))) } } }
+    out
+}
+
+priv fn place_in(rank: [(str, u64)], id: str) -> u64 {
+    for r in rank { if r.0 == id { return r.1 } }
+    2
+}
+
+fn App.model_item(a: App, m: Model, note: str, group: str) -> Item {
+    // The ID of a model is not on the screen, but is what some type.
+    Item { key: "${m.provider}/${m.id}", label: m.name.clone(), note: note.clone(), group: group.clone(), end: if a.is_liked(m) { LIKED } else { "" }, search: "${a.provider_name(m.provider)} ${m.provider}/${m.id}", more: m.facts() }
+}
+
+/// What is known about a model: its price for a million tokens in and out, its context, and whether it thinks.
+fn Model.facts(m: Model) -> str {
+    let out: Vec<str> = []
+    if m.free { out.push("Free") } else if m.price is .Some(p) && p.0 + p.1 > 0 { out.push("$$${per_million(p.0)}/$$${per_million(p.1)} per 1M") }
+    if m.limit >= 1_000_000 { let n = (m.limit + 50_000) / 100_000; out.push(if n % 10 == 0 { "${n / 10}M" } else { "${n / 10}.${n % 10}M" }) } else if m.limit >= 1_000 { out.push("${(m.limit + 500) / 1_000}K") } else if m.limit > 0 { out.push("${m.limit}") }
+    if !m.variants.is_empty() { out.push("Reasoning") }
+    std.text.join(out, " · ")
+}
+
+/// Dollars for a million tokens, with two digits behind the point at most.
+priv fn per_million(token: u64) -> str { money_json((std.num.min(token, DOLLAR) + 5_000) / 10_000 * (DOLLAR / 100)) }
+
+/// Makes the highlighted model a favourite, or no more one.
+fn App.like_model(mut a: App) {
+    if a.at >= a.items.len() { return }
+    let key = a.items[a.at].key.clone()
+    for m in a.models.clone() {
+        if "${m.provider}/${m.id}" != key { continue }
+        let on = !a.is_liked(m)
+        a.choose.liked.favorites = first_in(a.choose.liked.favorites, m.provider, m.id, on)
+        a.choose.liked.changes.push(.Liked { provider: m.provider.clone(), model: m.id.clone(), on })
+        if a.own.is_none() { a.tell(.Info, "Kept until ocb ends: with --opencode its own list of favorites is only read") }
+    }
+    a.refill()
+}
+
+fn App.go_to_model(mut a: App, provider: str, model: str) {
+    a.picked = true
+    a.set_model(provider, model)
+}
+
+/// The next one of a list that is there, or the one before.
+priv fn App.beside(a: App, list: Vec<(str, str)>, on: bool) -> Option<(str, str)> {
+    let there = [r.clone() for r in list if a.models.any({ m => m.provider == r.0 && m.id == r.1 })]
+    if there.is_empty() { return .None }
+    let n = there.len()
+    let at = there.find_index({ r => r.0 == a.chat.provider && r.1 == a.chat.model })
+    let next = if at is .Some(i) { if on { (i + 1) % n } else { (i + n - 1) % n } } else if on { 0 } else { n - 1 }
+    .Some(there[next].clone())
+}
+
+fn App.next_model(mut a: App, on: bool) { if a.beside(a.recent, on) is .Some(m) { a.go_to_model(m.0, m.1) } }
+
+fn App.next_favorite(mut a: App, on: bool) {
+    if a.beside(a.choose.liked.favorites, on) is .Some(m) { a.used_model(m.0, m.1); a.go_to_model(m.0, m.1) } else { a.tell(.Info, "Add a favorite model to use this shortcut", ms: 3_000) }
+}
+
+fn App.last_agent(mut a: App) {
+    let n = a.agents.len()
+    if n == 0 { return }
+    let at = a.agents.find_index({ g => g.id == a.chat.agent }) ?? 0
+    let id = a.agents[(at + n - 1) % n].id.clone()
+    a.use_agent(id)
+}
+
+// --- Thinking levels ---
+
+/// The levels of the model that answers.
+fn App.levels(a: App) -> Vec<str> { a.levels_of_model(a.chat.provider, a.chat.model) }
+
+fn App.levels_of_model(a: App, provider: str, model: str) -> Vec<str> {
+    for m in a.models { if m.provider == provider && m.id == model { return [v.clone() for v in m.variants if v != "default"] } }
+    []
+}
+
+fn App.level_items(a: App) -> Vec<Item> {
+    let out: Vec<Item> = [Item { key: "default", label: "Default" }]
+    for v in a.levels() { out.push(Item { key: v.clone(), label: v.clone() }) }
+    out
+}
+
+/// The thinking level that a model starts with: the one last used with it, or that of the agent when the model is the
+/// agent's. Nothing is its usual one.
+fn App.variant_for(a: App, provider: str, model: str) -> str {
+    let key = "$provider/$model"
+    let level = ""
+    for g in a.agents { if g.id == a.chat.agent && g.provider == provider && g.model == model { level = g.variant.clone() } }
+    if level.is_empty() && a.own is .Some(o) { for l in o.links { if l.id == provider && l.wanted == model { level = l.level.clone() } } }
+    for x in a.choose.liked.levels { if x.0 == key { level = x.1.clone() } }
+    if level == "default" || !a.levels_of_model(provider, model).contains(level) { "" } else { level }
+}
+
+/// Goes on with another level, and keeps it for this model.
+fn App.set_level(mut a: App, level: str) {
+    if a.chat.model.is_empty() { return }
+    let key = "${a.chat.provider}/${a.chat.model}"
+    a.chat.variant = level.clone()
+    let kept = if level.is_empty() { "default" } else { level.clone() }
+    a.choose.liked.levels = set_in(a.choose.liked.levels, key, kept)
+    a.choose.liked.changes.push(.Level { key, level: kept })
+    a.chat.rev += 1
+    a.chat.chose_model = !a.chat.sid.is_empty()
+}
+
+fn App.next_level(mut a: App) {
+    let list = a.levels()
+    let next = if a.chat.variant.is_empty() { list[0].clone() } else if list.find_index({ v => v == a.chat.variant }) is .Some(i) && i + 1 < list.len() { list[i + 1].clone() } else { "" }
+    a.set_level(next)
+}

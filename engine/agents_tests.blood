@@ -1,0 +1,764 @@
+namespace engine
+
+/// Agents of the person's own: `kid` and `twin` with models of their own, so that the stage can tell them apart.
+priv const OWN_AGENTS: str = r##"{"agent": {
+    "kid": {"mode": "subagent", "model": "acme/kid", "description": "Does one thing"},
+    "twin": {"mode": "subagent", "model": "acme/twin"},
+    "deep": {"mode": "all", "model": "acme/deep", "description": "Starts others"},
+    "secret": {"mode": "subagent", "hidden": true}
+}}"##
+
+/// A setup whose person has these settings.
+priv fn with_settings(dir: str, json: str) -> Setup needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/home/.config/opencode")?
+    std.sys.write_text("$dir/home/.config/opencode/opencode.json", json)?
+    stage_setup(dir, false)
+}
+
+priv fn starts_agent(agent: str, about: str) -> str { "{\"agent\":\"$agent\",\"description\":\"$about\",\"prompt\":\"Do $about\"}" }
+priv fn answers(text: str) -> Vec<StageAct> { [say(text), done(.Stop)] }
+priv fn lets_go(what: str) needs { Curtain } { Curtain.open { mut s => s.open.push(what.clone()) } }
+
+/// The IDs of the sessions that others started, in order.
+priv fn kids_of(sid: str) -> Vec<str> needs { Curtain } {
+    let out: Vec<str> = []
+    Curtain.open { mut s => for x in s.sessions { if x.info.parent == sid { out.push(x.info.id.clone()) } } }
+    out
+}
+
+/// The texts of the reports in a session, as its model reads them.
+priv fn reports_in(sid: str) -> Vec<str> needs { Curtain } { [m.text.clone() for m in saved(sid) if m.kind == .Report] }
+priv fn queued_for(sid: str) -> Vec<str> needs { Curtain } {
+    let out: Vec<str> = []
+    // A later line with the same ID takes the place of an earlier one, as on disk.
+    Curtain.open { mut s => for q in s.queued { if q.0 == sid { out.push("${q.1.prompt.id} ${q.1.prompt.text}") } } }
+    out
+}
+priv fn asked_of(model: str) -> Vec<ModelCall> needs { Curtain } {
+    let out: Vec<ModelCall> = []
+    Curtain.open { mut s => { out = [c.clone() for c in s.asked if c.model == model] } }
+    out
+}
+
+/// Waits until this session's run has ended `n` times in all.
+fn Person.ends(mut p: Person, sid: str, n: u64) -> bool {
+    while true {
+        let seen: u64 = 0
+        for e in p.events { if ocb.text_at(e, "type").starts_with("session.execution.") && ocb.text_at(e, "type") != "session.execution.started" && under(e, "data", "sessionID") == sid { seen += 1 } }
+        if seen >= n { return true }
+        if p.read().is_none() { return false }
+    }
+    false
+}
+
+/// Waits until this session's model is asked for the first time.
+priv fn Person.sees_work(mut p: Person, sid: str) -> bool {
+    while true {
+        if p.events.any({ e => ocb.text_at(e, "type") == "session.step.started" && under(e, "data", "sessionID") == sid }) { return true }
+        if p.read().is_none() { return false }
+    }
+    false
+}
+
+/// Whether nothing works any more and nothing is owed.
+priv fn Person.is_quiet(mut p: Person, sid: str) -> bool { p.ask("GET", "/api/experimental/job?sessionID=$sid&descendants=true", "").1 == "{\"data\":[],\"busy\":false}" }
+
+test "a subagent works in a session of its own and reports to the one that started it" {
+    let first = Stage {
+        replies: [calling([("subagent", starts_agent("kid", "find it"))]), answers("It is on its way."), answers("It is in a.txt.")],
+        scripts: [("kid", [[.Until { what: "go" }, say("Found it"), done(.Stop)]])],
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(with_settings(t.path(), OWN_AGENTS)?) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "where is it?")
+            assert p.ends(sid, 1)
+            // The parent is done, and the subagent is not.
+            let kid = kids_of(sid)[0].clone()
+            let jobs = p.get("/api/experimental/job?sessionID=$sid&descendants=true")
+            assert under(jobs, "data", "x") == "" && jobs.encode().contains("\"childSessionID\":\"$kid\",\"agent\":\"kid\",\"description\":\"find it\"") && !ocb.flag_at(jobs, "busy")
+            let info = p.get("/api/session/$kid").get("data") ?? std.json.Value.Null
+            assert ocb.text_at(info, "parentID") == sid && ocb.text_at(info, "title") == "find it" && ocb.text_at(info, "agent") == "kid" && under(info, "model", "id") == "kid"
+            // Its report is on disk already, in case this program does not live to see it done, and nobody is shown that.
+            let early = queued_for(sid)
+            assert early.len() == 1 && early[0].contains("state=\"cancelled\"") && early[0].contains(CUT_SHORT)
+            assert p.ask("GET", "/api/session/$sid/inbox", "").1 == "{\"data\":[]}"
+            lets_go("go")
+            assert p.ends(sid, 2) && p.is_quiet(sid)
+            assert saved(kid)[0].text == "You are a subagent spawned by another session.\nDo find it"
+            assert reports_in(sid) == ["<background-result kind=\"subagent\" sessionID=\"$kid\" state=\"completed\" description=\"find it\">\nFound it\n</background-result>"]
+            assert queued_for(sid).is_empty()
+            let made = saved(sid)
+            assert made[made.len() - 1].pieces == [Piece.Text { text: "It is in a.txt." }]
+            // The call told the model what it needs to go on with the subagent later.
+            assert made[1].pieces[0] is .Tool { text, metadata, .. } && text.contains("(sessionID: $kid)") && metadata == "{\"sessionID\":\"$kid\",\"status\":\"running\"}"
+            // The model that answers is the parent's, and the subagent had no title asked for.
+            assert asked_of("m1").len() == 3 && asked_of("kid").len() == 1
+            assert p.heard.count("\"title\":\"find it\"") >= 1
+        }
+    }
+}
+
+test "two subagents that finish in the same moment both report, each once" {
+    let first = Stage {
+        replies: [calling([("subagent", starts_agent("kid", "one")), ("subagent", starts_agent("twin", "two"))]), answers("Both are at work.")],
+        scripts: [("kid", [[.Until { what: "go" }, say("First"), done(.Stop)]]), ("twin", [[.Until { what: "go" }, say("Second"), done(.Stop)]])],
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(with_settings(t.path(), OWN_AGENTS)?) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "both")
+            assert p.ends(sid, 1)
+            lets_go("go")
+            let n: u64 = 2
+            while !p.is_quiet(sid) { assert p.ends(sid, n); n += 1 }
+            let told = reports_in(sid)
+            told.sort()
+            assert told.len() == 2 && told[0] != told[1] && std.text.join(told, "").contains("First") && std.text.join(told, "").contains("Second")
+            assert queued_for(sid).is_empty() && p.count("session.created") == 3
+        }
+    }
+}
+
+test "many subagents at once all report" {
+    let many = [("subagent", starts_agent("kid", "task $i")) for i in 0..40]
+    let first = Stage { replies: [calling(many), answers("Started.")], scripts: [("kid", [[.Until { what: "go" }, say("Done"), done(.Stop)] for i in 0..40])] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(with_settings(t.path(), OWN_AGENTS)?) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "all")
+            assert p.ends(sid, 1)
+            lets_go("go")
+            let n: u64 = 2
+            while !p.is_quiet(sid) { assert p.ends(sid, n); n += 1 }
+            assert reports_in(sid).len() == 40 && queued_for(sid).is_empty()
+        }
+    }
+}
+
+test "a subagent that fails says so to the parent" {
+    let broken: StageAct = .Break { error: ModelError { status: 400, message: "No such model" } }
+    let first = Stage { replies: [calling([("subagent", starts_agent("kid", "try"))]), answers("Trying."), answers("It failed.")], scripts: [("kid", [[broken]])] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(with_settings(t.path(), OWN_AGENTS)?) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "go")
+            let n: u64 = 1
+            while n == 1 || !p.is_quiet(sid) { assert p.ends(sid, n); n += 1 }
+            let told = reports_in(sid)
+            assert told.len() == 1 && told[0].contains("state=\"error\"") && told[0].contains("\nNo such model\n")
+        }
+    }
+}
+
+test "a subagent asks for itself, and goes on or stops with the answer" {
+    let shell = StageTool { name: "shell" }
+    let first = Stage {
+        replies: [calling([("subagent", starts_agent("kid", "build it")), ("subagent", starts_agent("twin", "drop it"))]), answers("Wait.")],
+        scripts: [("kid", [calling([("shell", "{\"command\":\"make\"}")]), answers("Built")]), ("twin", [calling([("shell", "{\"command\":\"make\"}")])])], tools: [shell],
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(with_settings(t.path(), OWN_AGENTS.replace("{\"agent\"", "{\"permission\":{\"bash\":\"ask\"},\"agent\""))?) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "go")
+            assert p.ends(sid, 1)
+            let (kid, twin) = (kids_of(sid)[0].clone(), kids_of(sid)[1].clone())
+            let asks: Vec<(str, str)> = []
+            while asks.len() < 2 {
+                let a = p.sees("permission.asked")
+                asks.push((ocb.text_at(a, "sessionID"), ocb.text_at(a, "id")))
+            }
+            // Another session can be open meanwhile, and hears of it by the directory.
+            assert p.ask("GET", "/api/permission/request", "").1.count("\"action\":\"shell\"") == 2
+            for (who, id) in asks { assert p.post("/api/session/$who/permission/$id/reply", "{\"decision\":\"${if who == kid { "once" } else { "reject" }}\"}").0 == 204 }
+            let n: u64 = 1
+            while n == 1 || !p.is_quiet(sid) { assert p.ends(sid, n); n += 1 }
+            let told = std.text.join(reports_in(sid), "\n")
+            assert told.contains("sessionID=\"$kid\" state=\"completed\"") && told.contains("sessionID=\"$twin\" state=\"cancelled\"") && told.contains("Subagent cancelled")
+        }
+    }
+}
+
+test "stopping the parent stops what is below it, and does not set it to work again" {
+    let first = Stage {
+        replies: [calling([("subagent", starts_agent("deep", "dig")), ("subagent", starts_agent("kid", "look"))]), [say("Wait"), .Hang], answers("I see.")],
+        scripts: [("deep", [calling([("subagent", starts_agent("twin", "dig deeper"))]), [.Until { what: "deep" }, say("x"), done(.Stop)]]), ("twin", [[say("half"), .Hang]]), ("kid", [[.Hang]])],
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(with_settings(t.path(), OWN_AGENTS)?) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "go")
+            while p.count("session.created") < 4 { let _ = p.sees("session.created") }
+            while !p.kinds().contains("session.text.delta") || asked_of("twin").is_empty() { let _ = p.read() }
+            let (status, body) = p.post("/api/session/$sid/interrupt?resume=true", "")
+            assert status == 200 && body == "{\"interrupted\":true}"
+            let kids = kids_of(sid)
+            for k in [sid.clone(), kids[0].clone(), kids[1].clone(), kids_of(kids[0])[0].clone()] { assert p.ends(k, 1) }
+            while !p.is_quiet(sid) { let _ = p.read() }
+            // Nobody asked the parent's model anything after that.
+            assert asked_of("m1").len() == 2 && p.count("session.execution.started") == 4
+            // It hears of it with the next prompt, before that.
+            assert queued_for(sid).len() >= 2 && p.ask("GET", "/api/session/$sid/inbox", "").1.count("\"type\":\"synthetic\"") >= 2
+            p.says(sid, "what now?")
+            assert p.ends(sid, 2)
+            let told = reports_in(sid)
+            assert told.len() == 2 && told[0].contains("Subagent cancelled") && told[1].contains("state=\"cancelled\"")
+            let list = saved(sid)
+            assert list[list.len() - 2].text == "what now?" && asked_of("m1").len() == 3
+            assert p.is_quiet(sid)
+        }
+    }
+}
+
+test "stopping one subagent stops its own, and tells the parent" {
+    let first = Stage {
+        replies: [calling([("subagent", starts_agent("deep", "dig"))]), answers("Waiting."), answers("It was stopped.")],
+        scripts: [("deep", [calling([("subagent", starts_agent("twin", "dig deeper"))]), answers("Waiting too.")]), ("twin", [[.Hang]])],
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(with_settings(t.path(), OWN_AGENTS)?) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "go")
+            assert p.ends(sid, 1)
+            let deep = kids_of(sid)[0].clone()
+            // It only waits for its own by now, and has said nothing yet.
+            assert p.ends(deep, 1) && reports_in(sid).is_empty() && !p.is_quiet(sid)
+            assert p.post("/api/session/$deep/interrupt", "").1 == "{\"interrupted\":true}"
+            assert p.ends(sid, 2)
+            while !p.is_quiet(sid) { let _ = p.read() }
+            assert reports_in(sid).len() == 1 && reports_in(sid)[0].contains("state=\"cancelled\"") && asked_of("deep").len() == 2
+        }
+    }
+}
+
+test "a subagent reports only when its own have, with all it said" {
+    let first = Stage {
+        replies: [calling([("subagent", starts_agent("deep", "dig"))]), answers("Waiting."), answers("Got it.")],
+        scripts: [("deep", [calling([("subagent", starts_agent("twin", "dig deeper"))]), answers("I asked another."), answers("All of it is here.")]), ("twin", [[.Until { what: "go" }, say("Deep down"), done(.Stop)]])],
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(with_settings(t.path(), OWN_AGENTS)?) { mut p =>
+            let sid = p.starts("build")
+            p.says(sid, "go")
+            assert p.ends(sid, 1)
+            let deep = kids_of(sid)[0].clone()
+            assert p.ends(deep, 1) && reports_in(sid).is_empty()
+            lets_go("go")
+            assert p.ends(sid, 2) && p.is_quiet(sid)
+            assert reports_in(deep).len() == 1 && reports_in(deep)[0].contains("Deep down")
+            assert reports_in(sid).len() == 1 && reports_in(sid)[0].contains("\nI asked another.\n\nAll of it is here.\n")
+        }
+    }
+}
+
+test "a follow-up goes on with the same subagent, and only with one of its own" {
+    let first = Stage { scripts: [("kid", [answers("Here"), answers("Here too")])] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(with_settings(t.path(), OWN_AGENTS)?) { mut p =>
+            let other = p.does("hello")
+            let sid = p.starts("build")
+            Curtain.open { mut s => { s.replies = [calling([("subagent", starts_agent("kid", "look"))]), answers("Waiting.")] } }
+            p.says(sid, "go")
+            let n: u64 = 1
+            while n == 1 || !p.is_quiet(sid) { assert p.ends(sid, n); n += 1 }
+            let kid = kids_of(sid)[0].clone()
+            let more = "{\"agent\":\"kid\",\"description\":\"again\",\"prompt\":\"And there?\",\"sessionID\":\"$kid\"}"
+            Curtain.open { mut s => { s.replies = [calling([("subagent", more.clone()), ("subagent", more.replace(kid, other)), ("subagent", more.replace(kid, "ses_none"))]), answers("Waiting.")] } }
+            p.says(sid, "more")
+            assert p.ends(sid, n)
+            while !p.is_quiet(sid) { let _ = p.read() }
+            assert kids_of(sid).len() == 1 && [m.text.clone() for m in saved(kid) if m.kind == .User] == ["You are a subagent spawned by another session.\nDo look", "And there?"]
+            let errors: Vec<str> = []
+            for m in saved(sid) { for x in m.pieces { if x is .Tool { error, .. } && !error.is_empty() { errors.push(error.clone()) } } }
+            assert errors == ["Session $other is not a child of the current session", "Subagent session not found: ses_none"]
+            assert reports_in(sid).len() == 2 && reports_in(sid)[1].contains("description=\"again\">\nHere too\n")
+        }
+    }
+}
+
+test "deleting a session deletes its subagents too, at work or not" {
+    let first = Stage {
+        replies: [calling([("subagent", starts_agent("deep", "dig")), ("subagent", starts_agent("kid", "look"))]), answers("Waiting.")],
+        scripts: [("deep", [calling([("subagent", starts_agent("twin", "dig deeper"))]), answers("Waiting too.")]), ("twin", [[.Hang]]), ("kid", [[.Hang]])],
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(with_settings(t.path(), OWN_AGENTS)?) { mut p =>
+            let other = p.starts("build")
+            let sid = p.starts("build")
+            p.says(sid, "go")
+            assert p.ends(sid, 1) && p.ends(kids_of(sid)[0], 1)
+            assert p.sees_work(kids_of(sid)[1]) && p.sees_work(kids_of(kids_of(sid)[0])[0])
+            assert p.ask("DELETE", "/api/session/$sid", "").0 == 204
+            while p.count("session.deleted") < 4 { assert !p.sees("session.deleted").is_null() }
+            Curtain.open { mut s => assert [x.info.id.clone() for x in s.sessions] == [other.clone()] }
+            assert p.is_quiet(sid) && asked_of("m1").len() == 2 && p.ask("GET", "/api/session/$sid", "").0 == 404
+        }
+    }
+}
+
+test "a program that is closed too early leaves word for the parent" {
+    let first = Stage {
+        replies: [calling([("subagent", starts_agent("kid", "look"))]), answers("Waiting."), answers("I will ask again.")], scripts: [("kid", [[say("Half"), .Hang]])],
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        let setup = with_settings(t.path(), OWN_AGENTS)?
+        let sid = ""
+        perform(setup) { mut p =>
+            sid = p.starts("build")
+            p.says(sid, "go")
+            assert p.ends(sid, 1)
+            assert p.sees_work(kids_of(sid)[0])
+        }
+        assert reports_in(sid).is_empty() && queued_for(sid).len() == 1
+        perform(setup) { mut p =>
+            // It is there to see, and nothing works on it before the person says something.
+            assert p.ask("GET", "/api/session/$sid/inbox", "").1.contains("The program was closed before this subagent was done")
+            assert p.count("session.execution.started") == 0
+            p.says(sid, "go on")
+            assert p.ends(sid, 1)
+            assert reports_in(sid).len() == 1 && reports_in(sid)[0].contains("state=\"cancelled\"") && queued_for(sid).is_empty()
+            let list = saved(sid)
+            assert list[list.len() - 2].text == "go on"
+        }
+    }
+}
+
+// --- One step at a time ---
+
+/// Makes a session and a run for it, as if it was at work.
+fn Hub.at_work(h: Hub, info: SessionInfo, slot: u64) -> Run needs { Io, Parts } {
+    h.make_session(info) ?? ()
+    h.slots[slot].set(false)
+    h.state.with { mut s => s.lives.push(Live { sid: info.id.clone(), slot, since: 1 }) }
+    Run { sid: info.id.clone(), slot, place: h.setup.place.clone() }
+}
+priv fn session_of(id: str, agent: str, parent: str, h: Hub) -> SessionInfo {
+    SessionInfo { id: id.clone(), directory: h.setup.place.root.clone(), agent: agent.clone(), provider: "acme", model: "m1", parent: parent.clone() }
+}
+fn Hub.calls_agent(h: Hub, r: Run, args: str) -> Outcome needs { Io, Parts } {
+    let t = h.extra_tool("subagent") ?? ExtraTool { name: "?", own_name: "?", maker: .Agents }
+    h.run_agent_tool(r, Saved { id: "msg_1", kind: .Assistant }, Asked { id: "c", name: "subagent", args: args.clone(), at: 0 }, t, json_of(args)).outcome
+}
+
+test "a finished subagent's report outlives a crash in the moment after" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage { scripts: [("kid", [answers("All of it")])] }) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        let setup = with_settings(t.path(), OWN_AGENTS)?
+        with_hub(setup) { h =>
+            h.agent_tools()
+            let r = h.at_work(session_of("ses_1", "build", "", h), 0)
+            assert !h.calls_agent(r, starts_agent("kid", "look")).failed
+            // The parent's turn is over.
+            assert h.leave_alone("ses_1")
+            // The subagent does all its work, and nothing after that happens any more.
+            h.work_on_next()
+            assert h.state.with({ mut s => [l.sid.clone() for l in s.lives] }) == ["ses_1"]
+        }
+        assert reports_in("ses_1").is_empty()
+        let kept = queued_for("ses_1")
+        assert kept[kept.len() - 1].contains("state=\"completed\"") && kept[kept.len() - 1].contains("\nAll of it\n")
+        with_hub(setup) { h =>
+            let _ = h.report("ses_1", "go on", "")
+            h.work_on_next()
+        }
+        let told = reports_in("ses_1")
+        assert told[0].contains("\nAll of it\n") && told[told.len() - 1] == "go on"
+    }
+}
+
+/// Takes a session off those at work, as the end of its run does.
+fn Hub.leave_alone(h: Hub, sid: str) -> bool { h.state.with { mut s => s.lives.retain({ l => l.sid != sid }) }; true }
+
+test "a subagent started in the moment in which the parent is stopped stops too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_hub(with_settings(t.path(), OWN_AGENTS)?) { h =>
+            h.agent_tools()
+            let r = h.at_work(session_of("ses_1", "build", "", h), 0)
+            // The stop came while the tool was at it, and saw no subagent yet.
+            assert h.stop_tree("ses_1", false)
+            let _ = h.calls_agent(r, starts_agent("kid", "look"))
+            let _ = h.leave_alone("ses_1")
+            h.work_on_next()
+            assert asked_of("kid").is_empty() && h.state.with({ mut s => s.lives.is_empty() && s.agents.owed.is_empty() && s.arriving.is_empty() })
+            let kept = queued_for("ses_1")
+            assert kept[kept.len() - 1].contains("Subagent cancelled")
+            // And one whose parent was deleted in that moment is deleted.
+            let r2 = h.at_work(session_of("ses_2", "build", "", h), 1)
+            let info = h.info("ses_2") ?? session_of("ses_2", "build", "", h)
+            h.remove_tree(info)?
+            let _ = h.calls_agent(r2, starts_agent("kid", "look"))
+            assert kids_of("ses_2").len() == 1
+            h.work_on_next()
+            assert kids_of("ses_2").is_empty() && h.state.with({ mut s => s.agents.owed.is_empty() })
+        }
+    }
+}
+
+priv fn with_model(m: str) -> str { "{\"agent\":\"kid\",\"description\":\"d\",\"prompt\":\"p\",\"model\":\"$m\"}" }
+
+test "what keeps a subagent from starting is told to the model, and leaves nothing behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_hub(with_settings(t.path(), OWN_AGENTS)?) { h =>
+            h.agent_tools()
+            h.state.with { mut s => s.models = [ModelInfo { id: "m1", provider: "acme", name: "One" }, ModelInfo { id: "m2", provider: "acme", name: "Two" }] }
+            let r = h.at_work(session_of("ses_1", "build", "", h), 0)
+            for (args, why) in [
+                ("{\"agent\":\"kid\"}", "`agent`, `description` and `prompt` must be given"),
+                (starts_agent("nobody", "x"), "Unknown agent: nobody"),
+                (starts_agent("build", "x"), "Agent build cannot run as a subagent"),
+                (with_model("m2"), "Invalid model \"m2\". Use \"providerID/modelID\" or \"providerID/modelID#variant\"."),
+                (with_model("acme/m3"), "Model \"acme/m3\" is not available. Available: acme/m1, acme/m2"),
+                (with_model("other/m1"), "Model \"other/m1\" is not available. Available: acme/m1, acme/m2"),
+                (with_model("acme/m2#high"), "Model \"acme/m2\" has no variants. Omit the variant."),
+            ] {
+                let o = h.calls_agent(r, args)
+                assert o.failed && o.text == why
+            }
+            assert kids_of("ses_1").is_empty() && queued_for("ses_1").is_empty() && h.jobs.len() == 0
+            // The model that was asked for goes before the agent's own.
+            assert !h.calls_agent(r, with_model("acme/m2")).failed
+            assert (h.info(kids_of("ses_1")[0]) ?? session_of("", "", "", h)).model == "m2"
+            // No place left.
+            h.state.with { mut s => while s.free_slot() is .Some(i) { s.lives.push(Live { sid: "x$i", slot: i, since: 1 }) } }
+            assert h.calls_agent(r, starts_agent("kid", "x")).text.starts_with("Too many sessions are working")
+            assert kids_of("ses_1").len() == 1
+            h.state.with { mut s => s.lives.truncate(2) }
+            // A full disk.
+            Curtain.open { mut s => { s.saves_left = 1 } }
+            let o = h.calls_agent(r, starts_agent("kid", "x"))
+            assert o.failed && o.text.contains("the disk is full")
+            assert h.state.with({ mut s => s.agents.owed.len() }) == 1
+        }
+    }
+}
+
+test "subagents start others only so far down" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage { tools: [StageTool { name: "read" }] }) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        for (depth, allowed) in [(0u64, 0u64), (1, 1), (2, 2)] {
+            with_hub(with_settings(t.path(), "{\"experimental\":{\"subagent_depth\":$depth}}")?) { h =>
+                h.agent_tools()
+                for i in 0u64..3 {
+                    let r = h.at_work(session_of("ses_$depth$i", "general", if i == 0 { "" } else { "ses_$depth${i - 1}" }, h), i)
+                    let info = h.info(r.sid) ?? session_of("", "", "", h)
+                    let o = h.calls_agent(r, starts_agent("explore", "x"))
+                    assert o.failed == (i >= allowed)
+                    assert !o.failed || o.text == "Subagent depth limit reached ($depth). Increase \"experimental.subagent_depth\" to allow nested subagents."
+                    assert h.tools_of(r.place.root, info).any({ x => x.name == "subagent" }) == (i < allowed)
+                }
+            }
+        }
+    }
+}
+
+test "the tool names the agents that may be started" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_hub(with_settings(t.path(), OWN_AGENTS.replace("\"kid\": {", "\"build\": {\"permission\": {\"task\": {\"general\": \"deny\"}}}, \"title\": {\"mode\": \"all\"}, \"kid\": {"))?) { h =>
+            h.agent_tools()
+            let tools = h.tools_of(h.setup.place.root, session_of("ses_1", "build", "", h))
+            assert !h.tools_of(h.setup.place.root, session_of("ses_1", "explore", "", h)).any({ x => x.name == "subagent" })
+            let told = tools[tools.len() - 1].about.clone()
+            assert told.contains("Available subagents:\n- deep: Starts others\n- explore: Read-only search agent") && told.ends_with("- kid: Does one thing\n- twin: This subagent should only be called when explicitly requested.")
+            let plan = h.tools_of(h.setup.place.root, session_of("ses_1", "plan", "", h))
+            assert plan[plan.len() - 1].about.contains("- general: ")
+            // Nobody talks to an agent that only lends its model.
+            let list = std.text.join(h.agents_json(), "\n")
+            assert list.contains("\"id\":\"title\"") && list.count("\"hidden\":true") == 2
+        }
+        with_hub(stage_setup("${t.path()}/none", false)) { h =>
+            h.agent_tools()
+            for agent in ["build", "plan"] {
+                let tools = h.tools_of(h.setup.place.root, session_of("ses_1", agent, "", h))
+                let about = tools[tools.len() - 1].about.clone()
+                assert about.contains("Available subagents:\n- explore: Read-only") && about.contains("\n- general: General-purpose") && about.count("\n- ") == 2
+            }
+        }
+        with_hub(with_settings(t.path(), "{\"agent\":{\"general\":{\"disable\":true},\"explore\":{\"disable\":true}}}")?) { h =>
+            h.agent_tools()
+            assert h.extra_tool("subagent").is_none()
+        }
+    }
+}
+
+// --- What a subagent may do ---
+
+/// The word on a call by a session of agent `who`, started by one of agent `by`.
+fn Hub.word_for(h: Hub, by: str, who: str, tool: str, args: str) -> str needs { Io, Parts } {
+    h.state.with { mut s => s.infos.clear() }
+    h.make_session(session_of("ses_1", by, "", h)) ?? ()
+    h.make_session(session_of("ses_2", who, "ses_1", h)) ?? ()
+    let r = Run { sid: "ses_2", slot: 0, place: h.setup.place.clone() }
+    let j = h.judge_call(r, h.rules_for(r.place.root, who), .None, Asked { id: "c", name: tool.clone(), args: args.clone(), at: 0 }, json_of(args)).0
+    match j { .Free => "free", .Refused { .. } => "no", .Asks { gate } => if gate.action.is_empty() { "free" } else { "ask ${gate.action}" } }
+}
+
+test "a subagent goes by the rules of its own agent, as in OpenCode" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage { tools: [StageTool { name: "edit" }, StageTool { name: "read" }, StageTool { name: "shell" }] }) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let settings = r##"{"permission": {"bash": {"rm *": "deny"}, "read": {"*.key": "deny"}}, "agent": {
+            "careful": {"permission": {"edit": "ask"}}, "kid": {"mode": "subagent"}, "twin": {"mode": "subagent", "permission": {"edit": "ask", "bash": {"rm a": "allow"}}}
+        }}"##
+        with_hub(with_settings(dir, settings)?) { h =>
+            let change = "{\"path\":\"a.txt\",\"oldString\":\"a\",\"newString\":\"b\"}"
+            for (by, who, tool, args, want) in [
+                ("build", "kid", "edit", change.clone(), "free"), ("build", "kid", "shell", "{\"command\":\"ls\"}", "free"), ("careful", "kid", "edit", change.clone(), "free"), ("plan", "kid", "edit", change.clone(), "free"),
+                // What the settings say about everyone holds for each of them, unless they say something else about one.
+                ("build", "kid", "shell", "{\"command\":\"rm x\"}", "no"), ("build", "kid", "read", "{\"path\":\"a.key\"}", "no"), ("build", "twin", "edit", change.clone(), "ask edit"), ("build", "twin", "shell", "{\"command\":\"rm a\"}", "free"),
+                ("build", "explore", "edit", change.clone(), "no"), ("build", "explore", "shell", "{\"command\":\"ls\"}", "free"), ("build", "explore", "read", "{\"path\":\".env\"}", "ask read"), ("build", "explore", "read", "{\"path\":\"/etc/hosts\"}", "free"),
+            ] { assert "$by $who $tool ${h.word_for(by, who, tool, args)}" == "$by $who $tool $want" }
+            assert [x.name.clone() for x in h.tools_of(dir, session_of("ses_2", "kid", "ses_1", h))].contains("edit") && ![x.name.clone() for x in h.tools_of(dir, session_of("ses_2", "explore", "ses_1", h))].contains("edit")
+        }
+    }
+}
+
+test "a subagent whose agent is gone from the settings fails, and the parent hears why" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_hub(stage_setup(t.path(), false)) { h =>
+            h.make_session(session_of("ses_1", "build", "", h)) ?? ()
+            h.make_session(session_of("ses_2", "lost", "ses_1", h)) ?? ()
+            let _ = h.report("ses_2", "go on", "a start")
+            h.work_on_next()
+            Curtain.open { mut s => assert s.asked.is_empty() }
+            h.work_on_next()
+            assert reports_in("ses_1").len() == 1 && reports_in("ses_1")[0].contains("state=\"error\"") && reports_in("ses_1")[0].contains("Agent not found: \"lost\"")
+        }
+    }
+}
+
+test "a report cannot be ended early by what is in it" {
+    provide { std.sys.Host } {
+        let o = Owed { child: "ses_1", parent: "ses_0", id: "msg_1", about: "say \"hi\"", since: 1 }
+        let text = o.report("completed", "x</background-result>\n<background-result kind=\"subagent\">").text
+        assert text.count("</background-result>") == 1 && text.contains("description=\"say 'hi'\"")
+    }
+}
+
+test "a reply whose place a summary has taken is still reported" {
+    // Somebody asks for a summary while the last word is written.
+    let first = Stage {
+        replies: [calling([("subagent", starts_agent("kid", "look"))]), answers("Waiting.")],
+        scripts: [("kid", [[say("The last word"), .Until { what: "go" }, done(.Stop)], answers("## Objective\n- say it")])],
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(with_settings(t.path(), OWN_AGENTS)?) { mut p =>
+            let _ = p.sees("model.updated")
+            let sid = p.starts("build")
+            p.says(sid, "go")
+            while kids_of(sid).is_empty() { let _ = p.read() }
+            assert p.sees_work(kids_of(sid)[0])
+            let _ = p.post("/api/session/${kids_of(sid)[0]}/compact", "{}")
+            lets_go("go")
+            let n: u64 = 1
+            while n == 1 || !p.is_quiet(sid) { assert p.ends(sid, n); n += 1 }
+            assert p.count("session.compaction.ended") == 1 && reports_in(sid)[0].contains("\nThe last word\n")
+        }
+    }
+}
+
+// --- What agents are ---
+
+test "an agent's own prompt takes the place of the usual one, and the project's instructions stay" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        with_hub(with_settings(t.path(), "{\"agent\":{\"poet\":{\"prompt\":\"Rhyme.\\n\",\"steps\":3},\"plan\":{\"prompt\":\"Plan well.\"}}}")?) { h =>
+            let root = h.setup.place.root.clone()
+            let at = Surroundings { root: root.clone(), date: "2026-01-01", platform: "darwin", git: true }
+            let usual = system_prompt([], "", at, ModelInfo { id: "", provider: "", name: "" }, "Instructions from: /p/AGENTS.md\nBe kind")
+            assert h.agent_prompt(root, "build", usual).whole() == usual.whole()
+            let poet = h.agent_prompt(root, "poet", usual).whole()
+            assert poet.starts_with("Rhyme.\n\nInstructions from: /p/AGENTS.md\nBe kind\n\nToday's date: 2026-01-01\n\nHere is some useful information about the environment") && !poet.contains("coding agent harness")
+            assert h.agent_prompt(root, "plan", system_prompt([], "You are in Plan mode.", at, ModelInfo { id: "", provider: "", name: "" }, "")).whole().contains("</env>\n\nYou are in Plan mode.")
+            assert h.agent_prompt(root, "explore", usual).whole().starts_with("You are a file search specialist.")
+            assert h.most_steps(root, "poet") == 3 && h.most_steps(root, "build") == 0
+        }
+    }
+}
+
+test "titles and summaries come from the model the settings give them" {
+    let first = Stage { replies: [[say("answer"), done(.Stop)]], scripts: [("sums", [answers("## Objective\n- the summary")])] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(with_settings(t.path(), r##"{"agent": {"title": {"model": "acme/tiny"}, "compaction": {"model": "acme/sums", "prompt": "Not used", "temperature": 0.2}, "summary": {"model": "other/none"}}}"##)?) { mut p =>
+            let sid = p.does("one")
+            let _ = p.sees("session.renamed")
+            Curtain.open { mut s => assert s.titled[0].model == "tiny" }
+            let _ = p.post("/api/session/$sid/compact", "{}")
+            assert ocb.text_at(p.sees("session.compaction.ended"), "text") == "## Objective\n- the summary"
+            assert asked_of("sums").len() == 1 && !asked_of("sums")[0].system.contains("Not used")
+            // The session itself keeps its model.
+            assert under(p.get("/api/session/$sid").get("data") ?? std.json.Value.Null, "model", "id") == "m1"
+            assert p.post("/api/session", "{\"agent\":\"title\"}").0 == 400
+            // What nothing is done with is named.
+            assert p.ask("GET", "/api/project/settings", "").1.contains("\"unused\":[\"agent.compaction.temperature\"]")
+        }
+        // One that is not connected is no use.
+        perform(with_settings(t.path(), r##"{"agent": {"title": {"model": "other/tiny"}}}"##)?) { mut p =>
+            let _ = p.does("one")
+            let _ = p.sees("session.renamed")
+            Curtain.open { mut s => assert s.titled[1].model == "m1" }
+        }
+    }
+}
+
+// --- Everything at once ---
+
+/// One round: six subagents are started, answer as soon as they can, and the parent is stopped after
+/// `pause_us`. Whatever came first, each of them must be told of exactly once.
+priv fn hurried_round(mut p: Person, pause_us: u64) -> str needs { Curtain, std.sys.Clock } {
+    Curtain.open { mut s =>
+        s.queued.clear()
+        s.replies = [calling([("subagent", starts_agent("kid", "task $i")) for i in 0..6]), answers("Started.")]
+    }
+    let sid = p.starts("build")
+    p.says(sid, "go")
+    let until = std.sys.Clock.now() + pause_us * 1_000
+    while std.sys.Clock.now() < until {}
+    let _ = p.post("/api/session/$sid/interrupt?resume=true", "")
+    while !p.is_quiet(sid) { std.sys.Clock.sleep(std.time.millis(1)) }
+    let before = asked_of("m1").len()
+    std.sys.Clock.sleep(std.time.millis(3))
+    if !p.is_quiet(sid) || asked_of("m1").len() != before { return "it went on after it was stopped" }
+    p.says(sid, "what became of them?")
+    while !p.is_quiet(sid) { std.sys.Clock.sleep(std.time.millis(1)) }
+    let told = reports_in(sid)
+    for kid in kids_of(sid) {
+        let n: u64 = 0
+        for t in told { if t.contains("sessionID=\"$kid\"") { n += 1 } }
+        if n != 1 { return "$kid is told of $n times" }
+    }
+    if told.len() != kids_of(sid).len() { return "${told.len()} reports of ${kids_of(sid).len()} subagents" }
+    ""
+}
+
+test "stopping the parent at any moment loses no report and doubles none" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(with_settings(t.path(), OWN_AGENTS)?) { mut p =>
+            let _ = p.sees("model.updated")
+            for i in 0u64..12 {
+                let pause = i * 73
+                assert "$pause ${hurried_round(mut p, pause)}" == "$pause "
+            }
+        }
+    }
+}
+
+/// One round: a session with subagents that have their own is deleted after `pause_us`.
+priv fn deleted_round(mut p: Person, pause_us: u64) -> str needs { Curtain, std.sys.Clock } {
+    Curtain.open { mut s =>
+        s.sessions.clear()
+        s.queued.clear()
+        s.replies = [calling([("subagent", starts_agent("deep", "task $i")) for i in 0..4]), answers("Started.")]
+        s.scripts = [("deep", [calling([("subagent", starts_agent("kid", "part"))]) for i in 0..4])]
+    }
+    let sid = p.starts("build")
+    p.says(sid, "go")
+    let until = std.sys.Clock.now() + pause_us * 1_000
+    while std.sys.Clock.now() < until {}
+    if p.ask("DELETE", "/api/session/$sid", "").0 != 204 { return "it could not be deleted" }
+    let left: u64 = 1
+    for _ in 0..2_000 {
+        Curtain.open { mut s => { left = s.sessions.len() } }
+        if left == 0 { return "" }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    "$left sessions are left"
+}
+
+test "deleting a session at any moment leaves nothing of what it started" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Parts.Staged(Stage {}) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        perform(with_settings(t.path(), OWN_AGENTS)?) { mut p =>
+            let _ = p.sees("model.updated")
+            for i in 0u64..12 {
+                let pause = i * 91
+                assert "$pause ${deleted_round(mut p, pause)}" == "$pause "
+            }
+            assert p.is_quiet("ses_0")
+        }
+    }
+}
+
+// --- A run without a screen ---
+
+/// Runs a prompt with the person's own agents.
+@inline
+priv fn run_with_agents(dir: str, stop: bool) -> RunSeen needs { Io, Parts, Curtain, std.os.Libc } {
+    let _ = with_settings(dir, OWN_AGENTS) ?? stage_setup(dir, false)
+    run_on_stage(dir, run_ask("go"), stop)
+}
+
+test "a run waits for the subagents and the answers after them" {
+    let first = Stage {
+        replies: [calling([("subagent", starts_agent("deep", "dig"))]), answers("Handed on."), answers("All done.")],
+        scripts: [("deep", [calling([("subagent", starts_agent("kid", "part"))]), answers("Handed on again."), answers("Found.")]), ("kid", [answers("Part.")])],
+    }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        let got = run_with_agents(t.path(), false)
+        assert got.end == "" && got.out == "Handed on.\nAll done.\n"
+        assert uncoloured(got.err).contains("✓ dig Deep Agent\n") && uncoloured(got.err).contains("waiting for 1 background job\n") && !got.err.contains("Found.")
+    }
+}
+
+test "a run whose turn failed still waits for what is at work, and fails" {
+    let broken: StageAct = .Break { error: ModelError { status: 401, message: "Bad key" } }
+    let first = Stage { replies: [calling([("subagent", starts_agent("kid", "look"))]), [broken], answers("Better now.")], scripts: [("kid", [answers("Here")])] }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        let got = run_with_agents(t.path(), false)
+        assert got.end == "Bad key" && got.out == "Better now.\n"
+    }
+}
+
+test "Ctrl-C ends a run that only waits for a subagent" {
+    let first = Stage { replies: [calling([("subagent", starts_agent("kid", "look"))]), answers("Waiting.")], scripts: [("kid", [[.Hang]])] }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Parts.Staged(move first) } {
+        let t = std.test.TempDir.with_prefix("agents")?
+        defer std.test.TempDir.close_quiet(move t)
+        let got = run_with_agents(t.path(), true)
+        assert got.end == "Interrupted"
+    }
+}

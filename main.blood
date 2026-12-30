@@ -1,0 +1,325 @@
+namespace ocb
+
+pub const VERSION: str = "0.1.0"
+
+/// Ends the app properly when its window is closed or it is told to end. Without this it would be
+/// gone at once, and a command it had started would go on alone. Waiting costs nothing.
+///
+/// `hurry` hears Ctrl-C, which is a key until the screen has closed. True when the terminal is gone and
+/// the program still here.
+fn leave_on_signal(leave: i32, hurry: i32, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) -> bool needs { std.sys.Poll, std.sys.Stdio, terminal.TermWakeSys } {
+    let p = std.sys.Poll.open() ?? return false
+    defer { std.sys.Poll.close(mut p) ?? () }
+    for fd in [leave, hurry] { std.sys.Poll.register(mut p, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable)) ?? return false }
+    let ready: Vec<std.sys.PollEvent> = []
+    while !inbox.is_closed() {
+        let _ = std.sys.Poll.wait(mut p, mut ready, .Some(LOOK_NS)) ?? return false
+        if ready.is_empty() && !std.sys.Stdio.is_tty(0) { return !inbox.is_closed() }
+        for e in ready {
+            // Each is told once. Nobody reads the signals, so they would be there again at once.
+            let fd = e.token.raw.to_i32()
+            std.sys.Poll.deregister(mut p, fd) ?? return false
+            let _ = deliver(inbox, waker, if fd == hurry { .Hurry } else { .Leave })
+        }
+    }
+    false
+}
+
+/// Ends the program without its screen. The shell of a window that is closed can be gone before this
+/// program is told, and with it the terminal. The standard library then looks for keys for good, as
+/// fast as it can, and the screen's thread never gets back from there to hear anything.
+fn leave_alone(inbox: std.sync.Channel<Msg>, reads: std.sync.Channel<Req>, writes: std.sync.Channel<Req>, out: std.sync.Channel<engine.Out>) needs { std.tasks.Tasks, std.os.Libc } {
+    // The screen may have noticed by itself, and be waiting for a last prompt to be taken.
+    std.tasks.sleep(std.time.millis(3_000)) ?? return
+    if inbox.is_closed() { return }
+    std.sync.Channel.close(reads)
+    std.sync.Channel.close(writes)
+    // That ends the engine too, once it has stopped its commands and saved what there is.
+    for _ in 0..100 { if !out.is_closed() { std.tasks.sleep(std.time.millis(50)) ?? return } }
+    std.os.exit(0)
+}
+
+/// How often to look whether the terminal is still there.
+const LOOK_NS: u64 = 5_000_000_000
+
+priv fn fd_of(w: std.sys.SignalWatcher) -> i32 needs { std.sys.Signals } { if std.sys.Signals.poll_fd(w) is .Some(fd) { fd.raw_fd() } else { -1 } }
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks,
+        http.DnsLookup, http.TlsNone, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, Itself,
+    } {
+        let args = std.os.args()
+        let given = match read_args(args, { d => project_dir(d).is_some() }) {
+            .Open { given } => given.clone(),
+            .Do { given } => return run_verb(given),
+            .Say { text } => { std.sys.Stdio.write_out(text) ?? (); return 0 },
+            .Wrong { help, why } => { std.sys.Stdio.write_out(help) ?? (); std.sys.Stdio.eprintln(faults_text(why).trim_end()); return 1 },
+        }
+        let (dir, session, theirs) = (if given.operands.is_empty() { "." } else { given.operand(0) }, given.get("session"), given.has("opencode") || !given.get("server").is_empty())
+        provide { std.Unsafe } { start_small() }
+        let cwd = project_dir(dir) ?? ""
+        if cwd.is_empty() { std.sys.Stdio.eprintln("ocb: no such directory: $dir"); return 2 }
+        let home = std.sys.Env.var("HOME") ?? ""
+        let a = App.new(cwd, home)
+        if !session.is_empty() && !session.starts_with("ses") { std.sys.Stdio.eprintln("Error: Expected a string starting with \"ses\"\n  at [\"sessionID\"]"); return 1 }
+
+        let file = state_file("service.json")
+        if !given.get("server").is_empty() {
+            let url = match server_address(given.get("server")) { .Ok(url) => url.clone(), .Err(why) => { std.sys.Stdio.eprintln(faults_text(["Invalid value for flag --server: ${quote(given.get("server"))}. $why"]).trim_end()); return 1 } }
+            file = named_server(url, std.sys.Env.var_non_empty("OPENCODE_PASSWORD") ?? (std.sys.Env.var("OPENCODE_SERVER_PASSWORD") ?? ""))
+            let why = server_trouble_at(file)
+            if !why.is_empty() { std.sys.Stdio.eprintln("Error: $why"); return 1 }
+        }
+        let env = engine.log_as(std.sys.Env.snapshot(), given.get("log-level"), false)
+        let data = engine.data_dir(env) ?? ""
+        if theirs { if given.get("server").is_empty() { ensure_server(file) } } else {
+            if data.is_empty() { std.sys.Stdio.eprintln("ocb: HOME is not set, so there is no place to keep sessions"); return 1 }
+            a.own = .Some(Own.new())
+        }
+        a.mentions.data = data.clone()
+        a.mentions.store = engine.pasted_dir(data)
+        a.mentions.clipboard = clipboard_program(env)
+        let recent_file = if theirs { state_file("model.json") } else { "$data/model.json" }
+        a.read_preferences(recent_file)
+        a.read_options(env, home, data)
+        a.begin_with(given)
+        let log = engine.Logbook.open(env, data)
+        let setup = engine.Setup { place: engine.Place { root: cwd, home, data: data.clone() }, env, auth_file: "$data/auth.json", auto: false }
+
+        if !theirs { let _ = log.write(.Info, "started", [("version", VERSION.clone())]) }
+        // The frame's buffers start small and grow to what the screen needs.
+        let config = tui.RunConfig { init_cap: 32, mouse: a.options.mouse }
+        let rt = new_screen(config)
+        a.board.on = true
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        // Every slot is written when the channel is made, so it is short. When it is full the network
+        // tasks wake the screen and wait, which loses nothing.
+        let inbox = std.sync.Channel.new<Msg>(128)
+        defer std.sync.Channel.release(move inbox)
+        // Without a limit: a full queue would freeze the screen until the server answers.
+        let reads = std.sync.Channel.unbounded<Req>()
+        defer std.sync.Channel.release(move reads)
+        let writes = std.sync.Channel.unbounded<Req>()
+        defer std.sync.Channel.release(move writes)
+        // What the engine in this program is asked and says. It never makes anyone wait, and there is no limit, so the
+        // screen's thread asks it itself.
+        let calls = std.sync.Channel.unbounded<engine.Call>()
+        defer std.sync.Channel.release(move calls)
+        let out = std.sync.Channel.new<engine.Out>(256)
+        defer std.sync.Channel.release(move out)
+        let waiting = std.sync.Mutex.new(Vec.new<(u64, Tag, str)>())
+        defer { let _ = std.sync.Mutex.into_inner(move waiting) }
+        // It travels in a channel, because a task cannot change what is outside it.
+        let ears = std.sync.Channel.new<std.sys.Poller>(1)
+        defer std.sync.Channel.release(move ears)
+        let bell = open_ears(ears) catch { _ => { std.sys.Stdio.eprintln("ocb: too many files are open"); return 1 } }
+        defer std.sys.Waker.release(move bell)
+        // What is asked about the person's editor.
+        let beside = std.sync.Channel.unbounded<Req>()
+        defer std.sync.Channel.release(move beside)
+        let ways = Ways { theirs, reads, writes, calls, waiting, beside, bell }
+        let watcher = std.sys.Signals.open([.Hup, .Term]) catch { _ => { std.sys.Stdio.eprintln("ocb: signals cannot be watched for"); return 1 } }
+        defer { std.sys.Signals.close(move watcher) ?? () }
+        let ctrl_c = std.sys.Signals.open([.Int]) catch { _ => { std.sys.Stdio.eprintln("ocb: signals cannot be watched for"); return 1 } }
+        defer { std.sys.Signals.close(move ctrl_c) ?? () }
+        let status: i32 = 0
+        let (leave, hurry) = (fd_of(watcher), fd_of(ctrl_c))
+        scope {
+            // Each of these has a stack and stores of its own, some 100 KB, so there are only as many as there have to be.
+            let events = fork { if theirs { follow(file, inbox, waker) } else { hear_local(waiting, out, ears, beside, leave, hurry, calls, inbox, waker, log) } }
+            let reader = fork {
+                if theirs { send_all(file, reads, inbox, waker) } else { engine.run_engine(setup, calls, out, .Some(bell)) }
+                std.sync.Channel.close(out)
+                bell.wake()
+            }
+            let more = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            if theirs {
+                // One writer, so a model switch always lands before the prompt typed after it.
+                more.push_linear(fork { send_all(file, writes, inbox, waker) })
+                more.push_linear(fork { if leave_on_signal(leave, hurry, inbox, waker) { leave_alone(inbox, reads, writes, out) } })
+            }
+            while true {
+                status = run_screen(
+                    mut rt, mut a, config, wake, inbox,
+                    { mut s, mut v => draw(mut s, mut v) },
+                    { mut s, mut g => s.write_rows(mut g); if s.touch_up(mut g) { after(mut s, ways) } },
+                    { mut s, mut g => s.write_grown(mut g) },
+                    { mut s, now =>
+                        let (next, due) = s.look_at_clock(now)
+                        if next != .None { after(mut s, ways); due = s.next_time() }
+                        (next, due)
+                    },
+                    { mut s, move m =>
+                        let next = s.on(move m)
+                        after(mut s, ways)
+                        next
+                    },
+                    { mut s, ev, rx =>
+                        let next = s.on_input(ev, rx)
+                        after(mut s, ways)
+                        next
+                    },
+                )
+                match std.mem.replace(mut a.away, .None) {
+                    .None => { if !a.again { break } },
+                    .Asleep => fall_asleep(),
+                    .Program { words, dir, then } => {
+                        let why = run_in_terminal(words, dir, inbox, mut a, { mut s, move m =>
+                            let _ = s.on(move m)
+                            after(mut s, ways)
+                        })
+                        a.came_back(then, why)
+                        after(mut a, ways)
+                    },
+                }
+                a.again = false
+                rt = new_screen(config)
+                a.board.there = false
+            }
+            a.leave_terminal()
+            for text in finish(mut a, inbox, { mut reqs => ways.send(mut reqs) }, LAST_WAIT_NS) { tell_unsent(text, a.told_last(), data) }
+            for (title, text) in a.drafts() { hand_back("ocb: this was typed in \"${tidy(title)}\" and not sent", text, data) }
+            a.tend_tabs()
+            // Stopping takes no time, unless the disk is stuck. Whoever presses Ctrl-C again does not wait for
+            // that. It must not end the program there and then: the commands it runs would go on alone.
+            let limit = fork { if has_come(hurry) { end_soon() } }
+            std.sync.Channel.close(inbox)
+            std.sync.Channel.close(reads)
+            std.sync.Channel.close(writes)
+            std.sync.Channel.close(calls)
+            // The engine stops its commands and saves what there is before it ends.
+            if theirs { std.tasks.Task.cancel(move events); std.tasks.Task.cancel(move reader) } else { std.tasks.Task.join_ok(move reader); std.tasks.Task.join_ok(move events) }
+            more.drain_with({ move t => std.tasks.Task.cancel(move t) })
+            std.tasks.Task.cancel(move limit)
+        }
+        if a.mentions.looked > 0 { engine.drop_pasted(data, true) }
+        if status == 0 { return 0 }
+        std.sys.Stdio.eprintln("ocb: this needs a terminal. For one prompt without a screen: ocb run PROMPT")
+        1
+    }
+}
+
+/// What the terminal can show. NO_COLOR counts for nothing here, as in OpenCode: without colours nobody
+/// sees which entry of a list is picked, and terminals that an agent opened have it set.
+fn terminal_here() -> terminal.Caps needs { std.sys.Env } {
+    provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().unset("NO_COLOR")) } { terminal.caps_from_env() }
+}
+
+priv fn new_screen(config: tui.RunConfig) -> tui.Runtime<Msg> needs { std.sys.Env } {
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal_here(), config)
+    // Otherwise a paste over 1 MB is thrown away, and what is left of one after 5 seconds is typed.
+    rt.keys.cursor.options.streaming_paste = true
+    // Some themes leave the page to the terminal. Otherwise it would get a colour of the library's own.
+    rt.set_ground_follow(true)
+    rt
+}
+
+/// Waits for a signal that is watched for. Nobody reads them, so one that came earlier counts too.
+/// False when nobody waits for it any more.
+fn has_come(signal: i32) -> bool needs { std.sys.Poll, std.tasks.Tasks } {
+    let p = std.sys.Poll.open() ?? return false
+    defer { std.sys.Poll.close(mut p) ?? () }
+    std.sys.Poll.register(mut p, signal, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) ?? return false
+    let ready: Vec<std.sys.PollEvent> = []
+    while ready.is_empty() {
+        let _ = std.sys.Poll.wait(mut p, mut ready, .None) ?? return false
+        // The wait can end early, and does so again and again once this task is cancelled. A sleep tells.
+        std.tasks.sleep(std.time.millis(1)) ?? return false
+    }
+    true
+}
+
+/// Ends the program in a second, whatever it is doing, unless it has ended by then.
+fn end_soon() needs { std.tasks.Tasks, std.os.Libc } {
+    std.tasks.sleep(std.time.millis(1_000)) ?? return
+    std.os.exit(130)
+}
+
+/// How long quitting waits for the server to take what was just sent.
+const LAST_WAIT_NS: u64 = 2_000_000_000
+
+/// Lets what was just sent reach the server after the screen has closed, such as a prompt whose
+/// session is still being created. Returns the prompts that did not get there, at once when someone
+/// is in a hurry.
+@cold
+pub fn finish(mut a: App, inbox: std.sync.Channel<Msg>, send: (mut Vec<Req>) -> (), most_ns: u64) -> Vec<str> needs { std.sys.Clock } {
+    a.input.clear()
+    a.forget_told()
+    let until = std.sys.Clock.now() + most_ns
+    while !a.owed.is_empty() {
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        let .Ok(m) = std.sync.Channel.recv_timeout(inbox, until - now) else { break }
+        if m is .Hurry { break }
+        let _ = a.on(move m)
+        send(mut a.outbox)
+    }
+    a.unsent()
+}
+
+/// The longest prompt that is printed. Terminals forget the beginning of what is much longer.
+const MAX_PRINTED: u64 = 10_000
+
+/// Says that a prompt may not have been sent, and `why` if that is known. Gives the prompt back: on
+/// the terminal, or in a file under `data` when it is long.
+pub fn tell_unsent(text: str, why: str, data: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    hand_back("ocb: this prompt may not have been sent${if why.is_empty() { "" } else { " ($why)" }}", text, data)
+}
+
+/// Gives a text back to the person after the screen has closed, with what there is to say about it.
+fn hand_back(said: str, text: str, data: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if text.len() > MAX_PRINTED && !data.is_empty() {
+        let file = "$data/unsent-${std.sys.Clock.wall().ns}.txt"
+        let kept: Option<()> = try keep_text(data, file, text)
+        if kept.is_some() {
+            std.sys.Stdio.eprintln("$said. It is in $file")
+            return
+        }
+    }
+    std.sys.Stdio.eprintln("$said:\n\n$text")
+}
+
+/// Writes a file that only this user can read.
+priv fn keep_text(dir: str, file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// Where requests go: to a server through the tasks that send them, or straight to the engine in this program.
+@derive(Copy)
+pub struct Ways {
+    pub theirs: bool
+    pub reads: view std.sync.Channel<Req>
+    pub writes: view std.sync.Channel<Req>
+    pub calls: view std.sync.Channel<engine.Call>
+    pub waiting: view std.sync.Mutex<Vec<(u64, Tag, str)>>
+    pub beside: view std.sync.Channel<Req>
+    pub bell: view std.sys.Waker
+}
+
+fn Ways.send(w: Ways, mut outbox: Vec<Req>) {
+    if w.theirs { post(mut outbox, true, w.reads, w.writes); return }
+    for r in outbox { if r.path == BESIDE { let _ = w.beside.send(Req { path: BESIDE.clone(), body: r.body.clone(), about: r.about.clone(), ..r }); w.bell.wake() } }
+    outbox.retain { r => r.path != BESIDE }
+    ask_engine(mut outbox, w.waiting, w.calls)
+}
+
+/// Does what a message or a key asked for: requests, the clipboard, and the models used lately.
+@cold
+fn after(mut a: App, ways: Ways) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    ways.send(mut a.outbox)
+    a.tend_looks()
+    a.tend_tabs()
+    a.part_tend()
+    a.tend_clips()
+    // Some of that asks the server for something.
+    ways.send(mut a.outbox)
+}

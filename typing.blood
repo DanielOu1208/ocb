@@ -1,0 +1,353 @@
+namespace ocb
+
+// The text boxes: pastes of any size, and text that can be many megabytes. Only the rows around the
+// caret are ever wrapped. A box can only be read by copying all its text, so that is done once per key.
+
+// --- Pastes ---
+
+/// The most one paste may bring to the prompt. No model reads that much, so only a mistake is bigger.
+pub const MAX_PASTE: u64 = 64_000_000
+/// The same for an answer to a question, for a provider's key and for what a menu is searched for.
+pub const MAX_ANSWER: u64 = 1_000_000
+pub const MAX_KEY: u64 = 10_000
+pub const MAX_SEARCH: u64 = 1_000
+
+/// The longest prompt that Up brings back, with what was pasted into it.
+const MAX_PAST: u64 = 1_000_000
+
+/// After this long without more of a paste, what comes may be a person at the keyboard.
+const PASTE_GAP_NS: u64 = 1_000_000_000
+
+/// What the terminal puts around a paste. Keys only count as keys again after its end.
+const PASTE_START: str = "\u{1b}[200~"
+const PASTE_END: str = "\u{1b}[201~"
+
+/// A paste on its way. The terminal package gives it in pieces, as the terminal sends them.
+pub struct Paste {
+    pub on: bool = false
+    /// Whether it began in the prompt. A question that comes up meanwhile does not get it.
+    pub prompt: bool = false
+    /// Whether it is too large. What comes is then dropped, and none of it is used.
+    pub over: bool = false
+    /// When the last piece came, and whether there was a gap before one.
+    pub last: u64 = 0
+    pub late: bool = false
+    got: std.bytes.Bytes
+}
+
+pub fn Paste.new() -> Paste { Paste { got: std.bytes.Bytes.new() } }
+
+/// Takes the piece `from..to` of a paste out of what was just read. The last one is followed by the
+/// end mark. An empty one ends the paste too: only the first can be empty otherwise.
+fn App.on_paste(mut a: App, rx: [u8], from: u64, to: u64) -> tui.Action {
+    let piece = rx[from..to]
+    let now = std.perf.now_ns()
+    let ends = rx[to..rx.len()].starts_with(PASTE_END) || (a.paste.on && piece.is_empty())
+    if !a.paste.on {
+        a.paste = Paste { on: true, prompt: (a.menu == .None || a.menu.is_inline()) && a.front() == .Prompt, ..Paste.new() }
+    } else if now - a.paste.last > PASTE_GAP_NS { a.paste.late = true }
+    a.paste.last = now
+    if a.paste.late && !ends {
+        // Without its end a paste would swallow every key from then on, also this one.
+        if is_ctrl_c(piece) {
+            a.paste = Paste.new()
+            a.tell(.Warning, "The paste broke off, so nothing of it was kept")
+            a.again = true
+            return .Quit
+        }
+        a.tell(.Info, "Waiting for the rest of a paste. Ctrl-C drops it", ms: WAITING_MS)
+    }
+    if !a.paste.over && a.paste.got.len() + piece.len() > MAX_PASTE {
+        a.paste.over = true
+        a.paste.got = std.bytes.Bytes.new()
+    }
+    if !a.paste.over { a.paste.got.push_bytes(piece) }
+    if !ends { return if a.paste.late { .Redraw } else { .None } }
+    let p = std.mem.replace(mut a.paste, Paste.new())
+    if p.late { a.forget_told() }
+    let Paste { got, prompt, over, .. } = move p
+    a.pasted_whole(pasted(got.view_of()), prompt, over)
+    .Redraw
+}
+
+/// Puts a paste where it belongs: all of it, or nothing and the reason.
+fn App.pasted_whole(mut a: App, move text: str, prompt: bool, over: bool) {
+    // Terminals paste nothing when the clipboard holds something else than text, such as a picture.
+    if text.is_empty() && !over { if prompt { let _ = a.paste_file(text) }; return }
+    let front = a.front()
+    if !prompt && a.part_paste(text, over) { return }
+    if !prompt && a.menu != .None && !a.menu.is_inline() {
+        a.unfit = ""
+        if over || text.len() > MAX_SEARCH { a.unfit = "That is too long to search for: ${size_of_paste(MAX_SEARCH)} is the most"; return }
+        let _ = a.filter.paste(text)
+        a.at = 0
+        a.fill()
+        a.part_moved()
+        return
+    }
+    if !prompt && front is .Form { at } && a.paste_answer(at, text, over) { return }
+    if !prompt && front is .Ask { at } && a.paste_reason(a.chat.asks[at].clone(), text, over) { return }
+    if over {
+        a.tell(.Warning, "That paste is too large: ${size_of_paste(MAX_PASTE)} is the most")
+        return
+    }
+    if a.paste_file(text) { return }
+    a.paste_text(text)
+}
+
+/// From this many lines or letters on, a paste gets a chip that stands for it, as in OpenCode.
+priv const LINES_FOLDED: u64 = 3
+priv const LETTERS_KEPT: u64 = 150
+
+/// Puts a pasted text in at the caret. A long one is a chip, unless the settings say otherwise. The same paste
+/// again right behind that opens it.
+fn App.paste_text(mut a: App, move text: str) {
+    let core = text.trim()
+    let lines = core.count("\n") + 1
+    if a.options.paste != "full" && (lines >= LINES_FOLDED || core.len() > LETTERS_KEPT * 4 || utf16_len(core) > LETTERS_KEPT) {
+        let at = a.input.caret()
+        if a.selected().is_none() && a.chip_where({ m => (m.end() == at || m.end() + 1 == at) && (if m.what is .Text { text: old } { old == core } else { false }) }) is .Some(m) { a.open_chip(m); return }
+        let _ = a.cut_selected()
+        at = a.input.caret()
+        a.put_chip(at, at, "[Pasted ~$lines lines]", .Text { text: core.clone() })
+        return
+    }
+    // Undo keeps 1 MB at most, so a big paste has nothing to gain from being an edit, which takes copies.
+    if a.input.is_empty() && text.len() > BULK { let shell = a.compose.shell; a.fill_input(text); a.compose.shell = shell; a.after_edit() } else { a.type_text(text) }
+}
+
+pub fn size_of_paste(n: u64) -> str { if n >= 1_000_000 { "${n / 1_000_000} MB" } else { "${n / 1000} KB" } }
+
+/// Whether these bytes are one Ctrl-C, in whichever way the terminal writes it.
+priv fn is_ctrl_c(d: [u8]) -> bool {
+    if d.is_empty() || d.len() > 16 { return false }
+    let s = terminal.input_stream()
+    if terminal.decode(mut s, d, 1) is .Key { code, mods, .. } { is_key(code, mods, "ctrl+c") } else { false }
+}
+
+/// Pasted text as typed text: terminals send a carriage return for each line, and the sanitizer drops
+/// those and flattens tabs, which some files cannot do without.
+fn pasted(d: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(d)
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let from: u64 = 0
+    while from < b.len() {
+        let to = std.bytes.find_byte2(b, from, b.len(), '\t', '\r')
+        terminal.push_sanitized(mut out, text[from..to], true)
+        if to == b.len() { break }
+        if b[to] == '\t' { out.push_byte('\t') } else if to + 1 == b.len() || b[to + 1] != '\n' { out.push_byte('\n') }
+        from = to + 1
+    }
+    out.into_str_lossy()
+}
+
+// --- Rows ---
+
+/// How much of one line is wrapped at a time. A longer line starts a new row there, which nobody
+/// will notice, and then it does not matter that some files are a single line of megabytes.
+const STRETCH: u64 = 16_384
+
+/// A line of a text box, or a part of one that is longer than `STRETCH`.
+priv struct Stretch {
+    from: u64
+    to: u64
+    /// The text with its tabs widened to four columns, and where each row of that starts and ends.
+    text: str
+    rows: Vec<(u64, u64)>
+}
+
+/// Where stretch `n` of the line `start..end` begins.
+priv fn stretch_start(text: str, start: u64, end: u64, n: u64) -> u64 {
+    let at = start + n * STRETCH
+    if at < end { text.floor_char_boundary(at) } else { end }
+}
+
+/// The stretch that has the place `at`, wrapped into rows of `room` columns. A place where one ends
+/// and the next starts is in the next, but the end of a line is in its last.
+priv fn stretch_at(text: str, at: u64, room: u64) -> Stretch {
+    let b: [u8] = text
+    let start = if std.bytes.rfind_byte(b[0..at], '\n') is .Some(i) { i + 1 } else { 0 }
+    let end = std.bytes.find_byte(b, at, b.len(), '\n')
+    let n = (at - start) / STRETCH
+    if at == end { n = (std.num.max(at - start, 1) - 1) / STRETCH } else if at == stretch_start(text, start, end, n + 1) { n += 1 }
+    let from = stretch_start(text, start, end, n)
+    let to = stretch_start(text, start, end, n + 1)
+    let out = Stretch { from, to, text: untab(text[from..to].clone()), rows: [] }
+    let all = out.text.len()
+    let pos: u64 = 0
+    while true {
+        let r = ui.tokens.wrap_break_with(out.text, pos, all, room, .Unicode)
+        out.rows.push((pos, r.end))
+        pos = if r.next > pos && r.next < all { r.next } else { all }
+        if pos >= all { break }
+    }
+    out
+}
+
+priv fn stretch_before(text: str, s: Stretch, room: u64) -> Option<Stretch> {
+    if s.from == 0 { .None } else { .Some(stretch_at(text, s.from - 1, room)) }
+}
+
+priv fn stretch_after(text: str, s: Stretch, room: u64) -> Option<Stretch> {
+    if s.to == text.len() { return .None }
+    .Some(stretch_at(text, if text.byte(s.to) == '\n' { s.to + 1 } else { s.to }, room))
+}
+
+priv fn Stretch.row(s: Stretch, i: u64) -> str { s.text[s.rows[i].0..s.rows[i].1].clone() }
+
+/// The row and the column of the place `at` of the whole text.
+priv fn row_and_col(s: Stretch, text: str, at: u64, room: u64) -> (u64, u64) {
+    let b: [u8] = text
+    // The caret sits as much further on as the tabs before it became wider.
+    let caret = at - s.from + 3 * std.bytes.count_byte(b[s.from..at], '\t')
+    let row = s.rows.len() - 1
+    while row > 0 && s.rows[row].0 > caret { row -= 1 }
+    // Spaces that a row broke at are not shown.
+    (row, std.num.min(width_of(s.text[s.rows[row].0..caret]), room))
+}
+
+/// The place in the whole text that is on row `row`, at column `col` or as near before it as the row allows.
+priv fn place_on(s: Stretch, text: str, row: u64, col: u64) -> u64 {
+    let (start, end) = s.rows[row]
+    // Where a word was cut in two, the end of the row is the start of the next, so stay before it.
+    let next = if row + 1 < s.rows.len() { s.rows[row + 1].0 } else if s.to < text.len() && text.byte(s.to) != '\n' { s.text.len() } else { std.u64.MAX }
+    let at = start
+    let left = col
+    while at < end {
+        let to = std.num.min(std.text.next_grapheme(s.text, at), end)
+        let w = ui.tokens.cluster_width_with(s.text, at, to, .Unicode)
+        if w > left || to == next { break }
+        left -= w
+        at = to
+    }
+    // Back to where that is with narrow tabs.
+    let out = s.from
+    let seen: u64 = 0
+    while seen < at {
+        seen += if text.byte(out) == '\t' { 4 } else { 1 }
+        if seen <= at { out += 1 }
+    }
+    out
+}
+
+/// The place at a column of the row that starts at `lo` in the piece of a line that starts at `from`.
+fn place_in_row(text: str, from: u64, lo: u64, room: u64, col: u64) -> u64 {
+    let s = stretch_at(text, from, room)
+    place_on(s, text, s.rows.find_index({ r => r.0 == lo }) ?? 0, col)
+}
+
+/// Where the caret goes one row up or down, and the column it goes for: `goal` when it has moved
+/// this way before, so that a short row in between does not change it. Nothing where the rows end.
+fn row_step(text: str, at: u64, room: u64, up: bool, goal: Option<u64>) -> Option<(u64, u64)> {
+    let s = stretch_at(text, at, room)
+    let (row, now) = row_and_col(s, text, at, room)
+    let col = goal ?? now
+    if up && row > 0 { return .Some((place_on(s, text, row - 1, col), col)) }
+    if !up && row + 1 < s.rows.len() { return .Some((place_on(s, text, row + 1, col), col)) }
+    let .Some(t) = (if up { stretch_before(text, s, room) } else { stretch_after(text, s, room) }) else { return .None }
+    .Some((place_on(t, text, if up { t.rows.len() - 1 } else { 0 }, col), col))
+}
+
+/// The start of the row on the screen that a place is on, or its end: before its last letter when the text
+/// goes on in the next row, as in OpenCode.
+fn row_edge(text: str, at: u64, room: u64, end: bool) -> u64 {
+    let s = stretch_at(text, at, room)
+    let (row, _) = row_and_col(s, text, at, room)
+    if !end { return place_on(s, text, row, 0) }
+    if row + 1 == s.rows.len() { return s.to }
+    let next = place_on(s, text, row + 1, 0)
+    if next > 0 { std.text.prev_grapheme(text, next) } else { 0 }
+}
+
+/// Moves the caret of a text box to a place. The box can only be told to go one letter, word or line at a time.
+fn go_to(mut input: tui.TextInputState, at: u64) {
+    if apart(input.caret(), at) > FAR { go_far(mut input, at) }
+    while input.caret() > at { let _ = input.handle_key(tui.KeyEvent { code: terminal.KEY_LEFT }) }
+    while input.caret() < at { let _ = input.handle_key(tui.KeyEvent { code: terminal.KEY_RIGHT }) }
+}
+
+/// From this many bytes on it is worth going by lines first.
+priv const FAR: u64 = 200
+
+priv fn apart(x: u64, y: u64) -> u64 { std.num.max(x, y) - std.num.min(x, y) }
+
+/// Gets near a place far away.
+priv fn go_far(mut input: tui.TextInputState, at: u64) {
+    let text = input.text()
+    let b: [u8] = text
+    let here = input.caret()
+    let (low, high) = (std.num.min(here, at), std.num.max(here, at))
+    for _ in 0..std.bytes.count_byte(b[low..high], '\n') { let _ = input.handle_key(tui.KeyEvent { code: if at < here { terminal.KEY_UP } else { terminal.KEY_DOWN } }) }
+    let start = if std.bytes.rfind_byte(b[0..at], '\n') is .Some(i) { i + 1 } else { 0 }
+    let end = std.bytes.find_byte(b, at, b.len(), '\n')
+    let now = input.caret()
+    if at - start < apart(now, at) && at - start <= end - at { let _ = input.handle_key(tui.KeyEvent { code: terminal.KEY_HOME }) } else if end - at < apart(now, at) { let _ = input.handle_key(tui.KeyEvent { code: terminal.KEY_END }) }
+}
+
+/// Where Up and Down aim: a column, as long as the caret is where they left it. `moved` is false when there was no
+/// row to go to.
+@derive(Copy)
+pub struct Aim { pub at: u64, pub col: u64, pub moved: bool = true }
+
+/// Moves the caret one row up or down as rows are on the screen. False where there is no such row.
+fn move_row(mut input: tui.TextInputState, room: u64, up: bool, mut aim: Option<Aim>) -> bool {
+    let at = input.caret()
+    let goal: Option<u64> = .None
+    if aim is .Some(m) && m.at == at { goal = .Some(m.col) }
+    let .Some((to, col)) = row_step(input.text(), at, room, up, goal) else { return false }
+    go_to(mut input, to)
+    aim = .Some(Aim { at: input.caret(), col })
+    true
+}
+
+/// The rows to draw of what is typed, and where the caret is in them.
+pub struct Typed {
+    pub text: str = ""
+    pub rows: u64 = 0
+    pub row: u64 = 0
+    pub col: u64 = 0
+}
+
+/// What `App.typed` was made from: the version of the text, the caret, and the room for it.
+@derive(Copy, Eq)
+pub struct TypedOf { pub rev: u64 = 0, pub caret: u64 = 0, pub room: u64 = 0, pub most: u64 = 0 }
+
+/// Brings `a.typed` up to date with the prompt. While a reply streams nothing is typed for many frames.
+fn App.wrap_prompt(mut a: App, room: u64, most: u64) {
+    let now = TypedOf { rev: a.input.rev(), caret: a.input.caret(), room, most }
+    if a.typed_of == now { return }
+    a.typed = wrapped(a.input, room, most)
+    a.typed_of = now
+}
+
+/// Wraps what is typed into rows of `room` columns: all of it, or as many as `most` of them. Those are
+/// the first ones, or those that end with the caret's when that is further down.
+pub fn wrapped(input: tui.TextInputState, room: u64, most: u64 = std.u64.MAX) -> Typed {
+    let text = input.text()
+    let here = stretch_at(text, input.caret(), room)
+    let (row, col) = row_and_col(here, text, input.caret(), room)
+    // From the caret's row up, so the last one comes first.
+    let rows: Vec<str> = []
+    let i = row + 1
+    while i > 0 && rows.len() < most { i -= 1; rows.push(here.row(i)) }
+    let s = stretch_before(text, here, room)
+    while rows.len() < most && s is .Some(t) {
+        i = t.rows.len()
+        while i > 0 && rows.len() < most { i -= 1; rows.push(t.row(i)) }
+        s = stretch_before(text, t, room)
+    }
+    rows.reverse()
+    let out = Typed { row: rows.len() - 1, col }
+    i = row + 1
+    while i < here.rows.len() && rows.len() < most { rows.push(here.row(i)); i += 1 }
+    s = stretch_after(text, here, room)
+    while rows.len() < most && s is .Some(t) {
+        i = 0
+        while i < t.rows.len() && rows.len() < most { rows.push(t.row(i)); i += 1 }
+        s = stretch_after(text, t, room)
+    }
+    out.rows = rows.len()
+    out.text = std.text.join(rows, "\n")
+    out
+}

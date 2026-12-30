@@ -1,0 +1,129 @@
+namespace ocb
+
+// What is known of sessions besides the open one: those in tabs, and the subagents of a session.
+// Their messages are not kept. The engine has them, and going to a session reads them again.
+
+/// What happened in a session since it was last looked at.
+@derive(Copy, Eq, Show)
+pub enum News { Nothing, Finished, Failed }
+
+@derive(Eq, Show)
+pub struct Known {
+    pub sid: str
+    pub parent: str = ""
+    pub title: str = ""
+    pub agent: str = ""
+    pub busy: bool = false
+    pub news: News = .Nothing
+    /// Requests it waits for a person with.
+    pub waiting: u64 = 0
+    /// Whether the last of them is a question, and not about a permission.
+    pub asking: bool = false
+    /// What was typed there and not sent.
+    pub draft: str = ""
+    /// Its folder, when that is known, and what the tabs down the side say about it.
+    pub dir: str = ""
+    pub about: str = ""
+    /// Whether it stays known when nothing leads to it: it is in a tab.
+    pub kept: bool = false
+}
+
+/// The most sessions known at once that are not in tabs. A server can have thousands.
+priv const MOST_KNOWN: u64 = 200
+
+pub struct Book { pub list: Vec<Known> = [] }
+
+pub fn Book.find(b: Book, sid: str) -> Option<u64> { b.list.find_index({ k => k.sid == sid }) }
+
+pub fn Book.get(b: Book, sid: str) -> Option<Known> { if b.find(sid) is .Some(i) { .Some(b.list[i].clone()) } else { .None } }
+
+/// Notes a session, or gives the place of the one already noted.
+pub fn Book.note(mut b: Book, sid: str) -> u64 {
+    if b.find(sid) is .Some(i) { return i }
+    if b.list.len() >= MOST_KNOWN {
+        if b.list.find_index({ k => !k.kept && !k.busy && k.draft.is_empty() }) is .Some(old) { let _ = std.Vec.remove(mut b.list, old) ?? Known { sid: "" } }
+    }
+    b.list.push(Known { sid: sid.clone() })
+    b.list.len() - 1
+}
+
+pub fn Book.forget(mut b: Book, sid: str) { b.list.retain { k => k.sid != sid } }
+
+/// The sessions that `sid` started, the oldest first.
+pub fn Book.children(b: Book, sid: str) -> Vec<Known> { [k.clone() for k in b.list if k.parent == sid] }
+
+/// Follows an event about any session. `open` is the one on screen, which is being looked at. Returns
+/// whether something changed that a tab or the list of subagents shows.
+pub fn Book.hear(mut b: Book, kind: str, d: std.json.Value, open: str) -> bool {
+    let sid = text_at(d, "sessionID")
+    if kind == "session.created" {
+        let parent = text_at(d, "parentID")
+        if parent.is_empty() { return false }
+        let i = b.note(sid)
+        b.list[i].parent = parent
+        b.list[i].title = text_at(d, "title")
+        b.list[i].agent = text_at(d, "agent")
+        return true
+    }
+    if kind == "session.deleted" {
+        let was = b.find(sid).is_some()
+        b.forget(sid)
+        return was
+    }
+    let .Some(i) = b.find(if kind == "form.created" && d.get_view("form").is_some() { form_session(d) } else { sid }) else { return false }
+    let seen = b.list[i].clone()
+    match kind {
+        "session.execution.started" | "session.step.started" => { b.list[i].busy = true },
+        "session.execution.succeeded" | "session.idle" | "session.execution.interrupted" => {
+            if b.list[i].busy && kind != "session.execution.interrupted" { b.list[i].news = .Finished }
+            b.list[i].busy = false
+            b.list[i].waiting = 0
+        },
+        "session.execution.failed" => {
+            b.list[i].busy = false
+            b.list[i].waiting = 0
+            b.list[i].news = .Failed
+        },
+        "session.renamed" => { b.list[i].title = text_at(d, "title") },
+        "session.agent.selected" => { b.list[i].agent = text_at(d, "agent") },
+        "permission.asked" | "form.created" => { b.list[i].waiting += 1; b.list[i].asking = kind == "form.created" },
+        "permission.replied" | "form.replied" | "form.cancelled" => { b.list[i].waiting -= std.num.min(1, b.list[i].waiting) },
+        _ => return false,
+    }
+    if b.list[i].sid == open { b.list[i].news = .Nothing }
+    b.list[i] != seen
+}
+
+/// What was typed in sessions that are not on the screen and never sent, with their titles. The open one's is
+/// before the person's eyes when they leave.
+pub fn App.drafts(a: App) -> Vec<(str, str)> { [(if k.title.is_empty() { "New session" } else { k.title.clone() }, Draft { text: k.draft.clone(), chips: a.mentions.chips.recall(k.draft, k.sid) }.whole().text.clone()) for k in a.book.list if k.sid != a.chat.sid && !k.draft.trim().is_empty()] }
+
+priv fn form_session(d: std.json.Value) -> str { if d.get_view("form") is .Some(f) { text_at(f, "sessionID") } else { "" } }
+
+/// Goes to another session, or to a new one when `sid` is empty. What was typed in the one that is left
+/// waits there, and what was typed in the other one is back.
+pub fn App.visit(mut a: App, sid: str) {
+    if sid == a.chat.sid && !sid.is_empty() { return }
+    a.keep_answer()
+    let left = a.chat.sid.clone()
+    let typed = a.input.text().clone()
+    if !left.is_empty() && (!typed.is_empty() || a.book.find(left).is_some()) {
+        let i = a.book.note(left)
+        a.book.list[i].draft = typed
+        a.book.list[i].title = a.chat.title.clone()
+        a.book.list[i].agent = a.chat.agent.clone()
+        a.book.list[i].busy = a.chat.running
+    }
+    // A theme that was only tried on goes, and a sign-in does not go on unseen.
+    a.close_menu()
+    let known = a.book.get(sid) ?? Known { sid: sid.clone() }
+    if sid.is_empty() { a.new_session() } else { a.open_session(sid) }
+    // Until its messages are here, this much is on the screen at once.
+    a.chat.title = known.title.clone()
+    if !known.agent.is_empty() && !a.chat.chose_agent { a.chat.agent = known.agent.clone() }
+    if a.book.find(sid) is .Some(i) {
+        a.book.list[i].news = .Nothing
+        a.book.list[i].draft = ""
+    }
+    if !left.is_empty() || !known.draft.is_empty() { a.fill_input(known.draft) }
+}

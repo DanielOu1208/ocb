@@ -1,0 +1,245 @@
+namespace ocb
+
+// The file that is open in the person's editor, and what is selected there: a prompt takes them along. VS Code and
+// others say it over a connection that they offer on this computer, and note in a file where that is. Zed only keeps
+// it in its database, which is read while ocb runs in Zed's own terminal.
+//
+// Nothing here waits or looks by itself. Whether there is an editor is looked at when the terminal gets the focus, and
+// now and then while keys are pressed. Only when one is there a task listens to it.
+
+/// Stands where a request has its path when it is about the editor. This program answers it itself.
+const BESIDE: str = "local:editor"
+
+/// Something selected, or only the place of the caret. Lines are as the editor counts them.
+@derive(Eq, Show)
+pub struct FileMark { pub text: str, pub line: u64, pub col: u64, pub to_line: u64, pub to_col: u64 }
+
+/// The open file, and what is selected in it.
+@derive(Eq, Show)
+pub struct Beside { pub file: str, pub marks: Vec<FileMark> }
+
+/// What is known of the editor.
+pub struct BesideState {
+    /// What the environment says, once it was asked: a port, whether this is Zed's terminal, and Zed's database.
+    asked: bool = false
+    port: u64 = 0
+    zed: bool = false
+    base: str = ""
+    /// The program that reads it.
+    reads: str = ""
+    /// The folder and the session on the screen when it was last looked at.
+    dir: str = ""
+    sid: str = ""
+    /// Whether it is time to look for an editor, and when a key may have that done again.
+    pub look: bool = true
+    next_ns: u64 = 0
+    /// The connection there is, as its port, and its number. What an older one still says does not count.
+    at: u64 = 0
+    pub link: u64 = 0
+    /// The open file, whether a prompt took it along already, and what the person does not want to go along.
+    pub now: Option<Beside> = .None
+    pub sent: bool = false
+    pub unwanted: Option<Beside> = .None
+    /// What Zed's database said the last time.
+    was: Option<Beside> = .None
+    /// The next session is the one that is made for the prompt which took it along.
+    pub stays: bool = false
+}
+
+/// How long keys do not have it looked for again. In Zed that is the only way to hear of something new.
+priv const BESIDE_NS: u64 = 10_000_000_000
+priv const ZED_NS: u64 = 1_000_000_000
+
+// --- In words ---
+
+fn FileMark.is_some(m: FileMark) -> bool { m.line != m.to_line || m.col != m.to_col }
+
+/// Its lines, such as `#3-7`.
+fn FileMark.lines(m: FileMark) -> str { if !m.is_some() { "" } else if m.line == m.to_line { "#${m.line}" } else { "#${m.line}-${m.to_line}" } }
+
+/// What the model is told, in OpenCode's words.
+pub fn Beside.words(b: Beside) -> str {
+    let some = [m.clone() for m in b.marks if m.is_some()]
+    let end = "This may or may not be relevant to the current task.</system-update>\n"
+    if some.is_empty() { return "<system-update>Note: The user opened the file \"${b.file}\". $end" }
+    let notes = ["Note: The user selected ${if some.len() > 1 { "Selection ${i + 1}: " } else { "" }}${some[i].lines()} from \"${b.file}\". ```${some[i].text}```\n\n" for i in 0..some.len()]
+    "<system-update>${std.text.join(notes, "\n")} $end"
+}
+
+/// What stands under the prompt, such as `main.rs#3-7`, in at most `most` columns. The name `index` says little without
+/// its folder.
+pub fn Beside.label(b: Beside, most: u64) -> str {
+    let parts = b.file.split("/")
+    let name = parts[parts.len() - 1].clone()
+    if name.starts_with("index.") && name.count(".") == 1 && name.len() > 6 && parts.len() > 1 && !parts[parts.len() - 2].is_empty() { name = "${parts[parts.len() - 2]}/$name" }
+    let i = b.marks.find_index({ m => m.is_some() }) ?? 0
+    if i < b.marks.len() { name.push(b.marks[i].lines()) }
+    if b.marks.len() > 1 { name.push("${if i < b.marks.len() && b.marks[i].is_some() { " " } else { "" }}+${b.marks.len() - 1}") }
+    ui.tokens.fit_with(tidy(name), most, .Middle, .Unicode)
+}
+
+// --- What an editor says ---
+
+priv fn mark_from(v: std.json.Value) -> Option<FileMark> {
+    let s = v.get_view("selection")?.to_owned()
+    let (a, b) = (s.get_view("start")?.to_owned(), s.get_view("end")?.to_owned())
+    let text = v.get_view("text")?.as_str()?
+    .Some(FileMark { text, line: a.get_view("line")?.as_u64()?, col: a.get_view("character")?.as_u64()?, to_line: b.get_view("line")?.as_u64()?, to_col: b.get_view("character")?.as_u64()? })
+}
+
+/// Reads one selection, or a list of them. Nothing when it has another form.
+pub fn Beside.read(v: std.json.Value) -> Option<Beside> {
+    let file = v.get_view("filePath")?.as_str()?
+    let marks: Vec<FileMark> = []
+    if v.get_view("ranges") is .Some(list) {
+        for i in 0..(if list.is_array() { list.len() } else { 0 }) { marks.push(mark_from(list.at_view(i)?.to_owned())?) }
+        if marks.is_empty() { return .None }
+    } else { marks.push(mark_from(v)?) }
+    .Some(Beside { file, marks })
+}
+
+/// The open file as a prompt would take it along now.
+pub fn App.open_file(a: App) -> Option<Beside> {
+    let s = a.compose.beside
+    if !a.options.editor || s.now.is_none() || s.now == s.unwanted { .None } else { s.now.clone() }
+}
+
+/// What a prompt that is sent now takes along, or nothing. Said once, it is not said again until something else is open.
+fn App.beside_words(a: App) -> str { if a.compose.beside.sent { "" } else if a.open_file() is .Some(b) { b.words() } else { "" } }
+
+/// It went along with a prompt.
+fn App.beside_sent(mut a: App) {
+    a.compose.beside.sent = true
+    if a.chat.sid.is_empty() { a.compose.beside.stays = true }
+}
+
+priv fn BesideState.show(mut s: BesideState, now: Option<Beside>) {
+    if now == s.now { return }
+    s.now = now.clone()
+    s.sent = false
+}
+
+/// Takes the open file away until something else is open there.
+fn App.drop_beside(mut a: App) {
+    a.compose.beside.unwanted = a.compose.beside.now.clone()
+    a.compose.beside.was = .None
+    a.compose.beside.show(.None)
+}
+
+/// What stands under the prompt about it.
+fn App.beside_note(a: App) -> Option<Note> {
+    let b = a.open_file()?
+    .Some(Note { text: b.label(std.num.clamp(a.read.cols / 3, 12, 48)), ink: if a.compose.beside.sent { .Muted } else { .Accent } })
+}
+
+/// Something came from the connection `link`. Nothing means that it has ended.
+fn App.beside_told(mut a: App, link: u64, said: str) {
+    if link != a.compose.beside.link { return }
+    if said.is_empty() { a.compose.beside.at = 0; return }
+    let v = std.json.Value.parse(said) ?? return
+    // From Zed's database, where a failed look changes nothing.
+    if v.get_view("zed") is .Some(z) {
+        let now = Beside.read(z)
+        if text_at(z, "type") == "unavailable" || now == a.compose.beside.was { return }
+        a.compose.beside.was = now.clone()
+        a.compose.beside.show(now)
+        return
+    }
+    let .Some(d) = v.get_view("params") else { return }
+    match text_at(v, "method") {
+        "selection_changed" => if Beside.read(d) is .Some(b) { a.compose.beside.show(.Some(b)) },
+        "at_mentioned" => a.mention_from(text_at(d, "filePath"), num_at(d, "lineStart"), num_at(d, "lineEnd")),
+        _ => {},
+    }
+}
+
+/// Puts a file into the prompt that was sent over from the editor, with its lines.
+priv fn App.mention_from(mut a: App, file: str, from: u64, to: u64) {
+    if !file.starts_with("/") || a.front() != .Prompt { return }
+    let dir = a.work_dir()
+    let name = "${if file.starts_with("$dir/") { file[dir.len() + 1..].clone() } else { file }}#$from${if to != from { "-$to" } else { "" }}"
+    if a.menu.is_inline() { a.close_menu() }
+    let at = a.input.caret()
+    a.put_chip(at, at, "@${tidy(name)}", .File { uri: "file://${encoded(file)}?start=$from&end=$to", name })
+}
+
+// --- Finding it ---
+
+/// Notes that a key was pressed, so that an editor is looked for when that was not done lately.
+fn App.may_look_beside(mut a: App) { if a.compose.beside.at == 0 && a.options.editor && std.perf.now_ns() >= a.compose.beside.next_ns { a.compose.beside.look = true } }
+
+/// The connection that an editor offers for a folder, as its port and what opens it. The one whose own folder is
+/// nearest comes first, then the newest. One whose editor has ended does not count.
+pub fn find_beside(home: str, dir: str) -> Option<(u64, str)> needs { std.sys.Fs, std.sys.Process } {
+    let root = "$home/.claude/ide"
+    let (best, near, new): (Option<(u64, str)>, u64, i64) = (.None, 0, 0)
+    for e in std.sys.Fs.list(root) ?? return .None {
+        if !e.name.ends_with(".lock") { continue }
+        let port = std.num.parse_u64(e.name[..e.name.len() - 5]) ?? continue
+        if port == 0 || port > 65535 { continue }
+        let v = std.json.Value.parse(engine.read_small("$root/${e.name}") ?? continue) ?? continue
+        if v.get_view("transport").is_some() && text_at(v, "transport") != "ws" { continue }
+        if v.get_view("pid").is_some() && engine.is_ended(num_at(v, "pid")) { continue }
+        let score: u64 = 0
+        for f in texts_at(v, "workspaceFolders") { let top = std.path.normalize(f); if engine.path_within(top, dir) || top == "/" { score = std.num.max(score, top.len()) } }
+        let st = std.sys.Fs.stat("$root/${e.name}") ?? continue
+        if score == 0 || score < near || (score == near && st.modified.ns <= new) { continue }
+        best = .Some((port, text_at(v, "authToken")))
+        near = score
+        new = st.modified.ns
+    }
+    best
+}
+
+/// Goes along with the session on the screen, and looks for an editor when it is time to.
+fn App.tend_beside(mut a: App, dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !a.options.editor { if a.compose.beside.at != 0 { a.hang_up() }; return }
+    if !a.compose.beside.asked {
+        a.compose.beside.asked = true
+        let said = std.sys.Env.var_non_empty("CLAUDE_CODE_SSE_PORT") ?? std.sys.Env.var_non_empty("OPENCODE_EDITOR_SSE_PORT") ?? ""
+        let port = std.num.parse_u64(said) ?? 0
+        a.compose.beside.port = if port > 65535 { 0 } else { port }
+        a.compose.beside.zed = std.sys.Env.var("ZED_TERM") == .Some("true") || lower(std.sys.Env.var("TERM_PROGRAM") ?? "") == "zed"
+        if a.compose.beside.zed { a.compose.beside.base = zed_base(a.home); a.compose.beside.reads = engine.database_program(std.sys.Env.snapshot()) }
+    }
+    if dir != a.compose.beside.dir || a.chat.sid != a.compose.beside.sid {
+        let same = dir == a.compose.beside.dir
+        let fresh = a.chat.sid.is_empty()
+        if !std.mem.replace(mut a.compose.beside.stays, false) || fresh {
+            if !same || fresh { a.compose.beside.was = .None }
+            a.compose.beside.show(.None)
+        }
+        a.compose.beside.sid = a.chat.sid.clone()
+        a.compose.beside.dir = dir.clone()
+        if !same && a.compose.beside.at != 0 { a.hang_up() }
+        if !same || a.compose.beside.zed { a.compose.beside.look = true }
+    }
+    if !std.mem.replace(mut a.compose.beside.look, false) || a.compose.beside.at != 0 { return }
+    a.compose.beside.next_ns = std.perf.now_ns() + (if a.compose.beside.zed { ZED_NS } else { BESIDE_NS })
+    let found = if a.compose.beside.port != 0 { Option<(u64, str)>.Some((a.compose.beside.port, "")) } else { find_beside(a.home, dir) }
+    if found is .Some((port, token)) {
+        a.compose.beside.at = port
+        a.compose.beside.link += 1
+        a.outbox.push(Req { tag: .Area, method: .Get, path: BESIDE.clone(), body: "{\"port\":$port,\"token\":${quote(token)}}", about: "${a.compose.beside.link}" })
+    } else if !a.compose.beside.base.is_empty() {
+        a.outbox.push(Req { tag: .Area, method: .Get, path: BESIDE.clone(), body: "{\"zed\":${quote(a.compose.beside.base)},\"dir\":${quote(dir)},\"program\":${quote(a.compose.beside.reads)}}", about: "${a.compose.beside.link}" })
+    }
+}
+
+/// Ends the connection, and forgets what it said.
+priv fn App.hang_up(mut a: App) {
+    a.compose.beside.at = 0
+    a.compose.beside.link += 1
+    a.compose.beside.show(.None)
+    a.outbox.push(Req { tag: .Area, method: .Get, path: BESIDE.clone(), body: "{}", about: "" })
+}
+
+/// Zed's database, when there is one.
+priv fn zed_base(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    for at in [std.sys.Env.var("OPENCODE_ZED_DB") ?? "", "$home/Library/Application Support/Zed/db/0-stable/db.sqlite", "$home/.local/share/zed/db/0-stable/db.sqlite"] {
+        if at.is_empty() { continue }
+        let st = std.sys.Fs.stat(at) ?? continue
+        if st.kind is .File { return at.clone() }
+    }
+    ""
+}

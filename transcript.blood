@@ -1,0 +1,523 @@
+namespace ocb
+
+/// Where text starts inside the conversation column.
+pub const LEFT: u64 = 3
+
+/// How much of the work is shown: `Low` sums all of it up in one row, `Medium` only thoughts and what was read,
+/// and `High` lists that too.
+@derive(Copy, Eq, Show)
+pub enum Detail { Low, Medium, High }
+
+/// What the reader has opened, how much they want to see, and how wide the column is.
+pub struct Look {
+    pub width: u64
+    pub open: Set<str>
+    pub names: Map<str, str>
+    /// Whether the conversation is one of this program's own engine.
+    pub own: bool = false
+    /// The folder of the conversation and the person's own, for showing paths shorter.
+    pub dir: str = ""
+    pub home: str = ""
+    /// The commands that run now, by their IDs.
+    pub shells: Vec<str> = []
+    /// Leaves out the part `Chat.growing` names, for a caller that lays it out as it grows.
+    pub hold: bool = false
+    pub detail: Detail = .Low
+    /// Whether reads and searches are summed up in a row, and thoughts folded.
+    pub grouped: bool = true
+    pub folded: bool = true
+    /// Whether Markdown is shown as it was written.
+    pub source: bool = false
+    /// How changes are drawn: side by side, and with long lines going on in the next row.
+    pub split: bool = false
+    pub wrap: bool = true
+    /// Whether the speed of a reply stands behind it.
+    pub speed: bool = false
+    /// Calls that wait for a person.
+    pub waits: Vec<str> = []
+    /// What each subagent cost.
+    pub costs: Map<str, u64> = Map.new()
+    /// The time, in milliseconds, for counting down to another try.
+    pub now: u64 = 0
+}
+
+priv fn Look.held(l: Look, c: Chat) -> Option<(u64, u64)> {
+    if l.hold { c.growing() } else { .None }
+}
+
+pub fn title_case(s: str) -> str {
+    if s.is_empty() { return "" }
+    let b = s.byte(0)
+    if b >= 'a' && b <= 'z' {
+        let out = std.text.from_scalar((b - 32).to_u32())
+        out.push(s[1..s.len()])
+        return out
+    }
+    s.clone()
+}
+
+pub fn duration(ms: u64) -> str {
+    if ms < 1000 { return "${ms}ms" }
+    if ms < 60_000 { let tenths = (ms + 50) / 100; return "${tenths / 10}.${tenths % 10}s" }
+    if ms < 3_600_000 { return "${ms / 60_000}m ${ms % 60_000 / 1000}s" }
+    if ms < 86_400_000 { return "${ms / 3_600_000}h ${ms % 3_600_000 / 60_000}m" }
+    "${ms / 86_400_000}d ${ms % 86_400_000 / 3_600_000}h"
+}
+
+pub fn compact_count(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let tenths = (n + 50) / 100
+    if tenths < 10_000 { return "${tenths / 10}.${tenths % 10}K" }
+    let big = (n + 50_000) / 100_000
+    "${big / 10}.${big % 10}M"
+}
+
+/// A place in a turn that later rows can be laid out from: message `at`, from its part `part` on,
+/// with `rows` rows before it. Only a change to that message or an earlier one moves those rows.
+@derive(Copy)
+pub struct Mark {
+    pub turn: u64
+    pub at: u64
+    pub part: u64 = 0
+    pub rows: u64 = 0
+}
+
+/// Adds messages `from..to` of the chat as rows.
+pub fn transcript(c: Chat, from: u64, to: u64, look: Look, mut out: Page) {
+    let _ = transcript_from(c, Mark { turn: from, at: from, rows: out.len() }, to, look, mut out)
+}
+
+/// Draws the messages from `mark` up to `to` after the rows before it. Returns the last place to go
+/// on from next time.
+pub fn transcript_from(c: Chat, mark: Mark, to: u64, look: Look, mut out: Page) -> Mark {
+    out.truncate(mark.rows)
+    out.held = false
+    if mark.at == 0 && mark.part == 0 && to > 0 && !c.older.is_empty() {
+        wrap(styled("── Scroll up for earlier messages ──", .Muted), Frame { width: look.width, indent: LEFT }, mut out)
+    }
+    let next = mark
+    let i = mark.turn
+    while i < to {
+        let m = c.messages[i]
+        match m.role {
+            // What waits until all the work is done is counted above the prompt.
+            .User => { if !(m.queued && m.later) { put_user(m, i, look.width, mut out) } },
+            .Note | .Shell | .Skill => put_note(m, i, look, mut out),
+            .Summary => put_summary(c, m, i, look, mut out),
+            .Assistant => {
+                let end = i
+                while end < to && c.messages[end].role == .Assistant { end += 1 }
+                put_turn(c, i, end, look, mut next, mut out)
+                i = end
+                continue
+            },
+        }
+        i += 1
+    }
+    next
+}
+
+/// Leaves a row between things.
+priv fn space(mut out: Page) { out.blank(PLAIN) }
+
+priv fn put_user(m: Message, at: u64, width: u64, mut out: Page) {
+    space(mut out)
+    out.begin(at, 0)
+    let f = Frame { edge: if m.queued { .Waits } else { .Said }, ..in_box(width) }
+    let top = out.len()
+    out.blank(f)
+    if !m.text.trim().is_empty() || m.files.is_empty() { wrap(styled(clean(m.text.trim()), .Base), f, mut out) }
+    if !m.files.is_empty() { out.blank(f); put_files(m.files, f, true, mut out) }
+    out.blank(f)
+    out.toggle_from(top, said_key(m.id))
+}
+
+/// What a click on a prompt opens.
+fn said_key(id: str) -> str { "said:$id" }
+
+/// The files of a message next to each other, each with a word that says what it is, or of a call one below the
+/// other.
+fn put_files(files: Vec<FileNote>, f: Frame, beside: bool, mut out: Page) {
+    let room = if f.width > f.indent { f.width - f.indent } else { 1 }
+    let s = Styled {}
+    let used: u64 = 0
+    for x in files {
+        let kind = if x.mime == "application/x-directory" { " dir " } else if x.mime == engine.SKILL_SORT { " skill " } else { " file " }
+        // No model takes any other kind of file.
+        let note = if x.mime == "application/octet-stream" { "· only its name is sent " } else { "" }
+        let name = fit(" ${tidy(x.name)} $note", std.num.max(room - std.num.min(room, kind.len()), 3))
+        let wide = kind.len() + width_of(name)
+        if used > 0 && (!beside || used + 1 + wide > room) { out.push_row(s, f); s = Styled {}; used = 0 }
+        if used > 0 { s.push(" ", Pen {}); used += 1 }
+        s.push(kind, Pen { ink: .Accent, bold: true, shade: .Badge })
+        s.push(name, Pen { ink: if note.is_empty() { .Muted } else { .Warn }, shade: .Deep })
+        used += wide
+    }
+    if used > 0 { out.push_row(s, f) }
+}
+
+priv fn put_note(m: Message, at: u64, look: Look, mut out: Page) {
+    space(mut out)
+    out.begin(at, 0)
+    for p in m.parts { put_call(p, false, look, mut out) }
+    if m.text.is_empty() { return }
+    if m.plain {
+        // The name of a model is only known here.
+        let part = m.text.split("\0")
+        wrap(styled(tidy(if part.len() == 3 { "${part[0]}${look.names.lookup(part[1]) ?? part[1].clone()}${part[2]}" } else { m.text.clone() }), .Muted), Frame { width: look.width, indent: LEFT, hang: 2 }, mut out)
+        return
+    }
+    let said = if m.role == .Skill { "→ Skill ${tidy(m.text)}" } else { "◈ ${tidy(m.text)}" }
+    wrap(styled(said, .Muted), Frame { width: look.width, indent: LEFT, hang: 2 }, mut out)
+}
+
+/// A line across the whole column with what is said about a summary in it, and the summary.
+priv fn put_summary(c: Chat, m: Message, at: u64, look: Look, mut out: Page) {
+    space(mut out)
+    out.begin(at, 0)
+    let running = m.completed == 0 && m.error.is_empty()
+    let took = if m.given + m.written > 0 { " · ${compact_count(m.given)} in · ${compact_count(m.written)} out" } else { "" }
+    put_compaction(if running { "  Compaction" } else if m.error == "aborted" { "Compaction · cancelled" } else if m.error.is_empty() { "Compaction$took" } else { "✗ Compaction$took" }, running, if m.error.is_empty() || m.error == "aborted" { .Muted } else { .Error }, look.width, mut out)
+    let text = if running && !c.summary.is_empty() { c.summary.clone() } else if m.error.is_empty() { m.text.clone() } else if m.error == "aborted" { "" } else { m.error.clone() }
+    if text.trim().is_empty() { return }
+    space(mut out)
+    put_answer(text.trim(), look, mut out)
+}
+
+priv fn put_compaction(label: str, running: bool, ink: Ink, width: u64, mut out: Page) {
+    let used = width_of(label) + 2
+    let left = if width > used { (width - used + 1) / 2 } else { 0 }
+    let s = Styled {}
+    s.push("${std.text.repeat("─", left)} ", Pen { ink, drawn: true })
+    s.push(label, Pen { ink })
+    s.push(" ${std.text.repeat("─", if width > used + left { width - used - left } else { 0 })}", Pen { ink, drawn: true })
+    out.push_row(s, Frame { width })
+    out.set_spin(out.len() - 1, running)
+}
+
+/// The summary that is being written, as long as no message of the chat stands for it.
+fn put_compacting(c: Chat, look: Look, mut out: Page) {
+    if !c.compacting || c.messages.any({ m => m.role == .Summary && m.completed == 0 && m.error.is_empty() }) { return }
+    space(mut out)
+    put_compaction("  Compaction", true, .Muted, look.width, mut out)
+    if !c.summary.trim().is_empty() { space(mut out); put_answer(c.summary.trim(), look, mut out) }
+}
+
+/// How the text of an answer is laid out, and that of a thought.
+fn answer_frame(width: u64) -> Frame { Frame { width, indent: LEFT } }
+fn thought_frame(width: u64) -> Frame { Frame { width, indent: LEFT + 2, edge: .Thought, dim: true } }
+
+/// Text of a model, as Markdown or as it was written.
+fn put_answer(text: str, look: Look, mut out: Page) { put_said(text, answer_frame(look.width), look.source, mut out) }
+
+priv fn put_said(text: str, f: Frame, source: bool, mut out: Page) {
+    // A clean reply is read where it is, because replies can be long.
+    if terminal.has_term_hazard(text) || (source && text.contains("\t")) { put_clean(clean(text), f, source, mut out) } else { put_clean(text, f, source, mut out) }
+}
+
+priv fn put_clean(text: str, f: Frame, source: bool, mut out: Page) {
+    if !source { markdown(text, f, mut out); return }
+    let _ = code_lines(text, Spot { lexer: syntax.start("markdown") }, f, mut out)
+}
+
+/// Whether there is nothing in a thought. Some providers send a sign for one that nobody may read.
+priv fn is_empty_thought(c: Chat, p: Part) -> bool { let t = p.text.trim_view(); (t.is_empty() && !(p.cut && c.running)) || t == "[REDACTED]" }
+
+/// Everything the assistant did between two user messages, from `mark` on when that is inside.
+priv fn put_turn(c: Chat, from: u64, to: u64, look: Look, mut mark: Mark, mut out: Page) {
+    let live = c.running && to == c.queue_at()
+    let held = look.held(c)
+    // Work waiting to be summed up, as (message, part).
+    let group: Vec<(u64, u64)> = []
+    let begin = if mark.turn == from { mark } else { Mark { turn: from, at: from } }
+    for i in begin.at..to {
+        for j in (if i == begin.at { begin.part } else { 0 })..c.messages[i].parts.len() {
+            let p = c.messages[i].parts[j]
+            if p.kind == .Text {
+                if p.text.trim_view().is_empty() { continue }
+                put_group(c, group, false, look, mut out)
+                group.clear()
+                space(mut out)
+                out.begin(i, j)
+                if held == .Some((i, j)) { out.held = true; continue }
+                put_answer(p.text, look, mut out)
+            } else {
+                if p.kind == .Thought && is_empty_thought(c, p) { continue }
+                let sort = sort_of(p, look)
+                if !group.is_empty() && sort_of(c.messages[group[0].0].parts[group[0].1], look) != sort { put_group(c, group, false, look, mut out); group.clear() }
+                group.push((i, j))
+                if sort != .Alone { continue }
+                put_group(c, group, false, look, mut out)
+                group.clear()
+            }
+            // The last message is the one still changing.
+            if i + 1 < to { mark = Mark { turn: from, at: i, part: j + 1, rows: out.len() } }
+        }
+        let m = c.messages[i]
+        if !m.ends_turn() && m.retry.is_none() && (i + 1 < to || c.running || m.goes_on) { continue }
+        put_group(c, group, false, look, mut out)
+        group.clear()
+        put_end(c, i, look, mut out)
+        if i + 1 < to { mark = Mark { turn: from, at: i + 1, rows: out.len() } }
+    }
+    put_group(c, group, live, look, mut out)
+}
+
+/// The rows a turn ends with, below the reply `i`: why it broke off, and who worked on it for how long.
+priv fn put_end(c: Chat, i: u64, look: Look, mut out: Page) {
+    let m = c.messages[i]
+    let stopped = m.error == "Step interrupted"
+    // They count as parts too.
+    let ending = m.parts.len()
+    if m.retry is .Some(r) {
+        space(mut out)
+        out.begin(i, ending)
+        let left = if r.at > look.now { (r.at - look.now + 999) / 1000 } else { 0 }
+        wrap(styled("⚠ ${if left > 0 { "Retrying in ${left}s" } else { "Retry due" }} · attempt ${r.attempt} · ${tidy(r.error)}", .Warn), Frame { width: look.width, indent: LEFT }, mut out)
+    } else if !m.error.is_empty() && !stopped {
+        space(mut out)
+        out.begin(i, ending)
+        wrap(styled("Error: ${clean(m.error)}", .Error), Frame { width: look.width, indent: LEFT }, mut out)
+    }
+    space(mut out)
+    out.begin(i, ending + 1)
+    let s = Styled {}
+    s.push(tidy(title_case(m.agent)), Pen { ink: if m.error.is_empty() { .Primary } else { .Muted } })
+    let name = look.names.lookup(m.model) ?? m.model.clone()
+    if look.width >= 24 { s.push(" · ${tidy(name)}", Pen { ink: .Muted }) }
+    let (first, began) = turn_start(c, i, look.own)
+    if m.completed > began && began > 0 && (look.width < 24 || look.width >= 32) { s.push(" · ${duration(m.completed - began)}", Pen { ink: .Muted }) }
+    if look.speed && m.retry.is_none() { if speed_of(c, first, i + 1) is .Some(tenths) { s.push(" · ${tenths / 10}.${tenths % 10} tok/s", Pen { ink: .Muted }) } }
+    if stopped { s.push(" · interrupted", Pen { ink: .Muted }) }
+    wrap(s, Frame { width: look.width, indent: LEFT }, mut out)
+}
+
+/// Where the turn of reply `i` starts, and when: with the first prompt or report since the work was last over. One that
+/// came while it went on belongs to it. OpenCode's server says when the work was over. With this program's own engine
+/// that is after each reply that ends a turn, unless it broke off and was tried again. An old session that says neither
+/// is counted from its last prompt.
+priv fn turn_start(c: Chat, i: u64, own: bool) -> (u64, u64) {
+    let (first, began, reply): (u64, u64, u64) = (i, 0, c.messages[i].created)
+    while first > 0 {
+        let m = c.messages[first - 1]
+        if if own { m.ends_turn() && (m.error.is_empty() || c.messages[first].role != .Assistant) } else { m.idle } { break }
+        first -= 1
+        if m.role == .Assistant { reply = m.created }
+        if m.role == .User || (m.role == .Note && !m.plain) { began = m.created; if !own && !c.says_idle { break } }
+    }
+    // What had it go on may be nothing that is shown.
+    (first, if began > 0 { began } else { reply })
+}
+
+/// The fastest that the time from the first token on is believed to be. Some providers send all at once.
+priv const MOST_SPEED: u64 = 3_000
+
+/// How many tenths of a token the replies among some messages wrote in a second, or nothing when a step does not say how
+/// long it took.
+fn speed_of(c: Chat, from: u64, to: u64) -> Option<u64> {
+    let (tokens, ms): (u64, u64) = (0, 0)
+    for m in c.messages.view_of()[from..to] {
+        if m.role != .Assistant { continue }
+        if m.streamed == 0 { return .None }
+        let whole = m.streamed - std.num.min(m.created, m.streamed)
+        let writing = m.streamed - std.num.min(m.first_token, m.streamed)
+        // More thoughts than text of them: the model thought where nobody sees it.
+        let seen: u64 = 0
+        for p in m.parts { if p.kind == .Thought { seen += p.text.len() } }
+        ms += if m.first_token == 0 || seen < m.thought || m.written * 1000 > writing * MOST_SPEED { whole } else { writing }
+        tokens += m.written
+    }
+    if tokens == 0 || ms == 0 { .None } else { .Some((tokens * 10_000 + ms / 2) / ms) }
+}
+
+// --- Work ---
+
+/// What a piece of work is shown with: all of it in one row, thoughts, or reads and searches.
+@derive(Copy, Eq, Show)
+priv enum Work { All, Thoughts, Found, Alone }
+
+/// The tools that only look for something.
+priv fn is_looking(tool: str) -> bool { tool is "read" | "glob" | "grep" | "webfetch" | "websearch" }
+
+priv fn sort_of(p: Part, look: Look) -> Work {
+    if p.kind == .Tool && p.tool == "question" { return .Alone }
+    if look.detail == .Low { return .All }
+    sort_within(p)
+}
+
+priv fn sort_within(p: Part) -> Work { if p.kind == .Thought { .Thoughts } else if is_looking(p.tool) { .Found } else { .Alone } }
+
+/// Whether a piece of work goes on. Once something comes after it, a thought has ended.
+priv fn is_active(m: Message, p: Part, closed: bool) -> bool {
+    if p.kind == .Thought { return !closed && p.status == .Running && m.completed == 0 }
+    // The call of a subagent has ended once that is at work.
+    p.status == .Running || p.status == .Writing
+}
+
+/// What was done, such as "3 commands, 1 edit, 2 thoughts", or what is going on while nothing is finished. With
+/// whether something still goes on.
+priv fn activity(c: Chat, group: [(u64, u64)], closed: bool, look: Look) -> (str, bool) {
+    let counts: [u64; 5] = [0, 0, 0, 0, 0]
+    let now = ""
+    for g in group {
+        let m = c.messages[g.0]
+        let p = m.parts[g.1]
+        if look.waits.contains(p.key) { continue }
+        if is_active(m, p, closed) { if now.is_empty() { now = doing(p) }; continue }
+        counts[if p.kind == .Thought { 2 } else { match tool_name(p.tool) { "shell" => 0, "edit" | "write" | "patch" => 1, "read" => 3, _ => 4 } }] += 1
+    }
+    let words = ["command", "edit", "thought", "read", "tool"]
+    let done = std.text.join(["${counts[i]} ${words[i]}${if counts[i] == 1 { "" } else { "s" }}" for i in 0u64..5 if counts[i] > 0], ", ")
+    (if done.is_empty() { now.clone() } else { done }, !now.is_empty())
+}
+
+/// What a piece of work is while it goes on. It does not say more, so that it stays still while that comes in.
+priv fn doing(p: Part) -> str {
+    if p.kind == .Thought { return "Thinking…" }
+    let name = tool_name(p.tool)
+    "${if p.status == .Writing { "Preparing" } else { "Running" }} ${if name == "shell" { "command" } else { tidy(name) }}…"
+}
+
+/// Draws work that belongs together. `live` is whether more can still come to it.
+priv fn put_group(c: Chat, group: Vec<(u64, u64)>, live: bool, look: Look, mut out: Page) {
+    if group.is_empty() { return }
+    let first = c.messages[group[0].0].parts[group[0].1]
+    let sort = sort_of(first, look)
+    if sort != .All {
+        space(mut out)
+        out.begin(group[0].0, group[0].1)
+        put_kind(c, group, sort, !live, "", look, mut out)
+        return
+    }
+    let (label, active) = activity(c, group, !live, look)
+    if !label.is_empty() {
+        space(mut out)
+        out.begin(group[0].0, group[0].1)
+        let key = "${c.messages[group[0].0].id}/${first.key}"
+        let open = look.open.contains(key)
+        let at = out.len()
+        wrap(styled("${if open { "−" } else { "+" }} $label", .Muted), Frame { width: look.width, indent: LEFT, hang: 2 }, mut out)
+        out.set_spin(at, active && !open)
+        out.toggle_from(at, key)
+        if open {
+            let i: u64 = 0
+            while i < group.len() {
+                let p = c.messages[group[i].0].parts[group[i].1]
+                let from = i
+                let kind = sort_within(p)
+                i += 1
+                while kind != .Alone && i < group.len() && sort_within(c.messages[group[i].0].parts[group[i].1]) == kind { i += 1 }
+                if look.waits.contains(p.key) { continue }
+                // The row that sums them up counts as the first one's.
+                if from > 0 { space(mut out); out.begin(group[from].0, group[from].1) } else { space(mut out) }
+                put_kind(c, group.slice(from, i), kind, !live || i < group.len(), "in:", look, mut out)
+            }
+        }
+    }
+    // What waits for the person is there to read, whether the rest is open or not.
+    for g in group {
+        let p = c.messages[g.0].parts[g.1]
+        if !look.waits.contains(p.key) { continue }
+        space(mut out)
+        if label.is_empty() || g != group[0] { out.begin(g.0, g.1) }
+        put_call(p, true, look, mut out)
+    }
+}
+
+/// Draws a run of thoughts, of reads and searches, or one call. `closed` is whether something came after it.
+/// `inside` makes its key another one than that of the row it stands under.
+priv fn put_kind(c: Chat, group: Vec<(u64, u64)>, sort: Work, closed: bool, inside: str, look: Look, mut out: Page) {
+    let m = c.messages[group[0].0]
+    let first = m.parts[group[0].1]
+    let key = "$inside${m.id}/${first.key}"
+    match sort {
+        .Thoughts => put_thoughts(c, group, closed, key, look, mut out),
+        .Found => {
+            if look.grouped {
+                let done = group.all({ g => !is_active(c.messages[g.0], c.messages[g.0].parts[g.1], true) })
+                let open = look.open.contains(key) != (look.detail == .High)
+                let at = out.len()
+                wrap(styled("→ ${if done { "Explored" } else { "Exploring" }}: ${looked(c, group)}", .Muted), Frame { width: look.width, indent: LEFT, hang: 2 }, mut out)
+                out.set_spin(at, !done)
+                out.toggle_from(at, key)
+                if !open { return }
+            }
+            for i in 0..group.len() {
+                let g = group[i]
+                let p = c.messages[g.0].parts[g.1]
+                if i > 0 { out.begin(g.0, g.1) }
+                put_call(p, look.waits.contains(p.key), look, mut out)
+            }
+        },
+        _ => for g in group { let p = c.messages[g.0].parts[g.1]; put_call(p, look.waits.contains(p.key), look, mut out) },
+    }
+}
+
+/// Such as "1 read, 2 searches".
+priv fn looked(c: Chat, group: Vec<(u64, u64)>) -> str {
+    let found: Vec<(str, u64)> = []
+    for g in group {
+        let word = match c.messages[g.0].parts[g.1].tool { "grep" | "glob" | "websearch" => "search", "webfetch" => "fetch", _ => "read" }
+        if found.find_index({ f => f.0 == word }) is .Some(i) { found[i].1 += 1 } else { found.push((word, 1)) }
+    }
+    std.text.join(["${f.1} ${f.0}${if f.1 == 1 { "" } else if f.0 == "read" { "s" } else { "es" }}" for f in found], ", ")
+}
+
+/// The title that some models begin a thought with, in bold on a line of its own.
+fn title_of_thought(text: str) -> str {
+    let t = text.trim_view()
+    if !t.starts_with("**") { return "" }
+    let end = t.find_from("**", 2) ?? return ""
+    let title = t[2..end].trim().clone()
+    if title.contains("\n") || title.contains("*") || !(end + 2 == t.len() || t[end + 2..t.len()].starts_with("\n\n") || t[end + 2..t.len()].starts_with("\r\n\r\n")) { "" } else { title }
+}
+
+/// Thoughts that follow each other: one row, and all of them below it once it is open. Without folding each has a
+/// heading of its own.
+priv fn put_thoughts(c: Chat, group: Vec<(u64, u64)>, closed: bool, key: str, look: Look, mut out: Page) {
+    if !look.folded {
+        for i in 0..group.len() {
+            if i > 0 { space(mut out); out.begin(group[i].0, group[i].1) }
+            put_shown_thought(c, group[i], closed || i + 1 < group.len(), look, mut out)
+        }
+        return
+    }
+    let (took, title): (u64, str) = (0, "")
+    for g in group { let p = c.messages[g.0].parts[g.1]; took += p.took; let t = title_of_thought(p.text); if !t.is_empty() { title = tidy(t) } }
+    let done = !is_thinking(c, group[group.len() - 1], closed)
+    let open = look.open.contains(key)
+    let at = out.len()
+    let words = if !done { "Thinking${if title.is_empty() { "" } else { ": $title" }}" } else {
+        "Thought${if open || title.is_empty() { "" } else { ": $title" }}${if group.len() > 1 { " · ${group.len()} steps" } else { "" }}${if took > 0 { " · ${duration(took)}" } else { "" }}"
+    }
+    wrap(styled("${if done && open { "-" } else { "+" }} $words", if done { .Warn } else { .Base }), Frame { width: look.width, indent: LEFT, hang: 2 }, mut out)
+    out.set_spin(at, !done)
+    out.toggle_from(at, key)
+    if !open { return }
+    for i in 0..group.len() {
+        if c.messages[group[i].0].parts[group[i].1].cut { continue }
+        out.blank(PLAIN)
+        if i > 0 { out.begin(group[i].0, group[i].1) }
+        put_thought_text(c, group[i], look, mut out)
+    }
+}
+
+/// Whether a thought still goes on.
+priv fn is_thinking(c: Chat, at: (u64, u64), closed: bool) -> bool { !closed && c.messages[at.0].parts[at.1].status == .Running && c.messages[at.0].completed == 0 }
+
+/// A thought that is not folded, below its heading.
+priv fn put_shown_thought(c: Chat, at: (u64, u64), closed: bool, look: Look, mut out: Page) {
+    let p = c.messages[at.0].parts[at.1]
+    let (thinks, row, f) = (is_thinking(c, at, closed), out.len(), Frame { dim: false, ..thought_frame(look.width) })
+    wrap(if thinks { styled("+ Thinking", .Base) } else { styled("Thought${if p.took > 0 { ": ${duration(p.took)}" } else { "" }}", .Warn) }, f, mut out)
+    out.set_spin(row, thinks)
+    if p.cut { return }
+    out.blank(PLAIN)
+    put_thought_text(c, at, look, mut out)
+}
+
+/// What a thought says, unless it is still being written: that is laid out as it grows.
+priv fn put_thought_text(c: Chat, at: (u64, u64), look: Look, mut out: Page) {
+    if look.held(c) == .Some(at) { out.held = true; return }
+    put_said(c.messages[at.0].parts[at.1].text, thought_frame(look.width), look.source, mut out)
+}
