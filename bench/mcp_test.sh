@@ -12,16 +12,18 @@ trap 'kill $FAKE $PROVIDER; wait $FAKE $PROVIDER 2>/dev/null; T kill-server 2>/d
 PROVIDER=
 for _ in $(seq 600); do [ -s "$W/mcp-address" ] && break; sleep .05; done
 M=$(cat "$W/mcp-address")
-python3 -I - "$M" > "$W/script.json" <<'PY'
+python3 -I - "$M" "$W/slow/log" > "$W/script.json" <<'PY'
 import json, sys
-m = sys.argv[1]
+m, slow_log = sys.argv[1:]
+# Until the slow server was asked for its tools, and a moment for ocb to take them in. How long Python needs to start differs a lot.
+there = f"for i in $(seq 120); do grep -q tools/list '{slow_log}' && break; sleep .1; done; sleep 1"
 def call(name, **args): return {"calls": [{"id": "call_" + name, "name": name, "args": json.dumps(args)}]}
 end = {"text": "Done."}
 web = ("mcp", "json", "old", "sse", "later", "busy", "key")
 json.dump({
     "here": [call("here_" + t) for t in ("env", "mixed", "die", "env", "plain", "refuse", "fail", "where", "do_it_now_please", "ask", "grow")] + [end],
-    "slow": [call("shell", command="sleep 1.5"), call("slow_echo", text="one"), end, call("slow_echo", text="two"), end],
-    "bad": [end], "hang": [call("here_hang"), call("here_freeze"), call("here_echo", text="x" * 300_000), end], "big": [call("here_big", kb=9000), end],
+    "slow": [call("shell", command=there), call("slow_echo", text="one"), end, call("slow_echo", text="two"), end],
+    "bad": [call("shell", command="sleep 9"), end], "hang": [call("here_hang"), call("here_freeze"), call("here_echo", text="x" * 300_000), end], "big": [call("here_big", kb=9000), end],
     "web": [call(s + "_echo", text="hi " + s) for s in web] + [call(s + "_where") for s in ("mcp", "sse")] + [call("mcp_grow"), call("sse_grow"), end],
     "forget": [call("mcp_echo", text="before"), call("shell", command=f"curl -s -X POST {m}/do/forget"), call("mcp_echo", text="after"), end],
     "screen": [call("here_ask"), {"text": "Asked."}, call("mcp_link"), {"text": "Linked."}, call("here_agree"), {"text": "Agreed."},
@@ -75,13 +77,13 @@ alone() { for _ in $(seq 80); do [ -z "$(ours)" ] && return 0; sleep .05; done; 
 # --- Without a screen, side by side ---
 mkdir "$W/p/web" "$W/p/forget"
 settings here "here --noise"; (go here go) &
-settings slow "slow --wait startup=9000" ; python3 -I - "$H/.config/opencode/opencode.json" <<'PY'
+settings slow "slow --wait startup=30000" ; python3 -I - "$H/.config/opencode/opencode.json" <<'PY'
 import json, sys
 s = json.load(open(sys.argv[1])); s["mcp"]["slow"]["command"].insert(-1, "2.6"); c = s["mcp"]["slow"]["command"]; c.remove("--wait"); c.insert(c.index("2.6"), "--wait")
 json.dump(s, open(sys.argv[1], "w"))
 PY
 (clean "$BIN" run --auto --model test/slow go > "$H/out" 2> "$H/err"; go slow again) &
-settings bad "here --deaf --noise startup=1500" "away" "none" "login"; (go bad go) &
+settings bad "here --deaf --noise startup=8000" "away" "none" "login"; (go bad go) &
 settings hang "here execution=400"; (go hang go) &
 settings big "here"; (go big go) &
 settings web mcp json old sse later busy key; (cd "$W/p/web" && go web go) &
@@ -117,7 +119,7 @@ says "its tools come while the turn goes on" offered slow slow_echo 2
 says "the next time they are there at once" offered slow slow_echo 3
 says "and a call waits for it" got slow "You said: two"
 H=$W/bad
-says "one that never answers is given up" told "MCP server here failed: It did not answer within 1500 ms. It printed: Welcome to the server!"
+says "one that never answers is given up" told "MCP server here failed: It did not answer within 8 seconds. It printed: Welcome to the server!"
 says "an address that is wrong is told" told "MCP server none failed: It answered with status 404: Not here"
 says "so is one that leads elsewhere" told "MCP server away failed: It has moved to https://elsewhere.example/mcp"
 says "and one that wants a sign-in" told "MCP server login needs a sign-in"

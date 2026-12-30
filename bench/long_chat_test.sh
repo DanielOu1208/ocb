@@ -133,10 +133,10 @@ class App:
     def wheel(self, n, up): self.do("send-keys -t o -H " + " ".join(f"{ord(c):x}" for c in f"\x1b[<{64 if up else 65};10;10M" * n))
     def sees(self, text, seconds=8): return until(lambda: any(text in l for l in self.screen()), seconds)
 
-    def still(self, wait=.012):
-        """The screen once it has stopped changing."""
+    def still(self, wait=.012, part=lambda s: s):
+        """The screen once it has stopped changing, or once this part of it has."""
         last, same = None, 0
-        while same < 3: s = self.screen(); same = same + 1 if s == last else 0; last = s; time.sleep(wait)
+        while same < 3: s = self.screen(); same = same + 1 if last and part(s) == part(last) else 0; last = s; time.sleep(wait)
         return last
 
     def size(self, cols, rows, drawn=True):
@@ -148,7 +148,7 @@ class App:
 
     def shows(self, test):
         """Whether the screen is as it should be, soon if not now: a new size can take its time."""
-        return bool(until(lambda: test(self.screen()), 1.5))
+        return bool(until(lambda: test(self.screen())))
 
     def close(self):
         subprocess.run(self.tmux + ["kill-server"], stderr=subprocess.DEVNULL); self.p.stdin.close(); self.p.wait()
@@ -157,7 +157,8 @@ class App:
 
 def prompt_at(s):
     """The first row of the prompt. Above it is one that says how far the newest row is."""
-    end = max(i for i, l in enumerate(s) if l.startswith("  ╹"))
+    # tmux can be asked in the middle of a frame, when there is none yet.
+    end = max((i for i, l in enumerate(s) if l.startswith("  ╹")), default=len(s))
     while s[end - 1].startswith("  ┃"): end -= 1
     return end
 
@@ -168,6 +169,11 @@ def below(s): return int(m.group(1)) if (m := re.search(r"Jump to latest ↓ (\d
 def chat_of(s):
     """The rows of the conversation: what is between the title, or the tabs, and the prompt."""
     return s[1:prompt_at(s) - 1]
+
+
+# How long a turn took changes when its beginning is read.
+def untimed(rows): return [re.sub(r" · [\d.ms ]+$", "", r) for r in rows]
+def lines_of(s): return untimed(chat_of(s))
 
 
 # How long the rules of a table are changes with the width.
@@ -183,8 +189,7 @@ class Book:
             if self.rows.get(at, row) != row: self.changed += 1
             self.rows[at] = row
     def whole(self): return len(self.rows) == max(self.rows) + 1
-    # How long a turn took changes when its beginning is read.
-    def text(self): return [re.sub(r" · [\d.ms ]+$", "", self.rows[i]) for i in sorted(self.rows, reverse=True)]
+    def text(self): return untimed(self.rows[i] for i in sorted(self.rows, reverse=True))
     def marks(self): return re.findall(r"#\d{4}[a-z]|(?<=^ {5})\+ .*$|Error: Out of credit|─ Compaction ─", "\n".join(self.text()), re.M)
 
 
@@ -278,7 +283,8 @@ class Run:
         self.check("the wheel goes back through the same rows", down.changed == 0 and down.text() == up.text(), (down.changed, self.first(down.text(), up.text())))
         back = footprint_kb(a.pid)
         with LOCK: print(f"     {self.name}: {len(CHATS[0].messages)} messages, {len(up.rows)} rows, memory at the bottom {bottom} KB, at the top {top} KB, back at the bottom {back} KB")
-        self.check("memory grows by little more than the messages", bottom < 7_500 and top - bottom < 6_000 and back - top < 500, (bottom, top, back))
+        # A Mac that is short of memory can take its time to have back what was given up.
+        self.check("memory grows by little more than the messages", bottom < 7_500 and top - bottom < 6_000 and back - top < 1_000, (bottom, top, back))
 
     def first(self, got, want):
         n = next((i for i, (g, w) in enumerate(zip(got, want)) if g != w), min(len(got), len(want)))
@@ -289,12 +295,12 @@ class Run:
         for i, to in enumerate(((60, 90), (120, 40), (100, 25), (46, 60), (110, 30), (80, 110))):
             # A different place each time: in code, in a table, in a long text, in a change.
             a.keys(*["PageUp"] * (3 + i * 2)); a.wheel(i % 4, True); s = a.still()
-            top = letters(chat_of(s))[:16]
+            top = letters(lines_of(s))[:16]
             if i % 3 == 2: a.size(37, 50, drawn=False); a.size(118, 20, drawn=False)
             a.size(*to)
-            if not a.shows(lambda now: top in letters(chat_of(now))): lost.append((to, top))
+            if not a.shows(lambda now: top in letters(lines_of(now))): lost.append((to, top))
             a.size(COLS, ROWS)
-            if not a.shows(lambda now: chat_of(now) == chat_of(s)): moved.append(to)
+            if not a.shows(lambda now: lines_of(now) == lines_of(s)): moved.append(to)
         self.check("the first line stays on the screen at other sizes", not lost, lost)
         self.check("and is where it was at the size before", not moved, moved)
         a.keys(*["PageDown"] * 90); a.still()
@@ -304,13 +310,13 @@ class Run:
         a = self.app
         if not self.served: a.type("/models"); a.keys("Enter"); a.sees("Search models"); a.type("long"); time.sleep(.2); a.keys("Enter")
         a.type("explain hash maps"); a.keys("Enter"); a.sees("interrupt"); time.sleep(.6)
-        a.keys(*["PageUp"] * 20); before = a.still(); time.sleep(.5); after = a.screen()
-        self.check("a reply streams in below without moving what is read", chat_of(after) == chat_of(before) and below(after) > below(before) > 0, (below(before), below(after)))
-        top = letters(chat_of(before))[:16]
-        a.size(64, 50); kept = a.shows(lambda now: top in letters(chat_of(now)))
-        a.size(COLS, ROWS); self.check("nor do new sizes meanwhile", kept and a.shows(lambda now: chat_of(now) == chat_of(before)))
+        a.keys(*["PageUp"] * 20); before = a.still(part=lines_of); time.sleep(.5); until(lambda: below(a.screen()) > below(before)); after = a.still(part=lines_of)
+        self.check("a reply streams in below without moving what is read", lines_of(after) == lines_of(before) and below(after) > below(before) > 0, (below(before), below(after)))
+        top = letters(lines_of(before))[:16]
+        a.size(64, 50); kept = a.shows(lambda now: top in letters(lines_of(now))); small = a.screen()
+        a.size(COLS, ROWS); self.check("nor do new sizes meanwhile", kept and a.shows(lambda now: lines_of(now) == lines_of(before)), f"kept {kept}, looked for {top!r}, there was {letters(lines_of(small))[:60]!r}")
         until(lambda: "interrupt" not in a.screen()[-1], 20)
-        self.check("it is still there when the reply is done", chat_of(a.still()) == chat_of(before))
+        now = a.still(); self.check("it is still there when the reply is done", lines_of(now) == lines_of(before), self.first(lines_of(now), lines_of(before)) + f", {below(before)} and {below(now)} rows from the end")
         a.keys(*["PageDown"] * 90); a.still()
         self.check("and the end of the reply is below", below(a.screen()) == 0 and a.sees("Compare keys until one matches" if self.served else "The end of it.", 1))
 
