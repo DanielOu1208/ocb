@@ -18,7 +18,7 @@ PY
 begin() { W=$TOP/$1; mkdir -p "$W/home/.config/opencode" "$W/p"; echo '{"permission": {"bash": "ask"}}' > "$W/home/.config/opencode/opencode.json"; cd "$W/p" || exit 1; printf 'import x\nconst size: number = 8 // old\nexport {}\n' > a.ts
   python3 -I "$HERE/fake_provider.py" --key $KEY --script "$TOP/script.json" > "$W/address" & SERVER=$!
   trap 'kill $SERVER; wait $SERVER 2>/dev/null; T kill-server 2>/dev/null' EXIT; trap 'exit 1' INT TERM
-  for _ in $(seq 100); do [ -s "$W/address" ] && break; sleep .05; done; URL=$(cat "$W/address"); DATA=$W/home/.local/share/ocb
+  for _ in $(seq 600); do [ -s "$W/address" ] && break; sleep .05; done; URL=$(cat "$W/address"); DATA=$W/home/.local/share/ocb
   : > "$W/tmux.conf"; }
 # start [BACKGROUND TEXT]: the app on a terminal with these colours.
 start() { printf 'set -g escape-time 0\nset -g window-style "bg=#%s,fg=#%s"\nset -g pane-colours[1] "#b03030"\nset -g pane-colours[6] "#2aa198"\n' "${1:-101010}" "${2:-dddddd}" > "$W/tmux.conf"

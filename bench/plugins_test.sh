@@ -31,6 +31,9 @@ trap 'kill $SERVER $NPM 2>/dev/null; wait $SERVER $NPM 2>/dev/null; tmux -S "$W/
 python3 -I - "$W" > "$W/registry" <<'PY' & NPM=$!
 import base64, hashlib, io, json, sys, tarfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import socket
+# The server asks for the name of the computer when it starts, and some Macs take many seconds to say it.
+socket.getfqdn = lambda name="": name
 files = {
     "package.json": json.dumps({"name": "ocb-packed", "version": "1.2.3", "exports": {".": "./main.js"}, "scripts": {"postinstall": f"touch {sys.argv[1]}/installed-script", "preinstall": f"touch {sys.argv[1]}/installed-script"}}),
     "main.js": 'import { Plugin } from "@opencode/plugin"\nexport default Plugin.define({ id: "packed", setup: (ctx) => ctx.tool.transform((t) => t.add({ name: "packed", description: "Packed", execute: async () => ({ content: "from a package" }) })).then(() => {}) })\n',
@@ -54,7 +57,7 @@ server = HTTPServer(("127.0.0.1", 0), H)
 print(f"http://127.0.0.1:{server.server_port}/", flush=True)
 server.serve_forever()
 PY
-for _ in $(seq 100); do [ -s "$W/address" ] && [ -s "$W/registry" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/address" ] && [ -s "$W/registry" ] && break; sleep .05; done
 URL=$(cat "$W/address"); cd "$W/p" || exit 1; echo "some text" > a.txt
 
 check() { local name=$1; shift; if "$@"; then PASSED=$((PASSED+1)); echo "ok   $RT: $name"; else FAILED=$((FAILED+1)); echo "FAIL $RT: $name"; { screen 2>/dev/null | grep -v '^ *$'; cat "$W/err" "$W/out" 2>/dev/null; } | cut -c1-300 | sed 's/^/     /'; fi; }

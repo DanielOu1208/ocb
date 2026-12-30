@@ -21,7 +21,7 @@ jobs:
   check:
     # macOS 15 on Apple Silicon, the oldest one that Blood supports.
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,7 +62,8 @@ jobs:
           failed=""
           for part in screen engine long_chat settings theme_tab attach agents mcp plugins logins together; do
             echo "::group::$part"
-            "bench/${part}_test.sh" ./ocb || failed="$failed $part"
+            # Ten minutes at most for each, so that one that hangs does not hide what the others say.
+            perl -e 'alarm 600; exec @ARGV' "bench/${part}_test.sh" ./ocb || failed="$failed $part"
             echo "::endgroup::"
           done
           if [ -n "$failed" ]; then echo "::error::These failed:$failed"; exit 1; fi

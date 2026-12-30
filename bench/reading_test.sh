@@ -10,7 +10,7 @@ for f in clip url; do printf '#!/bin/bash\ncat > "%s/%s.new"; mv "%s/%s.new" "%s
 python3 -I "$HERE/fake_reading.py" "$W/state" > "$W/server.txt" 2>&1 & SERVER=$!
 . "$HERE/screen.sh"
 trap 'kill $SERVER; wait $SERVER 2>/dev/null; T kill-server 2>/dev/null; rm -rf "$W"' EXIT
-for _ in $(seq 100); do [ -s "$W/state/opencode/service.json" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/state/opencode/service.json" ] && break; sleep .05; done
 mkdir -p "$W/home/.config/opencode"
 start() { T -f /dev/null new-session -d -s o -x "$1" -y "$2" -c "$W/p" "exec env -i TERM=xterm-256color COLORTERM=truecolor FORCE_HYPERLINK=1 HOME='$W/home' PATH=/usr/bin:/bin XDG_STATE_HOME='$W/state' OCB_TEST_PROVIDER_URL=http://127.0.0.1:9 OCB_TEST_CLIPBOARD='$W/clip.sh' OCB_TEST_BROWSER='$W/url.sh' '$BIN' --opencode -s ses_read 2>'$W/err'"; T set -g window-size manual; APP=$(T list-panes -t o -F '#{pane_pid}'); }
 hexed() { printf "$1" | xxd -p | fold -w2 | tr '\n' ' '; }

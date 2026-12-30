@@ -16,7 +16,7 @@ json.dump({"long": [{"text": reply}] * 20, "title": [{"text": "Hash maps"}] * 20
 PY
 python3 -I "$HERE/fake_provider.py" --script "$W/script.json" --delay 0.004 > "$W/address" & SRV=$!
 trap 'kill $SRV; wait $SRV 2>/dev/null; T kill-server 2>/dev/null; rm -rf "$W"' EXIT
-for _ in $(seq 100); do [ -s "$W/address" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/address" ] && break; sleep .05; done
 T() { tmux -S "$W/tmux" "$@"; }
 # CPU time so far in ms: of the app, and of all it started that has ended.
 cpu() { python3 -I - "$1" <<'PY'

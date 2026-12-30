@@ -38,7 +38,7 @@ printf '#!/bin/sh\ncp "%s/clip.png" "$1"\n' "$W" > "$W/clip"; chmod 755 "$W/clip
 python3 -I "$HERE/fake_provider.py" --script "$W/script.json" > "$W/address" & SERVER=$!
 . "$HERE/screen.sh"
 trap 'kill $SERVER; wait $SERVER 2>/dev/null; T kill-server 2>/dev/null; rm -rf "$W"' EXIT
-for _ in $(seq 100); do [ -s "$W/address" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/address" ] && break; sleep .05; done
 URL=$(cat "$W/address"); DATA=$W/home/.local/share/ocb
 start() { cd "$1" || exit 1; T -f /dev/null new-session -d -s o -x 110 -y 36 -c "$1" "env -i TERM=xterm-256color COLORTERM=truecolor HOME='$W/home' PATH=/usr/bin:/bin OCB_TEST_CLIPBOARD='$W/clip' OCB_TEST_PROVIDER_URL='$URL/v1' OCB_TEST_PROVIDER_KEY=made-up-key-0123456789 '$BIN' 2>'$W/err'; echo EXIT \$?; sleep 60"; sees "Ask anything"; }
 model() { keys -l /models; keys Enter; sees "Search models"; keys -l "$1"; sleep .3; keys Enter; sees "Build · $1"; }

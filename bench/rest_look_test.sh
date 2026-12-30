@@ -22,7 +22,7 @@ python3 -I "$HERE/fake_provider.py" --script "$W/script.json" > "$W/address" & S
 mkfifo "$W/say"; python3 -I "$HERE/fake_editor.py" "$H" "$W/p" "$W/heard" < "$W/say" > "$W/port" & EDITOR_IS=$!
 exec 7> "$W/say"
 trap 'T kill-server 2>/dev/null; exec 7>&-; kill $SERVER $EDITOR_IS 2>/dev/null; wait 2>/dev/null; rm -rf "$W"' EXIT
-for _ in $(seq 100); do [ -s "$W/address" ] && [ -s "$W/port" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/address" ] && [ -s "$W/port" ] && break; sleep .05; done
 URL=$(cat "$W/address")
 echo '{"model": "test/work", "providers": {"test": {"name": "Test", "package": "aisdk:@ai-sdk/openai-compatible", "settings": {"baseURL": "'"$URL"'/v1", "apiKey": "none"}, "models": {"work": {"name": "Work Model", "capabilities": {"tools": true, "input": ["text"], "output": ["text"]}, "limit": {"context": 200000, "output": 16000}}}}}}' > "$H/.config/opencode/opencode.json"
 start() { T -f /dev/null new-session -d -s o -x "${COLS:-110}" -y "${ROWS:-30}" -c "$W/p" "env -i ${MORE:-} TERM=xterm-256color COLORTERM=truecolor SHELL=/bin/zsh HOME='$H' PATH=/usr/bin:/bin OCB_TEST_PROVIDER_URL='$URL/v1' OCB_TEST_PROVIDER_KEY=none '$BIN' $* 2>'$W/err'; echo EXIT \$?; sleep 60"; sees "Work Model"; }

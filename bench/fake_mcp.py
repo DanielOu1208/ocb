@@ -20,6 +20,9 @@ tokens, /do/revoke the refresh tokens, too, and /do/strict changes what the sign
 """
 import argparse, base64, hashlib, json, os, subprocess, sys, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socket
+# The server asks for the name of the computer when it starts, and some Macs take many seconds to say it.
+socket.getfqdn = lambda name="": name
 
 ap = argparse.ArgumentParser()
 ap.add_argument("how", choices=["stdio", "http"])

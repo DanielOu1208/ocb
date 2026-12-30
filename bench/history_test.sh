@@ -30,7 +30,7 @@ finish() {
   rm -rf "$W"
 }
 trap finish EXIT
-for _ in $(seq 200); do [ -s "$W/address" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/address" ] && break; sleep .05; done
 URL=$(cat "$W/address")
 cat > "$H/.config/opencode/opencode.json" <<JSON
 {"model": "near/work", "permission": {"bash": "allow", "edit": "allow"}, "provider": {"near": {"npm": "@ai-sdk/openai-compatible", "options": {"baseURL": "$URL/v1", "apiKey": "made-up-key"}, "models": {"work": {"name": "Work"}}}}}

@@ -8,7 +8,7 @@ BIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); HERE=$(cd "$(dirname "$0")"
 W=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/ocb-turn.XXXXXX")" && pwd -P); mkdir -p "$W/home/.config/opencode" "$W/p"; cd "$W/p" || exit 1
 printf 'hello\nworld\n' > a.txt; KEY=made-up-key-0123456789; FAILED=0; PASSED=0; : > "$W/err"
 python3 -I "$HERE/fake_web.py" > "$W/web" & WEB=$!
-for _ in $(seq 100); do [ -s "$W/web" ] && break; sleep .05; done; PAGES=$(cat "$W/web")
+for _ in $(seq 600); do [ -s "$W/web" ] && break; sleep .05; done; PAGES=$(cat "$W/web")
 python3 -I - $$ "$PAGES" > "$W/script.json" <<'PY'
 import json, sys
 run, web = sys.argv[1:]
@@ -38,7 +38,7 @@ PY
 python3 -I "$HERE/fake_provider.py" --key $KEY --script "$W/script.json" > "$W/address" & SERVER=$!
 . "$HERE/screen.sh"
 trap 'kill $SERVER $WEB; wait $SERVER $WEB 2>/dev/null; T kill-server 2>/dev/null; left=$(pgrep -f "^sleep 7[1-6]\.$$\$") && kill $left; rm -rf "$W"' EXIT
-for _ in $(seq 100); do [ -s "$W/address" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/address" ] && break; sleep .05; done
 URL=$(cat "$W/address")
 echo "{\"permission\":{\"*\":\"allow\",\"webfetch\":{\"*\":\"allow\",\"$PAGES/forbidden/*\":\"deny\"}},\"provider\":{\"test\":{\"models\":{\"tight\":{\"limit\":{\"context\":100000,\"output\":8000}}}}}}" > "$W/home/.config/opencode/opencode.json"
 mkdir -p "$W/home/.local/share/ocb"; echo '{"recent":[{"providerID":"test","modelID":"work"}]}' > "$W/home/.local/share/ocb/model.json"

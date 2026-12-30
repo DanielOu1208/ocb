@@ -23,6 +23,9 @@ many events), raw_json (a body that is not a stream), bytewise (one byte per wri
 """
 import argparse, json, re, select, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socket
+# The server asks for the name of the computer when it starts, and some Macs take many seconds to say it.
+socket.getfqdn = lambda name="": name
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--port", type=int, default=0)

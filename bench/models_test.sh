@@ -45,7 +45,7 @@ json.dump({
     "tiny": [{"text": "unused"}] * 40, "title": [{"text": "A small title"}] * 200}, open(f"{w}/script.json", "w"))
 PY
 python3 -I "$HERE/fake_provider.py" --script "$W/script.json" --catalogue "$W/catalogue.json" > "$W/address" 2> "$W/server.err" & SERVER=$!
-for _ in $(seq 200); do [ -s "$W/address" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/address" ] && break; sleep .05; done
 URL=$(cat "$W/address"); cd "$W/p" || exit 1
 ENV=(TERM=xterm-256color COLORTERM=truecolor SHELL=/bin/zsh PATH=/usr/bin:/bin OCB_TEST_PROVIDER_URL="$URL/v1" OCB_TEST_PROVIDER_KEY=none)
 ocb() { env -i "${ENV[@]}" HOME="${H:-$W/home}" "$BIN" run --title "$(printf %s "${@: -1}" | cut -c1-50)" "$@"; }

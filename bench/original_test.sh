@@ -36,7 +36,7 @@ finish() {
   kill $PROVIDER; wait $PROVIDER 2>/dev/null; rm -rf "$W"
 }
 trap finish EXIT
-for _ in $(seq 100); do [ -s "$W/address" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/address" ] && break; sleep .05; done
 URL=$(cat "$W/address")
 clean /usr/bin/true; mkdir -p "$H/.opencode/bin"; cp -c "$ORIGINAL" "$COPY"; VERSION=$(clean "$COPY" --version)
 start() { T -f /dev/null new-session -d -s o -x 110 -y 36 -c "$W/p" "'$HERE/clean.sh' '$H' '$URL' '$BIN' --opencode $* 2>'$W/err'; echo EXIT \$?; sleep 60"; }

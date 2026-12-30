@@ -16,7 +16,7 @@ json.dump({
 PY
 python3 -I "$HERE/fake_provider.py" --key $KEY --script "$W/script.json" > "$W/address" & SERVER=$!
 trap 'kill $SERVER; wait $SERVER 2>/dev/null; tmux -L $S kill-server 2>/dev/null; rm -rf "$W"' EXIT
-for _ in $(seq 100); do [ -s "$W/address" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/address" ] && break; sleep .05; done
 URL=$(cat "$W/address"); cd "$W/p" || exit 1
 T() { tmux -L "$S" "$@"; }
 start() { T -f /dev/null new-session -d -s o -x 110 -y 40 -c "$PWD" "env -i TERM=xterm-256color COLORTERM=truecolor SHELL=/bin/zsh HOME='$W/home' PATH=/usr/bin:/bin OCB_TEST_PROVIDER_URL='$URL/v1' OCB_TEST_PROVIDER_KEY=$KEY '$BIN' $* 2>'$W/err'; echo EXIT \$?; sleep 60"; }

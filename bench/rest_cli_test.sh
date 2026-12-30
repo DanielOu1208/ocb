@@ -18,7 +18,7 @@ json.dump({
 PY
 python3 -I "$HERE/fake_provider.py" --key $KEY --script "$W/script.json" > "$W/address" & PIDS="$PIDS $!"
 echo 1.0.0 > "$W/npm/latest"; python3 -I "$HERE/fake_registry.py" "$W/npm" > "$W/registry" & PIDS="$PIDS $!"
-for _ in $(seq 100); do [ -s "$W/address" ] && [ -s "$W/registry" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/address" ] && [ -s "$W/registry" ] && break; sleep .05; done
 URL=$(cat "$W/address"); cd "$W/p" || exit 1; echo hello > a.txt
 MORE=; EXTRA=()
 clean() { env -i HOME="$H" SHELL=/bin/zsh PATH="/usr/bin:/bin$MORE" TMPDIR="$W" GIT_CONFIG_GLOBAL=/dev/null OCB_TEST_PROVIDER_URL="$URL/v1" OCB_TEST_PROVIDER_KEY=$KEY ${EXTRA[@]+"${EXTRA[@]}"} "$@"; }
@@ -138,6 +138,9 @@ EXTRA=(OPENCODE_PASSWORD=made-up-wrong); ocb --server "$FAR"; check "and with an
 python3 -I - "$W" <<'PY' & PIDS="$PIDS $!"
 import sys, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import socket
+# The server asks for the name of the computer when it starts, and some Macs take many seconds to say it.
+socket.getfqdn = lambda name="": name
 W = sys.argv[1]
 class Else(BaseHTTPRequestHandler):
     def log_message(self, *a): pass

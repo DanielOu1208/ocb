@@ -14,7 +14,7 @@ json.dump({"work": work * 2, "plan-big": work + [{"text": "Again."}] * 9, "title
 PY
 python3 -I "$HERE/fake_account.py" --script "$W/script.json" > "$W/address" 2> "$W/server.err" & SERVER=$!
 trap 'kill $SERVER; wait $SERVER 2>/dev/null; T kill-server 2>/dev/null; rm -rf "$W"' EXIT
-for _ in $(seq 200); do [ -s "$W/address" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/address" ] && break; sleep .05; done
 URL=$(cat "$W/address"); cd "$W/p" || exit 1; echo hello > a.txt; : > "$W/err"; : > "$W/out"
 # The browser has to go on by itself: the app waits for it to open, and then for it to come back.
 printf '#!/bin/bash\nread -r url\n/usr/bin/curl -sL "$url" > "%s/page" 2>/dev/null &\n' "$W" > "$W/browser"; chmod +x "$W/browser"

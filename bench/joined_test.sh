@@ -33,7 +33,7 @@ json.dump({
 PY
 python3 -I "$HERE/fake_provider.py" --script "$W/script.json" > "$W/address" 2> "$W/server.err" & SERVER=$!
 trap 'T kill-server 2>/dev/null; kill $SERVER; wait $SERVER 2>/dev/null; left=$(pgrep -f "^sleep 7[1-3]\.$$\$") && kill $left; rm -rf "$W"' EXIT
-for _ in $(seq 200); do [ -s "$W/address" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/address" ] && break; sleep .05; done
 URL=$(cat "$W/address")
 cat > "$OWN/opencode.json" <<JSON
 {"model": "near/back", "small_model": "near/title", "permission": {"rm *": "deny", "bash": {"*": "allow", "rm *": "deny"}}, "agent": {"general": {"model": "near/kid"}},

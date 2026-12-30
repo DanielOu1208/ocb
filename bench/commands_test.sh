@@ -19,6 +19,9 @@ g() { env -i HOME="$W/home" PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 git -c user
 mkdir -p "$W/git/team"; g init -q -b main "$W/git/team/docs.git"; echo first > "$W/git/team/docs.git/guide.txt"; g -C "$W/git/team/docs.git" add -A; g -C "$W/git/team/docs.git" commit -qm one
 python3 -I - "$W/git" > "$W/pages" <<'PY' &
 import http.server, os, subprocess, sys, time
+import socket
+# The server asks for the name of the computer when it starts, and some Macs take many seconds to say it.
+socket.getfqdn = lambda name="": name
 class H(http.server.BaseHTTPRequestHandler):
     def git(self, body=b""):
         path, _, query = self.path.partition("?")
@@ -48,7 +51,7 @@ PY
 PAGES=$!
 . "$HERE/screen.sh"
 trap 'T kill-server 2>/dev/null; kill $SERVER $PAGES; wait $SERVER $PAGES 2>/dev/null; rm -rf "$W"' EXIT
-for _ in $(seq 100); do [ -s "$W/address" ] && [ -s "$W/pages" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/address" ] && [ -s "$W/pages" ] && break; sleep .05; done
 URL=$(cat "$W/address"); PAGE=$(cat "$W/pages")
 cat > "$C/opencode.json" <<JSON
 {"model": "test/work", "agent": {"kid": {"mode": "subagent", "model": "test/kid"}}, "permissions": [{"action": "skill", "resource": "hidden", "effect": "deny"}],

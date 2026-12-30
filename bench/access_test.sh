@@ -65,7 +65,7 @@ json.dump({
 PY
 python3 -I "$HERE/fake_provider.py" --key $KEY --script "$W/script.json" > "$W/address" & SERVER=$!
 trap 'kill $SERVER; wait $SERVER 2>/dev/null; T kill-server 2>/dev/null; rm -rf "$W"' EXIT
-for _ in $(seq 100); do [ -s "$W/address" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/address" ] && break; sleep .05; done
 URL=$(cat "$W/address"); cd "$W/p" || exit 1
 fresh() { cd "$W/p"; rm -rf "$W/p/"* "$W/p/".env* "$W/outside"; mkdir -p sub build secret "$W/outside"; echo hello > a.txt; echo A=1 | tee .env .env.local sub/.env "$W/outside/.env" > /dev/null; echo A= > .env.example; echo x > .envrc; echo x > "$W/outside/x.txt"; echo k > secret/k; ln -s secret/k link; }
 clean() { env -i HOME="$W/home" SHELL=/bin/zsh PATH=/usr/bin:/bin GIT_CONFIG_GLOBAL=/dev/null OCB_TEST_PROVIDER_URL="$URL/v1" OCB_TEST_PROVIDER_KEY=$KEY "$@"; }
@@ -201,7 +201,7 @@ ocb auth list; check "what connects a provider is told" said "OCB_TEST_PROVIDER_
 printf '#!/bin/bash\nread -r url\n/usr/bin/curl -sL "$url" > "%s/page" 2>/dev/null &\n' "$W" > "$W/browser"; chmod +x "$W/browser"
 python3 -I "$HERE/fake_mcp.py" http > "$W/mcp" & MCP=$!; python3 -I "$HERE/fake_account.py" --script "$W/script.json" > "$W/account" 2> /dev/null & ACCOUNT=$!
 trap 'kill $SERVER $MCP $ACCOUNT; wait $SERVER $MCP $ACCOUNT 2>/dev/null; T kill-server 2>/dev/null; rm -rf "$W"' EXIT
-for _ in $(seq 100); do [ -s "$W/mcp" -a -s "$W/account" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/mcp" -a -s "$W/account" ] && break; sleep .05; done
 export OCB_TEST_BROWSER=$W/browser
 clean() { env -i HOME="$W/home" SHELL=/bin/zsh PATH=/usr/bin:/bin GIT_CONFIG_GLOBAL=/dev/null OCB_TEST_PROVIDER_URL="${AT:-$URL}/v1" OCB_TEST_PROVIDER_KEY=$KEY OCB_TEST_BROWSER="$W/browser" ${AT:+OCB_TEST_LOGIN_URL=$AT} "$@"; }
 rm -f opencode.json; ocb mcp add login --url "$(cat "$W/mcp")/login"; ocb mcp list; check "a server that wants a sign-in says so" said "⚠ login  needs authentication"

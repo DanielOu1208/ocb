@@ -9,6 +9,9 @@ Pages are those with which OpenCode's own webfetch was recorded. A search servic
 """
 import json, struct, sys, threading, time, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socket
+# The server asks for the name of the computer when it starts, and some Macs take many seconds to say it.
+socket.getfqdn = lambda name="": name
 from urllib.parse import parse_qs, urlsplit
 
 ARTICLE = """<!doctype html><html><head><title>The page title</title><style>body{color:red}</style><script>var hidden = 1;</script></head>

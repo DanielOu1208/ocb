@@ -20,7 +20,7 @@ PY
 python3 -I "$HERE/fake_provider.py" --script "$W/script.json" > "$W/address" & SERVER=$!
 . "$HERE/screen.sh"
 trap 'T kill-server 2>/dev/null; kill $SERVER; wait $SERVER 2>/dev/null; rm -rf "$W"' EXIT
-for _ in $(seq 100); do [ -s "$W/address" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/address" ] && break; sleep .05; done
 URL=$(cat "$W/address")
 echo '{"model": "test/work", "providers": {"test": {"name": "Test", "package": "aisdk:@ai-sdk/openai-compatible", "settings": {"baseURL": "'"$URL"'/v1", "apiKey": "none"}, "models": {"work": {"name": "Work Model", "capabilities": {"tools": true, "input": ["text"], "output": ["text"]}, "limit": {"context": 200000, "output": 16000}}}}}, "permissions": [{"action": "shell", "resource": "*", "effect": "allow"}]}' > "$H/.config/opencode/opencode.json"
 # The program writes its second argument into the file it is given, or ends with the number in it.

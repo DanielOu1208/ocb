@@ -9,7 +9,7 @@ W=$(mktemp -d "${TMPDIR:-/tmp}/ocb-bench.XXXXXX"); cd "$W" || exit 1
 export HOME=$(pwd -P) OPENCODE_BIN=/usr/bin/true
 python3 -I "$HERE/fake_server.py" "$W/state" --rate 100 & SRV=$!
 trap 'kill $SRV; wait $SRV 2>/dev/null; T kill-server 2>/dev/null; rm -rf "$W"' EXIT
-for _ in $(seq 100); do [ -s "$W/state/opencode/service.json" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/state/opencode/service.json" ] && break; sleep .05; done
 T() { tmux -S "$W/tmux" "$@"; }
 cpu() { ps -o cputime= -p "$1" | awk -F: '{printf "%d", ($1*60+$2)*1000}'; }
 kb() { footprint -p "$1" 2>/dev/null | awk -v want="$2" '$0 ~ want {v=$2; u=$3; if (u=="MB") v*=1024; if (u=="GB") v*=1048576; printf "%d", v; exit}'; }

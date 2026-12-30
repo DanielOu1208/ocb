@@ -6,6 +6,9 @@ is loaded makes the file that TEST_MARK names. Every request is a line in FOLDER
 """
 import base64, gzip, hashlib, io, json, sys, tarfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import socket
+# The server asks for the name of the computer when it starts, and some Macs take many seconds to say it.
+socket.getfqdn = lambda name="": name
 
 HERE = sys.argv[1]
 MAIN = 'export default { id: "%s", async setup(ctx) { await ctx.tool.transform((t) => t.add({ name: "packed", description: "Packed", execute: async () => ({ content: "%s" }) })) } }\n'

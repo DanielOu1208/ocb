@@ -9,6 +9,9 @@ STATE_DIR/go exists.
 """
 import argparse, base64, json, os, queue, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socket
+# The server asks for the name of the computer when it starts, and some Macs take many seconds to say it.
+socket.getfqdn = lambda name="": name
 from urllib.parse import urlparse, parse_qs
 
 ap = argparse.ArgumentParser(); ap.add_argument("state"); ap.add_argument("--turns", type=int, default=700)

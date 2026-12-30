@@ -20,7 +20,7 @@ json.dump({
 PY
 python3 -I "$HERE/fake_account.py" --script "$W/script.json" > "$W/address" 2> "$W/server.err" & SERVER=$!
 trap 'kill $SERVER; wait $SERVER 2>/dev/null; T kill-server 2>/dev/null; rm -rf "$W"' EXIT
-for _ in $(seq 200); do [ -s "$W/address" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/address" ] && break; sleep .05; done
 URL=$(cat "$W/address"); cd "$W/p" || exit 1
 printf '#!/bin/bash\nread -r url\n/usr/bin/curl -sL "$url" > /dev/null 2>&1 &\n' > "$W/browser"; chmod +x "$W/browser"
 for r in bun node; do at=$(command -v $r || ls "$HOME/.bun/bin/$r" 2>/dev/null) && ln -s "$at" "$W/bin/$r" && break; done

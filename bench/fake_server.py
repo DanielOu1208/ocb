@@ -10,6 +10,9 @@ STATE_DIR/earlier says "fail", a page of earlier messages is refused, and while 
 """
 import argparse, base64, json, os, queue, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socket
+# The server asks for the name of the computer when it starts, and some Macs take many seconds to say it.
+socket.getfqdn = lambda name="": name
 from urllib.parse import urlparse, parse_qs
 
 ap = argparse.ArgumentParser()

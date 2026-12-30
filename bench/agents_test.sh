@@ -38,7 +38,7 @@ python3 -I "$HERE/fake_provider.py" --key $KEY --script "$W/script.json" > "$W/a
 . "$HERE/screen.sh"
 leftover() { pgrep -f "sleep 71\.$$([^0-9]|\$)"; }
 trap 'kill $SERVER; wait $SERVER 2>/dev/null; T kill-server 2>/dev/null; for p in $(leftover); do kill $p; done; rm -rf "$W"' EXIT
-for _ in $(seq 100); do [ -s "$W/address" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/address" ] && break; sleep .05; done
 URL=$(cat "$W/address"); : > "$W/err"
 python3 -I -c 'import json, sys
 kids = {n: {"mode": "subagent", "model": "test/" + n, "description": "Does " + n} for n in "one other asker one2 broken slow screener picky".split()}
@@ -136,7 +136,7 @@ original() {
   local H=$W/other COPY=$W/other/.opencode/bin/opencode; export MODELS="boss kid"; mkdir "$W/q"; cd "$W/q" || return
   # The settings that clean.sh makes have no key.
   python3 -I "$HERE/fake_provider.py" --script "$W/script.json" > "$W/address2" & local OPEN=$!
-  for _ in $(seq 100); do [ -s "$W/address2" ] && break; sleep .05; done; URL=$(cat "$W/address2")
+  for _ in $(seq 600); do [ -s "$W/address2" ] && break; sleep .05; done; URL=$(cat "$W/address2")
   clean() { "$HERE/clean.sh" "$H" "$URL" "$@"; }
   known() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' "$H/.local/state/opencode/service.json" 2>/dev/null; }
   ours() { case "$(ps -o command= -p "${1:-0}")" in "$COPY "*) return 0;; esac; return 1; }

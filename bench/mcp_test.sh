@@ -10,7 +10,7 @@ python3 -I "$HERE/fake_mcp.py" http > "$W/mcp-address" & FAKE=$!
 . "$HERE/screen.sh"
 trap 'kill $FAKE $PROVIDER; wait $FAKE $PROVIDER 2>/dev/null; T kill-server 2>/dev/null; rm -rf "$W"' EXIT
 PROVIDER=
-for _ in $(seq 100); do [ -s "$W/mcp-address" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/mcp-address" ] && break; sleep .05; done
 M=$(cat "$W/mcp-address")
 python3 -I - "$M" > "$W/script.json" <<'PY'
 import json, sys
@@ -30,7 +30,7 @@ json.dump({
 }, sys.stdout)
 PY
 python3 -I "$HERE/fake_provider.py" --key $KEY --script "$W/script.json" > "$W/address" & PROVIDER=$!
-for _ in $(seq 100); do [ -s "$W/address" ] && break; sleep .05; done
+for _ in $(seq 600); do [ -s "$W/address" ] && break; sleep .05; done
 URL=$(cat "$W/address")
 cat > "$W/browser" <<'SH'
 #!/bin/bash

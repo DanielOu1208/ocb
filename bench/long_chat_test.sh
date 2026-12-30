@@ -242,7 +242,7 @@ class Run:
             json.dump({"long": [{"text": "\n\n".join(f"Paragraph {i}: {words(40, i)}." for i in range(60)) + "\n\nThe end of it."}] * 2, "title": [{"text": "T"}] * 9}, open(f"{w}/script.json", "w"))
             helper = ["fake_provider.py", "--script", f"{w}/script.json", "--delay", "0.0015"]
         self.helper = subprocess.Popen(["python3", "-I", f"{HERE}/{helper[0]}", *helper[1:]], stdout=open(f"{w}/address", "w"))
-        until(lambda: os.path.exists(address) and os.path.getsize(address))
+        until(lambda: os.path.exists(address) and os.path.getsize(address), 30)
         env = f"env -i OCB_TEST_ROWS=1 TERM=xterm-256color COLORTERM=truecolor HOME={w}/home PATH=/usr/bin:/bin "
         env += f"XDG_STATE_HOME={w}/state OPENCODE_BIN=/usr/bin/true" if served else f"OCB_TEST_PROVIDER_URL={open(address).read().strip()}/v1 OCB_TEST_PROVIDER_KEY=any"
         self.app = App(f"exec {env} '{BINARY}' {'--opencode' if served else ''} -s ses_long 2>'{w}/err'", f"{w}/p")
