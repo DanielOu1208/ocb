@@ -9,7 +9,7 @@ Not very, so be careful where you let it work.
 - **MCP servers and plugins are programs of other people.** They can do what you can do, too.
 - **A project can bring settings.** They count without a question, as in OpenCode: opening a folder can start programs, load plugins and send keys where its settings say. With `{"project_question": true}` in `~/.local/share/ocb/ocb.json` ocb asks you first, and again whenever that changes.
 - **Keys and tokens are kept unencrypted,** in files that only your user can read.
-- **Nobody has reviewed the program for security.** Requests go through the `curl` that comes with macOS. The signature of a ChatGPT sign-in is checked with Blood's own cryptography, which its makers call unaudited.
+- **Nobody has reviewed the program for security.** Provider requests go through `/usr/bin/curl` on macOS and Linux. The signature of a ChatGPT sign-in is checked with Blood's own cryptography, which its makers call unaudited.
 
 If you want to be asked first, put this into `~/.config/opencode/opencode.json`:
 

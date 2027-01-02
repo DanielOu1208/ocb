@@ -11,6 +11,6 @@ about: ocb does something it should not
 
 **Does OpenCode do it differently?** (if you know)
 
-**Version of ocb, macOS and your terminal:**
+**Version of ocb, operating system, CPU architecture and terminal:**
 
 <!-- Leave out keys, private paths and chats. -->
