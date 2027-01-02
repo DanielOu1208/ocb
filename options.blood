@@ -174,7 +174,10 @@ pub fn Options.read(v: std.json.Value) -> Options {
 priv const DO_NOTHING: [str; 3] = ["animations", "session.image_preview", "attention.sound"]
 
 /// Those of them that somebody has switched on.
-fn Options.without_use(o: Options) -> Vec<str> { ["${p} in cli.json" for p in DO_NOTHING if value_at(o.all, p).as_bool() == .Some(true)] }
+fn Options.without_use(o: Options) -> Vec<str> {
+    // On Windows attention.sound rings through the bell helper, so it does something there.
+    ["${p} in cli.json" for p in DO_NOTHING if value_at(o.all, p).as_bool() == .Some(true) && !(std.os.target() is .Windows && p == "attention.sound")]
+}
 
 /// What a setting says in the two files, by its path. Null when neither has it.
 pub fn App.option_at(a: App, path: str) -> std.json.Value { value_at(a.options.all, path) }

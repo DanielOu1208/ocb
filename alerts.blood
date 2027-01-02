@@ -31,10 +31,15 @@ fn App.window_title(a: App) -> str {
 
 /// Notes what somebody who looks elsewhere has to hear of. `d` is about any session.
 fn App.note_alert(mut a: App, kind: str, d: std.json.Value) {
-    if a.options.sound && !a.compose.silent && kind is "form.created" | "permission.asked" | "session.execution.succeeded" {
-        // Once, when there would have been the first one.
-        a.compose.silent = true
-        a.tell(.Info, "Sounds are not supported yet, so attention.sound does nothing")
+    if a.options.sound && kind is "form.created" | "permission.asked" | "session.execution.succeeded" {
+        if std.os.target() is .Windows {
+            // Windows has the bell helper; tend_terminal rings it.
+            a.compose.bells += 1
+        } else if !a.compose.silent {
+            // Once, when there would have been the first one.
+            a.compose.silent = true
+            a.tell(.Info, "Sounds are not supported yet, so attention.sound does nothing")
+        }
     }
     if !a.options.notifications || !a.compose.blurred { return }
     let form = if d.get_view("form") is .Some(f) { f.to_owned() } else { std.json.Value.Null }
@@ -56,9 +61,32 @@ fn App.note_alert(mut a: App, kind: str, d: std.json.Value) {
     if !alert.text.is_empty() { a.compose.alerts.push(alert) }
 }
 
+/// The program that rings on Windows: ocb-bell.exe beside this program.
+priv fn bell_program() -> str needs { std.sys.Process } {
+    let me = (try std.sys.Process.self_path()).ok() ?? ""
+    let at = (try std.text.rfind(me, "\\")).ok()
+    if at is .None { at = (try std.text.rfind(me, "/")).ok() }
+    let .Some(at) = at else { return "ocb-bell.exe" }
+    "${me[..at]}/ocb-bell.exe"
+}
+
+/// Rings once, without waiting. A missing helper is silence, not an error.
+priv fn ring_bell() needs { std.sys.Process } {
+    let cmd = std.sys.command(bell_program())
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }
+    match try std.sys.spawn_io(cmd, options) {
+        .Ok(child) => { match try child.close() { .Ok(_) => {}, .Err(_) => {} } }
+        .Err(_) => {}
+    }
+}
+
 /// Gives the terminal what has changed.
 fn App.tend_terminal(mut a: App) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let out = std.bytes.Bytes.new()
+    if std.os.target() is .Windows && a.compose.bells > 0 {
+        a.compose.bells = 0
+        ring_bell()
+    }
     // Whoever gets the terminal for a while sets a title of its own.
     if !(a.away is .None) || a.again { a.compose.titled = ""; a.compose.caret = "" } else {
         let title = a.window_title()

@@ -51,6 +51,8 @@ pub struct ComposeState {
     pub alerts: Vec<Alert> = []
     /// Whether it was told that there are no sounds.
     pub silent: bool = false
+    /// How many attention sounds are owed. On Windows tend_terminal rings them.
+    pub bells: u64 = 0
     pub told: u64 = 0
     /// The title and the form of the caret that the terminal knows.
     pub titled: str = ""
