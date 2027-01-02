@@ -200,6 +200,11 @@ fn Trees.seed(s: Trees) needs { Io } {
     GIT_INDEX_FILE="$$1/index" git --git-dir="$$1" --work-tree="$$2" update-index -q --refresh
     true
     """
+    if std.os.target() is .Windows {
+        if s.bash_step(script.clone(), true).is_none() { remove_quiet(to) }
+        remove_quiet("$to.lock")
+        return
+    }
     let cmd = std.sys.command("/usr/bin/env")
     for name in GIT_STRAYS { cmd.args.push("-u"); cmd.args.push(name.clone()) }
     cmd.args.append_cloned(s.env)
@@ -231,6 +236,10 @@ fn Trees.is_plain(s: Trees) -> bool needs { Io } {
 /// take for unchanged or to leave out, no submodule, and no merge.
 fn Trees.has_only_files(s: Trees) -> bool needs { Io } {
     let script = "git --git-dir=\"$$1\" --work-tree=\"$$2\" ls-files -v -s -z | tr '\\0\\n' '\\n\\0' | grep -av -e '^H 1[02]0[0-7]* [0-9a-f]* 0	' | head -c 1"
+    if std.os.target() is .Windows {
+        let done = s.bash_step(script.clone(), false) ?? return false
+        return done.0.is_empty() && done.1.is_empty()
+    }
     let cmd = std.sys.command("/usr/bin/env")
     for name in GIT_STRAYS { cmd.args.push("-u"); cmd.args.push(name.clone()) }
     cmd.args.append_cloned(s.env)
@@ -239,6 +248,34 @@ fn Trees.has_only_files(s: Trees) -> bool needs { Io } {
     cmd.timeout_ns = GIT_NS
     let done = std.sys.run_bytes(cmd, 1_000) ?? return false
     done.stdout.is_empty() && done.stderr.is_empty()
+}
+
+/// Where Git Bash lives on Windows, that these steps need a shell at all; "bash" (searched for on PATH) last.
+priv fn windows_bash() -> str needs { std.sys.Fs } {
+    for p in ["C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files\\Git\\usr\\bin\\bash.exe"] {
+        let there: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(p)
+        if there is .Ok(true) { return p.clone() }
+    }
+    "bash"
+}
+
+/// Runs a little POSIX step through Git Bash on Windows: what it said, or nothing when there is no bash or it will not start.
+priv fn Trees.bash_step(s: Trees, script: str, locks: bool) -> Option<(str, str)> needs { Io } {
+    let cmd = std.sys.command(windows_bash())
+    cmd.args = ["-c", script.clone(), "sh", s.dir.clone(), s.top.clone()]
+    let sets: Vec<str> = []
+    if locks { sets.push("GIT_OPTIONAL_LOCKS=0") }
+    sets.push("LC_ALL=C")
+    for name in GIT_STRAYS { sets.push("$name=") }
+    sets.append_cloned(s.env)
+    cmd.env = .Some(sets)
+    cmd.cwd = s.top.clone()
+    cmd.timeout_ns = GIT_NS
+    let done: Result<std.sys.BytesOutput, std.sys.IoError> = try std.sys.run_bytes(cmd, 1_000_000)
+    match done {
+        .Ok(o) => .Some((std.text.from_utf8_lossy(o.stdout.view_of()).clone(), std.text.from_utf8_lossy(o.stderr.view_of()).clone())),
+        .Err(_) => .None,
+    }
 }
 
 // --- What is on the disk ---

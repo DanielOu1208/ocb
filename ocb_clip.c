@@ -134,13 +134,17 @@ static int zlib_compress(Buf *out, const uint8_t *in, size_t n) {
                 int tries = 0;
                 while (cand >= 0 && tries < 32) {
                     size_t at = (size_t)cand;
-                    size_t room = chunk - i;
-                    size_t len = 0, maxlen = room < 258 ? room : 258;
-                    while (len < maxlen && base[at + len] == base[i + len]) len++;
-                    if (len >= 3 && (int)len > best_len) {
-                        best_len = (int)len;
-                        best_dist = (int)(i - at);
-                        if (len >= 258) break;
+                    /* A distance past 32768 cannot be coded; coding one anyway
+                     * (as this did for big pictures) makes decoders refuse all. */
+                    if (i - at <= 32768) {
+                        size_t room = chunk - i;
+                        size_t len = 0, maxlen = room < 258 ? room : 258;
+                        while (len < maxlen && base[at + len] == base[i + len]) len++;
+                        if (len >= 3 && (int)len > best_len) {
+                            best_len = (int)len;
+                            best_dist = (int)(i - at);
+                            if (len >= 258) break;
+                        }
                     }
                     cand = prev[at];
                     tries++;
@@ -371,7 +375,7 @@ int main(int argc, char **argv) {
         HANDLE hd = GetClipboardData(png_fmt);
         const uint8_t *p;
         size_t n;
-        if (hd && handle_bytes(hd, &p, &n) && n) {
+        if (hd && handle_bytes(hd, &p, &n) && n >= 8 && memcmp(p, "\x89PNG\r\n\x1a\n", 8) == 0) {
             done = write_bytes(path, p, n) ? 2 : 1;
             GlobalUnlock(hd);
         }

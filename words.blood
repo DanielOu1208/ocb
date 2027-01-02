@@ -258,8 +258,9 @@ fn App.words_tend(mut a: App) needs { std.sys.Env, std.sys.Process } {
 
 /// What helps whoever looks into a problem.
 fn App.facts(a: App) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Process } {
-    let cmd = std.sys.command("/bin/sh")
-    cmd.args = ["-c", "uname -rm; date -u +%Y-%m-%dT%H:%M:%SZ"]
+    let win = std.os.target() is .Windows
+    let cmd = std.sys.command(if win { "cmd.exe" } else { "/bin/sh" })
+    cmd.args = if win { ["/c", "ver & echo %DATE%"] } else { ["-c", "uname -rm; date -u +%Y-%m-%dT%H:%M:%SZ"] }
     let ran: Option<std.sys.Output> = (try std.sys.Process.run_status(cmd)).ok()
     let lines = if ran is .Some(o) { o.stdout.trim().split("\n") } else { [] }
     let (said, date) = if lines.len() == 2 { (lines[0].clone(), lines[1].clone()) } else { ("unknown", "unknown") }
@@ -271,7 +272,7 @@ fn App.facts(a: App) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Process } {
     [
         ("Version", "ocb $VERSION, as OpenCode 2.6.6"),
         ("Date", date),
-        ("OS", "${if mac { "macOS" } else { "Linux" }} ${said[..gap]}${if gap < said.len() { " (${said[gap + 1..]})" } else { "" }}"),
+        ("OS", "${if mac { "macOS" } else if win { "Windows" } else { "Linux" }} ${said[..gap]}${if gap < said.len() { " (${said[gap + 1..]})" } else { "" }}"),
         ("Terminal", "$own$version$inside"),
         ("Session ID", if a.chat.sid.is_empty() { "n/a" } else { a.chat.sid.clone() }),
         ("Model", if a.chat.model.is_empty() { "n/a" } else { "${a.chat.provider}/${a.chat.model}" }),

@@ -98,6 +98,7 @@ pub fn whole_path(env: std.sys.EnvMap) -> Vec<str> {
 ///
 /// It asks nobody anything, and takes no lock that it can do without.
 pub fn git_with(dir: str, args: Vec<str>, input: [u8], env: Vec<str>, most: u64 = GIT_MOST) -> (u64, std.bytes.Bytes, str) needs { Io } {
+    if std.os.target() is .Windows { return git_with_windows(dir, args, input, env, most) }
     let words: Vec<str> = []
     for name in GIT_STRAYS { words.push("-u"); words.push(name.clone()) }
     for w in ["GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C"] { words.push(w.clone()) }
@@ -128,6 +129,52 @@ pub fn git_with(dir: str, args: Vec<str>, input: [u8], env: Vec<str>, most: u64 
             let std.sys.BytesOutput { stdout, stderr, .. } = move o
             if code == 129 { return (code, std.bytes.Bytes.from_vec(stdout), "git said more than can be read") }
             (code, std.bytes.Bytes.from_vec(stdout), std.text.from_utf8_lossy(stderr.view_of()).trim().clone())
+        },
+        .Err(e) => (128, std.bytes.Bytes.new(), io_text(e)),
+    }
+}
+
+/// `git_with` on Windows: git itself, with the strays emptied rather than unset (there is no env program to unset them with).
+priv fn git_with_windows(dir: str, args: Vec<str>, input: [u8], env: Vec<str>, most: u64) -> (u64, std.bytes.Bytes, str) needs { Io } {
+    let sets: Vec<str> = []
+    for w in ["GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C"] { sets.push(w.clone()) }
+    for name in GIT_STRAYS { sets.push("$name=") }
+    sets.append_cloned(env)
+    let cmd = std.sys.command("git")
+    cmd.args = ["-C", dir.clone()]
+    cmd.args.append_cloned(args)
+    cmd.env = .Some(sets)
+    cmd.timeout_ns = GIT_NS
+    if input.is_empty() {
+        let done: Result<std.sys.BytesOutput, std.sys.IoError> = try std.sys.run_bytes(cmd, most)
+        return match done {
+            .Ok(o) => {
+                let code: u64 = match o.status { .Code { code } => code.to_u64(), _ => 128 }
+                let timed_out = o.timed_out
+                let truncated = o.truncated
+                let std.sys.BytesOutput { stdout, stderr, .. } = move o
+                if timed_out { return (128, std.bytes.Bytes.new(), "git took too long") }
+                if truncated { return (129, std.bytes.Bytes.from_vec(stdout), "git said more than can be read") }
+                (code, std.bytes.Bytes.from_vec(stdout), std.text.from_utf8_lossy(stderr.view_of()).trim().clone())
+            },
+            .Err(e) => (128, std.bytes.Bytes.new(), io_text(e)),
+        }
+    }
+    let child = match try std.sys.spawn_stdin(cmd) {
+        .Ok(c) => c,
+        .Err(e) => return (128, std.bytes.Bytes.new(), io_text(e)),
+    }
+    let sent: Result<(), std.sys.IoError> = try child.write_all(input)
+    if sent is .Err(_) {
+        let _ = try std.sys.PipeChild.close(move child)
+        return (128, std.bytes.Bytes.new(), "git would not take what it was given")
+    }
+    let done: Result<std.sys.Output, std.sys.IoError> = try std.sys.PipeChild.close(move child)
+    match done {
+        .Ok(o) => {
+            let std.sys.Output { status, stdout, stderr, .. } = move o
+            let code: u64 = match status { .Code { code } => code.to_u64(), _ => 128 }
+            (code, std.bytes.Bytes.from_vec(std.bytes.of_str(stdout)), stderr.trim().clone())
         },
         .Err(e) => (128, std.bytes.Bytes.new(), io_text(e)),
     }

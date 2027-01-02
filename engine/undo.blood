@@ -396,6 +396,7 @@ fn Trees.make_files(s: Trees, ops: Vec<Wish>, looks: Vec<Option<std.sys.Stat>>) 
         let want = (had & 0o666) | (if ops[i].to.mode == ops[i].from.mode { had & 0o111 } else { runs })
         if want != st.mode.to_u64() & 0o777 { modes.push_entry(want, "$out/$i") }
     }
+    if std.os.target() is .Windows { return out }
     for (mode, files) in modes.entries() {
         let from: u64 = 0
         while from < files.len() {
