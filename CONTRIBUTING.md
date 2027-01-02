@@ -19,7 +19,11 @@ After a change to `host/host.mjs`, run `host/pack.sh`, which puts it into the pr
 
 ## Test the whole app
 
-These scripts start the built program and use it like a person. Each makes a temporary home and talks to stand-ins on your own computer. None of them reaches a real provider, reads your settings or needs a key. They need a Mac, `tmux` and `python3`. The one for plugins also wants Bun and Node, and leaves out what you don't have.
+Each script makes a temporary home and talks to stand-ins on your own computer. None of them reaches a real provider, reads your settings or needs a key.
+
+For a quick check on Linux x86_64 or macOS, build ocb and run `bench/engine_test.sh ./ocb --smoke` with Bash and Python 3. It checks replies, file edits, shell commands, permission denials and resuming a session against two local provider APIs.
+
+The full tests need a Mac, `tmux` and `python3`. The one for plugins also wants Bun and Node, and leaves out what you don't have.
 
 ```sh
 blood build --lto full -o ocb

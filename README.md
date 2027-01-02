@@ -8,6 +8,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat" alt="MIT license"></a>
   <a href="#install"><img src="https://img.shields.io/badge/macOS-15%2B-555?style=flat" alt="macOS 15 or newer"></a>
   <a href="#install"><img src="https://img.shields.io/badge/Apple_Silicon-555?style=flat" alt="Apple Silicon"></a>
+  <a href="#build-from-source"><img src="https://img.shields.io/badge/Linux_x86__64-experimental-555?style=flat" alt="Linux x86_64 from source (experimental)"></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/Blood-0.0.25-b3202c?style=flat" alt="Blood 0.0.25"></a>
   <img src="https://img.shields.io/badge/status-experimental-555?style=flat" alt="Experimental">
 </p>
@@ -45,7 +46,7 @@ Much is still missing, such as Code Mode and most account sign-ins. [What works 
 
 ## Install
 
-Needs an **Apple Silicon Mac with macOS 15 or newer**.
+The download is for **Apple Silicon Macs with macOS 15 or newer**. On **Linux x86_64**, [build from source](#build-from-source). Linux support is experimental.
 
 ```sh
 curl -fsSL https://github.com/DanielOu1208/ocb/releases/download/v0.1.0/ocb-0.1.0-macos-arm64.tar.gz | tar -xz
@@ -59,7 +60,10 @@ Type `/connect` to add a provider. Move `ocb` into a folder on your `PATH` to ru
 
 ## Build from source
 
-With Apple's command line tools (`xcode-select --install`):
+- **macOS** needs Apple's command line tools (`xcode-select --install`).
+- **Linux x86_64** needs Git, curl, Clang 16+ and its matching LLD linker. [Blood 0.0.25](https://github.com/anomalyco/blood/tree/v0.0.25#get-started) needs glibc 2.27+ and an Intel Haswell or AMD Zen CPU or newer. ocb uses `/usr/bin/curl` for provider requests.
+
+Use exactly Blood 0.0.25 on either platform. The language is pre-alpha, and other versions may not build ocb.
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.25/tools/install/install.sh
@@ -70,9 +74,10 @@ git clone https://github.com/DanielOu1208/ocb.git
 cd ocb
 blood pkg fetch
 blood build --lto full -o ocb
+./ocb --version
 ```
 
-Use exactly Blood 0.0.25. The language is pre-alpha, and other versions may not build ocb. [CONTRIBUTING.md](CONTRIBUTING.md) covers the tests.
+Run `./ocb` to start. On Linux we check the build and basic `ocb run` commands with a local test provider. We test the interactive terminal on macOS. [CONTRIBUTING.md](CONTRIBUTING.md) covers the tests.
 
 ## License
 

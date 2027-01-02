@@ -1,4 +1,5 @@
-# Builds ocb on a Mac and runs its checks. Nothing here needs a secret, and no check reaches a real provider.
+# Full checks on macOS and a small command-line test on Linux.
+# Nothing here needs a secret, and no check reaches a real provider.
 #
 # How Blood is installed is what its own documentation says for GitHub Actions:
 # https://github.com/anomalyco/blood/blob/v0.0.25/docs/releasing.md#use-a-release-in-another-repository
@@ -67,3 +68,29 @@ jobs:
             echo "::endgroup::"
           done
           if [ -n "$failed" ]; then echo "::error::These failed:$failed"; exit 1; fi
+
+  linux:
+    name: Linux x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
+        with:
+          version: 0.0.25
+
+      - name: Build from source
+        run: |
+          blood pkg fetch
+          blood check
+          blood build --lto full -o ocb
+
+      - name: Test the command line
+        timeout-minutes: 5
+        run: |
+          ./ocb --version
+          ./ocb --help
+          bench/engine_test.sh ./ocb --smoke

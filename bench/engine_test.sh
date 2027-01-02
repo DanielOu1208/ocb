@@ -1,7 +1,8 @@
 #!/bin/bash
-# usage: engine_test.sh BINARY   Runs `ocb run` from end to end against bench/fake_provider.py, over
+# usage: engine_test.sh BINARY [--smoke]   Runs `ocb run` from end to end against bench/fake_provider.py, over
 # both APIs, in a temporary home and project. Never reaches a real provider: OCB_TEST_PROVIDER_URL
 # replaces them all, and the environment is empty otherwise. Prints a line per check.
+# --smoke stops after replies, tools, permissions and resuming a session on each API.
 set -u
 BIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); HERE=$(cd "$(dirname "$0")" && pwd)
 W=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/ocb-engine.XXXXXX")" && pwd -P); mkdir "$W/home"
@@ -36,6 +37,7 @@ python3 -I "$HERE/fake_provider.py" --key $KEY --script "$W/script.json" > "$W/a
 trap 'kill $SERVER; wait $SERVER 2>/dev/null; rm -rf "$W"' EXIT
 for _ in $(seq 600); do [ -s "$W/address" ] && break; sleep .05; done
 URL=$(cat "$W/address")
+if [ -z "$URL" ]; then echo "The test provider did not start" >&2; exit 1; fi
 
 # Starts each test in a project of its own.
 project() { P=$W/$1; mkdir "$P"; cd "$P" || exit 1; printf 'hello\nworld\n' > a.txt; }
@@ -44,6 +46,7 @@ ocb() { env -i HOME="$W/home" PATH=/usr/bin:/bin OCB_TEST_PROVIDER_URL="$URL/v1"
 go() { ocb "$@" > "$W/out" 2> "$W/err"; S=$?; }
 # check NAME COMMAND...   passes when the command does.
 check() { local name=$1; shift; if "$@"; then PASSED=$((PASSED+1)); echo "ok   $name"; else FAILED=$((FAILED+1)); echo "FAIL $name"; sed 's/^/     out: /' "$W/out"; sed 's/^/     err: /' "$W/err"; fi; }
+finish() { echo "passed=$PASSED failed=$FAILED"; exit "$((FAILED != 0))"; }
 said() { [ "$(cat "$W/out")" = "$1" ]; }
 told() { sed $'s/\x1b\\[[0-9;]*m//g' "$W/err" | grep -qF -- "$1"; }
 ended() { [ "$S" = "$1" ]; }
@@ -86,6 +89,7 @@ for api in test test-anthropic; do
   check "$api: --session goes on with the earlier model" said 'I said blue.'
   check "$api: and the earlier prompt" asked_with 'which colour is the sky'
   check "$api: and the earlier reply" asked_with 'Blue.'
+  if [ "${2:-}" = --smoke ]; then continue; fi
 
   project "busy-$api"
   go --model $api/busy are you there
@@ -165,6 +169,7 @@ sys.stderr.write(text.decode())
 PY
   check "$api: Ctrl-C in a terminal stops a running command at once" grep -qx 'kids=[2-9] status=1 left=0 quick=True' "$W/out"
 done
+if [ "${2:-}" = --smoke ]; then finish; fi
 
 # A reader that leaves early, as in "ocb run … | head".
 project unread
@@ -226,5 +231,4 @@ DATA=$W/home/.local/share/ocb
 check "the data directory is for this user only" test "$(stat -f %Lp "$DATA")" = 700
 check "every session was listed once" test "$(ls "$DATA/sessions" | wc -l)" -eq "$(sed -n 's/.*"id":"\(ses_[^"]*\)".*/\1/p' "$DATA/index.jsonl" | sort -u | wc -l)"
 check "no key was written anywhere" not grep -rqF -e $KEY -e wrong-key "$W/home"
-echo "passed=$PASSED failed=$FAILED"
-[ "$FAILED" = 0 ]
+finish
