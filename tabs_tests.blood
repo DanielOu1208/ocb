@@ -39,7 +39,7 @@ test "one session has a tab, too" {
     let before = screen(mut a, 100, 30)
     go(mut a, "ses_a", "The first one")
     let s = screen(mut a, 100, 30)
-    assert a.tab_rows(100, 30) == 1 && s.split("\n")[0].starts_with("   The first one                 +") && s.split("\n")[0].trim_end().ends_with(" +")
+    assert a.tab_rows(100, 30) == 1 && s.split("\n")[0].starts_with("   The first one") && s.split("\n")[0].contains("×") && s.split("\n")[0].trim_end().ends_with(" +")
     // Going back to a new session: the home screen is as it was, and nothing was saved.
     let _ = press(mut a, terminal.KEY_ESCAPE)
     a.go_tab("")

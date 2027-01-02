@@ -43,6 +43,8 @@ pub enum Msg {
     Show { menu: Menu }
     /// A click on a session's tab, or on the plus sign when there is no session.
     Tab { sid: str }
+    /// A click on the × at the end of a session's tab.
+    TabClose { sid: str }
 }
 
 /// Where the server is, and the header that opens it.

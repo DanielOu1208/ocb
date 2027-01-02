@@ -45,6 +45,12 @@ pub fn shell_name(path: str) -> str { ocb.lower(std.path.file_name(path) ?? path
 /// The shell for commands: the one in the settings, or else the person's own. `any` allows every one, for what the
 /// person types.
 pub fn choose_shell(said: str, env: std.sys.EnvMap, any: bool) -> str needs { std.sys.Fs } {
+    if std.os.target() is .Windows {
+        // Windows commands run in cmd.exe (the person's COMSPEC when it is a file): no POSIX shell is assumed.
+        let comspec = env.get("COMSPEC") ?? ""
+        if !comspec.is_empty() && file_id_at(comspec).is_some() { return comspec }
+        return "C:\\Windows\\System32\\cmd.exe"
+    }
     for name in [said.clone(), if said.is_empty() { env.get("SHELL") ?? "" } else { "" }] {
         if name.is_empty() || !(any || is_plain_shell(name)) { continue }
         let path = if name.starts_with("/") { name.clone() } else if name.contains("/") { continue } else { find_program(name, "", env) ?? continue }
@@ -71,6 +77,10 @@ exec "$p" -c "$1""#
 
 /// The program and arguments that run a command.
 pub fn shell_command(program: str, command: str, lock: str) -> std.sys.Command {
+    if std.os.target() is .Windows {
+        // cmd.exe runs the line as written. The guard below spells flock and kill, which Windows has not got.
+        return std.sys.Command.win_shell(program, command)
+    }
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["-c", LAUNCH, "sh", lock.clone(), program.clone(), command.clone()]
     cmd
@@ -236,6 +246,8 @@ priv fn whole_text(d: [u8]) -> [u8] { d[..std.bytes.utf8_rewind_incomplete(d, d.
 
 /// Every process below `parent`, by asking for the children of each generation.
 priv fn processes_below(parent: u32) -> Vec<str> needs { std.sys.Process } {
+    // Windows has no pgrep; ending the tree (see signal_all) reaches what a command started.
+    if std.os.target() is .Windows { return [] }
     let all: Vec<str> = []
     let ask = "$parent"
     while true {
@@ -261,6 +273,15 @@ priv fn end_command(move child: std.sys.IoChild, ended: bool) needs { std.sys.Pr
 
 /// Sends a signal to a group of processes, and to others. False when none of them is there any more. Signal 0 only asks.
 priv fn signal_all(group: u64, others: Vec<str>, number: u64) -> bool needs { std.sys.Process } {
+    if std.os.target() is .Windows {
+        // There are no process groups: ending the tree ends what the command started. Signal 0 only asks,
+        // and with no children found below, nothing is left to ask about.
+        if number == 0 { return false }
+        let cmd = std.sys.command("taskkill")
+        cmd.args = ["/PID", "$group", "/T", "/F"]
+        let out = std.sys.Process.run_status(cmd) ?? return false
+        return out.status is .Code { code: 0 }
+    }
     let cmd = std.sys.command("/bin/kill")
     cmd.args = ["-$number", "--", "-$group"]
     cmd.args.append_cloned(others)

@@ -3,10 +3,10 @@ namespace ocb
 // Made by bench/shades.py from OpenCode's theme files. Do not edit by hand.
 
 /// OpenCode's themes, by name.
-const THEMES: [str; 34] = ["aura", "ayu", "carbonfox", "catppuccin", "catppuccin-frappe", "catppuccin-macchiato", "cobalt2", "cursor", "dracula", "everforest", "flexoki", "github", "gruvbox", "kanagawa", "lucent-orng", "material", "matrix", "mercury", "monokai", "nightowl", "nord", "one-dark", "opencode", "opencode-classic", "orng", "osaka-jade", "palenight", "rosepine", "solarized", "synthwave84", "tokyonight", "vercel", "vesper", "zenburn"]
+const THEMES: [str; 35] = ["aura", "ayu", "carbonfox", "catppuccin", "catppuccin-frappe", "catppuccin-macchiato", "cobalt2", "cursor", "dracula", "everforest", "flexoki", "github", "gruvbox", "kanagawa", "lucent-orng", "material", "matrix", "mercury", "monokai", "nightowl", "nord", "one-dark", "opencode", "opencode-classic", "orng", "osaka-jade", "palenight", "rosepine", "solarized", "synthwave84", "tokyonight", "vercel", "vesper", "zenburn", "opencode-main"]
 
 /// Their colours: a row for dark and one for light, each in the order that `ROW` tells.
-const TABLE: [u32; 1564] = [
+const TABLE: [u32; 1610] = [
     // aura, dark
     0xedecee, 0xedecee, 0x6d6d6d, 0xa277ff, 0xff6767, 0xffca85, 0xa277ff, 0x61ffca, 0xf694ff, 0xa277ff, 0xf694ff, 0x9dff65, 0xa277ff, 0x61ffca, 0xff6767, 0xf694ff, 0x0f0f0f, 0x15141b, 0x15141b, 0x354933, 0x3f191a, 0xff000000, 0xff000000,
     // aura, light
@@ -143,4 +143,8 @@ const TABLE: [u32; 1564] = [
     0xdcdccc, 0xdcdccc, 0x9f9f9f, 0x8cd0d3, 0xcc9393, 0xf0dfaf, 0x8cd0d3, 0x7f9f7f, 0xf0dfaf, 0xdcdccc, 0xf0dfaf, 0x8fb28f, 0x93e0e3, 0x8fb28f, 0xdca3a3, 0x8cd0d3, 0x3f3f3f, 0x4f4f4f, 0x5f5f5f, 0x4f5f4f, 0x5f4f4f, 0xff000000, 0xff000000,
     // zenburn, light
     0x3f3f3f, 0x3f3f3f, 0x6f6f6f, 0x5f7f8f, 0x8f5f5f, 0x8f8f5f, 0x5f7f8f, 0x5f8f5f, 0x8f8f5f, 0x3f3f3f, 0x8f8f5f, 0x5f8f5f, 0x5f8f8f, 0x5f8f5f, 0x8f5f5f, 0x5f7f8f, 0xffffef, 0xf5f5e5, 0xebebdb, 0xefffef, 0xffefef, 0xff000000, 0xff000000,
+    // opencode-main, dark (added by hand: opencode with a grey primary and a softer error, as upstream OpenCode looks)
+    0xffffff, 0xeeeeee, 0x808080, 0x8f979e, 0xc96a6a, 0xf5a742, 0xfab283, 0x7fd88f, 0x9d7cd8, 0xe06c75, 0x56b6c2, 0xf5a742, 0xe5c07b, 0xb8db87, 0xe26a75, 0xfab283, 0x080808, 0x141414, 0x202020, 0x20303b, 0x37222c, 0xff000000, 0xff000000,
+    // opencode-main, light
+    0x101010, 0x1a1a1a, 0x808080, 0x707882, 0xc25a5a, 0xd68c27, 0x3b7dd8, 0x3d9a57, 0xd68c27, 0xd1383d, 0x318795, 0xd68c27, 0xb0851f, 0x4db380, 0xf52a65, 0x3b7dd8, 0xffffff, 0xf2f2f2, 0xeeeeee, 0xd5e5d5, 0xf7d8db, 0xff000000, 0xff000000,
 ]
