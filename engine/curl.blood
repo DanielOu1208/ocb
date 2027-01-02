@@ -260,17 +260,26 @@ pub fn http_run(move ask: HttpAsk, stop: std.sync.Atomic<bool>, on: (HttpHead, [
     http_follow(move ask, { => stop.load(.Acquire) }, { => HTTP_POLL_NS }, on)
 }
 
+/// Where curl is. Windows ships it in System32.
+pub fn curl_program() -> str needs { std.sys.Fs } {
+    if !(std.os.target() is .Windows) { return "/usr/bin/curl" }
+    let path = "C:\\Windows\\System32\\curl.exe"
+    if std.sys.Fs.exists(path) ?? false { return path }
+    "curl.exe"
+}
+
 /// The same for a stream on which little happens. `rest` may sleep, and says how long to look for more after that.
 pub fn http_follow(move ask: HttpAsk, stopped: () -> bool, rest: () -> u64, on: (HttpHead, [u8]) -> bool) -> HttpEnd needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let refusal = http_refusal(ask)
     if !refusal.is_empty() { return http_broken(refusal, false) }
     // -q comes first, or curl would read the person's own .curlrc.
-    let cmd = under_guard(ask.lock, "/usr/bin/curl", ["-q", "--config", "-"])
+    let program = curl_program()
+    let cmd = under_guard(ask.lock, program.clone(), ["-q", "--config", "-"])
     let options = std.sys.SpawnOptions.piped()
     options.stderr = .Null
     // Ctrl-C reaches the whole foreground group. curl would die of it before the engine knows why.
     options.own_group = true
-    let child = std.sys.spawn_io(cmd, options) ?? return http_broken("Could not start /usr/bin/curl", false)
+    let child = std.sys.spawn_io(cmd, options) ?? return http_broken("Could not start $program", false)
     defer std.sys.IoChild.abort(move child)
     let host = http_host(ask.url)
     // When curl gives up while it still reads, its exit code says more than the closed pipe.

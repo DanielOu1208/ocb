@@ -217,7 +217,7 @@ fn cli_import(g: Given) needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { 
 
 /// The text at an address.
 priv fn fetched(url: str, data: str) -> str needs { std.sys.Process, std.sys.Fs } fails { CliFault } {
-    let cmd = std.sys.command("/usr/bin/curl")
+    let cmd = std.sys.command(engine.curl_program())
     // From a file for this user only, so that the address, which can hold a token, is on no command line.
     let file = "$data/fetch-${std.os.current_pid()}"
     if (try engine.write_private(file, std.bytes.of_str("url = ${quote(url)}\n"))).is_err() { fail CliFault { text: "Error: Failed to fetch session data: $data cannot be written to" } }

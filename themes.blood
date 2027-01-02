@@ -212,7 +212,7 @@ priv fn questions() -> str {
 fn App.tend_looks(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if a.looks.scan {
         a.looks.scan = false
-        a.looks.files = theme_files(engine.settings_folders(a.cwd, std.sys.Env.var("HOME") ?? "", std.sys.Env.snapshot()))
+        a.looks.files = theme_files(engine.settings_folders(a.cwd, std.sys.Env.var_non_empty("HOME") ?? (std.sys.Env.var_non_empty("USERPROFILE") ?? ""), std.sys.Env.snapshot()))
         if a.menu == .Themes { a.refill() }
     }
     if !a.looks.want.is_empty() { a.read_wanted() }
