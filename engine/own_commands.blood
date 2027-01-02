@@ -197,6 +197,7 @@ priv const MOST_PRINTED: u64 = 5_242_880
 /// The program that runs the command lines of the person's own commands, and what comes before a line.
 priv fn own_shell(named: str, env: std.sys.EnvMap) -> (str, Vec<str>) needs { std.sys.Fs } {
     let program = choose_shell(named, env, true)
+    if std.os.target() is .Windows { return (program, ["/c"]) }
     // zsh would refuse the whole line for a pattern that fits nothing.
     (program, if leaf_of(program) == "zsh" { ["+o", "nomatch", "-c"] } else { ["-c"] })
 }

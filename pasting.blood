@@ -33,7 +33,10 @@ priv fn path_in_uri(s: str) -> Option<str> {
     if !s.starts_with("file://") { return .None }
     let rest = s[7..].clone()
     if rest.starts_with("localhost/") { rest = rest[9..].clone() }
-    if !rest.starts_with("/") || lower(rest).contains("%2f") { return .None }
+    // file:///C:/... : the drive keeps its colon, the slash before it goes.
+    if std.os.target() is .Windows && rest.len() > 2 && rest.starts_with("/") && rest[2..3] == ":" { rest = rest[1..].clone() }
+    if lower(rest).contains("%2f") { return .None }
+    if !rest.starts_with("/") && !(std.os.target() is .Windows && rest.len() > 1 && rest[1..2] == ":") { return .None }
     .Some(engine.path_of_uri("file://$rest"))
 }
 
@@ -44,9 +47,10 @@ fn one_path(text: str) -> str {
     while raw.ends_with("'") || raw.ends_with("\"") { raw = raw[..raw.len() - 1].clone() }
     if path_in_uri(raw) is .Some(p) { return p }
     let out = std.bytes.Bytes.new()
+    let win = std.os.target() is .Windows
     let i: u64 = 0
     while i < raw.len() {
-        if raw.byte(i) == '\\' && i + 1 < raw.len() { i += 1 }
+        if raw.byte(i) == '\\' && i + 1 < raw.len() && !win { i += 1 }
         out.push_byte(raw.byte(i))
         i += 1
     }
@@ -64,7 +68,7 @@ fn many_paths(text: str) -> Vec<str> {
         let c: u8 = if i < b.len() { b[i] } else { '\n' }
         i += 1
         if quoted != 0 && c == quoted { quoted = 0; continue }
-        if c == '\\' && quoted != '\'' && i < b.len() { word.push_byte(b[i]); i += 1; continue }
+        if c == '\\' && !(std.os.target() is .Windows) && quoted != '\'' && i < b.len() { word.push_byte(b[i]); i += 1; continue }
         if quoted == 0 && (c == '\'' || c == '"') { quoted = c; continue }
         if quoted != 0 && i <= b.len() || c > ' ' { word.push_byte(c); continue }
         if word.is_empty() { continue }
@@ -109,7 +113,7 @@ pub fn look_at_paste(r: Req) -> Msg needs { std.sys.Fs, std.sys.Process } {
         files.clear()
         let room = engine.ATTACHED_MAX
         let missing = for p in paths {
-            let full = if p.starts_with("/") { p.clone() } else { std.path.join(dir, p) }
+            let full = if path_abs(p) { p.clone() } else { std.path.join(dir, p) }
             let .Some(size) = file_size(full) else { break true }
             if size > room { return look_reply(r, [], text, "${leaf(full)} is over the limit of 20 MB, so only its path was pasted") }
             room -= size
@@ -129,6 +133,20 @@ priv fn file_size(path: str) -> Option<u64> needs { std.sys.Fs } {
 }
 
 priv fn leaf(path: str) -> str { engine.leaf_of(path) }
+
+/// Whether a pasted path needs no folder put in front of it: an absolute path,
+/// a Windows drive (`C:...`), or a Windows network path (`\\name\...`).
+priv fn path_abs(path: str) -> bool {
+    if path.starts_with("/") { return true }
+    if std.os.target() is .Windows {
+        if path.starts_with("\\\\") { return true }
+        if path.len() > 2 && path[1..2] == ":" {
+            let d = path.byte(0)
+            return (d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z')
+        }
+    }
+    false
+}
 
 /// Keeps one thing. Returns why it cannot be sent, or nothing.
 priv fn keep_pasted(move bytes: std.bytes.Bytes, name: str, path: str, data: str, mut files: Vec<Kept>) -> str needs { std.sys.Fs, std.sys.Process } {
@@ -194,10 +212,19 @@ const TEST_CLIPBOARD: str = "OCB_TEST_CLIPBOARD"
 
 /// The program that reads the clipboard. None while a stand-in for the providers is used: a test must
 /// not see what the person has copied.
-pub fn clipboard_program(env: std.sys.EnvMap) -> str {
+pub fn clipboard_program(env: std.sys.EnvMap) -> str needs { std.sys.Process } {
     let own = env.get(TEST_CLIPBOARD) ?? ""
     if !own.is_empty() || !(env.get(engine.STAND_IN_URL) ?? "").is_empty() { return own }
-    if std.os.target() is .MacOs { "/usr/bin/osascript" } else { "/bin/sh" }
+    if std.os.target() is .MacOs { return "/usr/bin/osascript" }
+    if std.os.target() is .Windows {
+        // ocb-clip.exe (ocb_clip.c, built beside ocb.exe) reads the Windows clipboard.
+        let me = (try std.sys.Process.self_path()).ok() ?? ""
+        let at = (try std.text.rfind(me, "\\")).ok()
+        if at is .None { at = (try std.text.rfind(me, "/")).ok() }
+        let .Some(at) = at else { return "ocb-clip.exe" }
+        return "${me[..at]}/ocb-clip.exe"
+    }
+    "/bin/sh"
 }
 
 /// Reads the clipboard with `program`. `dir` is a private folder for the picture on its way.

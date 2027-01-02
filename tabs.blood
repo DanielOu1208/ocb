@@ -396,11 +396,18 @@ fn App.tab_title(a: App, sid: str) -> str {
 priv fn draw_tab(a: App, sid: str, at: u64, wide: u64, digits: u64, mut v: tui.View<Msg>) {
     let on = sid == a.tabs.now
     let (mark, ink) = a.tab_mark(sid, at)
+    let close = !sid.is_empty() && wide >= 10
     v.row_keyed("tab$sid", tui.Box { width: cells(wide), height: .Fixed { cells: 1 }, background: if on { a.colors.raised } else { a.colors.page }, hover_background: a.colors.raised, clip: true }) { mut v =>
         v.on_click(.Tab { sid: sid.clone() })
         v.text("${std.text.repeat(" ", digits - std.num.min(digits, width_of(mark)))}$mark ", .{ foreground: a.colors.ink(ink), bold: on })
-        let room = wide - std.num.min(wide, digits + 2)
+        let room = wide - std.num.min(wide, digits + 2 + (if close { 2 } else { 0 }))
         v.text(fit(a.tab_title(sid), room), .{ foreground: a.colors.ink(if on { .Base } else { .Muted }), bold: on, width: cells(room) })
+        if close {
+            v.box_keyed("tabx$sid", tui.Box { width: cells(2), height: .Fixed { cells: 1 }, hover_background: a.colors.raised }) { mut v =>
+                v.on_click(.TabClose { sid: sid.clone() })
+                v.text(" ×", .{ foreground: a.colors.ink(.Muted), bold: on })
+            }
+        }
     }
 }
 

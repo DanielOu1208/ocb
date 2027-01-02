@@ -179,7 +179,7 @@ exec "$@""#
 
 /// A program with these arguments, under guard when there is a lock to go by.
 priv fn under_guard(lock: str, program: str, args: Vec<str>) -> std.sys.Command {
-    if lock.is_empty() {
+    if lock.is_empty() || std.os.target() is .Windows {
         let plain = std.sys.command(program)
         plain.args = args.clone()
         return plain

@@ -37,7 +37,13 @@ test "switches that do nothing here are named" {
     a.options = Options.read(std.json.Value.parse(r#"{"session":{"scrollbar":true,"image_preview":false},"animations":true,"attention":{"sound":true}}"#)?)
     a.show(.Project)
     let s = screen(mut a, 100, 40)
-    assert s.contains("Not used by this program") && s.contains("animations in cli.json") && !s.contains("session.scrollbar") && s.contains("attention.sound in cli.json") && !s.contains("image_preview")
+    assert s.contains("Not used by this program") && s.contains("animations in cli.json") && !s.contains("session.scrollbar") && !s.contains("image_preview")
+    if std.os.target() is .Windows {
+        assert std.os.target() is .Windows
+        assert !s.contains("attention.sound in cli.json")
+    } else {
+        assert s.contains("attention.sound in cli.json")
+    }
 }
 
 test "a new session starts where the settings say" {

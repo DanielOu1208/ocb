@@ -318,6 +318,7 @@ fn App.handle(mut a: App, move m: Msg) -> tui.Action {
         .Answer { id, at } => { if id == a.front_id && !a.cramped { a.reply(at) } },
         .Choose { at } => { if a.front() is .Form { at: which } && !a.cramped { a.choose(which, at) } },
         .Tab { sid } => a.tab_clicked(sid),
+        .TabClose { sid } => a.close_tab(sid),
         .Show { menu } => { if a.menu == .None { a.show(menu) } },
         .Beside { link, said } => a.beside_told(link, said),
     }

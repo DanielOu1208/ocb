@@ -217,7 +217,7 @@ fn cli_import(g: Given) needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { 
 
 /// The text at an address.
 priv fn fetched(url: str, data: str) -> str needs { std.sys.Process, std.sys.Fs } fails { CliFault } {
-    let cmd = std.sys.command("/usr/bin/curl")
+    let cmd = std.sys.command(engine.curl_program())
     // From a file for this user only, so that the address, which can hold a token, is on no command line.
     let file = "$data/fetch-${std.os.current_pid()}"
     if (try engine.write_private(file, std.bytes.of_str("url = ${quote(url)}\n"))).is_err() { fail CliFault { text: "Error: Failed to fetch session data: $data cannot be written to" } }
@@ -334,14 +334,20 @@ fn cli_switch(g: Given) needs { engine.Io, std.sys.Env, std.sys.Stdio } fails { 
 /// Reads a line that nobody else should see.
 priv fn hidden_line(what: str) -> str needs { std.sys.Stdio, std.sys.Process } fails { CliFault } {
     if !has_terminal() { fail CliFault { text: "API key input requires an interactive terminal" } }
-    let quiet = std.sys.command("/bin/sh")
-    quiet.args = ["-c", "stty -echo < /dev/tty"]
-    let loud = std.sys.command("/bin/sh")
-    loud.args = ["-c", "stty echo < /dev/tty"]
-    if !((std.sys.Process.run_status(quiet) ?? fail CliFault { text: "The terminal cannot be kept from showing the key" }).status is .Code { code: 0 }) { fail CliFault { text: "The terminal cannot be kept from showing the key" } }
+    // Windows has no stty to turn echo off with; there the key shows as it is typed.
+    let quiet = !(std.os.target() is .Windows)
+    if quiet {
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "stty -echo < /dev/tty"]
+        if !((std.sys.Process.run_status(cmd) ?? fail CliFault { text: "The terminal cannot be kept from showing the key" }).status is .Code { code: 0 }) { fail CliFault { text: "The terminal cannot be kept from showing the key" } }
+    }
     std.sys.Stdio.write_err_bytes("$what: ") ?? ()
     let line = line_in()
-    let _ = std.sys.Process.run_status(loud) ?? fail CliFault { text: "Type `stty echo` to see again what you type" }
+    if quiet {
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "stty echo < /dev/tty"]
+        let _ = std.sys.Process.run_status(cmd) ?? fail CliFault { text: "Type `stty echo` to see again what you type" }
+    }
     std.sys.Stdio.eprintln("")
     let text = line.trim().clone()
     if text.is_empty() { fail CliFault { text: "Cancelled" } }

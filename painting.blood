@@ -85,7 +85,14 @@ fn run_screen<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
         for ev in events {
             // What a click meets is where the last event left it.
             if rt.layout_dirty { place(mut rt, mut state, now, draw) }
+            let resized = ev is terminal.Event.Resize { .. }
             let at = rt.route_event(ev)
+            // The size in a resize event can lag or overshoot the real window
+            // (Windows reports buffer sizes); the host's own measure wins.
+            if resized {
+                let real = h.size()
+                if real.ws_col > 0 && real.ws_row > 0 && (rt.cols != real.ws_col || rt.rows != real.ws_row) { rt.resize(real.ws_col, real.ws_row) }
+            }
             let next = if at is .Some(i) { if rt.msg_at(i) is .Some(m) { on(mut state, move m) } else { tui.Action.None } } else { on_event(mut state, ev, rt.rx.view_of()) }
             match next { .Quit => { quit = true; break }, .Redraw => rt.mark_dirty(), .None => { if at.is_none() && is_plain_ctrl_c(ev) { quit = true; break } } }
         }

@@ -39,6 +39,8 @@ pub struct Looks {
     scan: bool = false
     ask: bool = false
     save: bool = false
+    /// The theme colours last written to the log, so a change is written only once.
+    noted: str = ""
 }
 
 fn App.theme_names(a: App) -> Vec<str> {
@@ -209,10 +211,10 @@ priv fn questions() -> str {
 }
 
 /// Does what has to be done with files and the terminal. Nothing at all unless a theme needs it.
-fn App.tend_looks(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+fn App.tend_looks(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     if a.looks.scan {
         a.looks.scan = false
-        a.looks.files = theme_files(engine.settings_folders(a.cwd, std.sys.Env.var("HOME") ?? "", std.sys.Env.snapshot()))
+        a.looks.files = theme_files(engine.settings_folders(a.cwd, std.sys.Env.var_non_empty("HOME") ?? (std.sys.Env.var_non_empty("USERPROFILE") ?? ""), std.sys.Env.snapshot()))
         if a.menu == .Themes { a.refill() }
     }
     if !a.looks.want.is_empty() { a.read_wanted() }
@@ -224,6 +226,19 @@ fn App.tend_looks(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         a.looks.save = false
         // Only a convenience, so nobody needs to hear when it cannot be saved.
         if !a.looks.data.is_empty() { engine.write_private("${a.looks.data}/theme.json", std.bytes.of_str(a.looks.kept())) ?? () }
+    }
+    // One line in the log whenever the colours on screen change, reversed raw lanes included:
+    // what was worn, what the palette holds, and what the screen is told to paint.
+    let sig = "${a.looks.shown}|${a.colors.name}|${a.looks.is_dark()}|${a.looks.behind()}|${a.colors.picked.raw}|${a.colors.raised.raw}|${a.colors.page.raw}|${a.colors.primary.raw}|${a.colors.error.raw}"
+    if !a.looks.data.is_empty() && sig != a.looks.noted {
+        a.looks.noted = sig.clone()
+        let _said = engine.Logbook.open(std.sys.Env.snapshot(), a.looks.data).write(engine.Weight.Info, "theme worn", [
+            ("shown", a.looks.shown.clone()), ("palette", a.colors.name.clone()),
+            ("dark", if a.looks.is_dark() { "true" } else { "false" }), ("behind", "${a.looks.behind()}"),
+            ("picked", "${a.colors.picked.raw}"), ("raised", "${a.colors.raised.raw}"), ("page", "${a.colors.page.raw}"),
+            ("primary", "${a.colors.primary.raw}"), ("error", "${a.colors.error.raw}"),
+            ("files", "${a.looks.files.len()}"), ("want", a.looks.want.clone()),
+        ])
     }
 }
 

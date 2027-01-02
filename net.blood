@@ -43,6 +43,8 @@ pub enum Msg {
     Show { menu: Menu }
     /// A click on a session's tab, or on the plus sign when there is no session.
     Tab { sid: str }
+    /// A click on the × at the end of a session's tab.
+    TabClose { sid: str }
 }
 
 /// Where the server is, and the header that opens it.
@@ -55,7 +57,7 @@ bundle Wire = { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostL
 
 /// Where OpenCode keeps its service registration and the models used lately.
 pub fn state_file(name: str) -> str needs { std.sys.Env } {
-    let root = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.local/state"
+    let root = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "${std.sys.Env.var_non_empty("HOME") ?? (std.sys.Env.var_non_empty("USERPROFILE") ?? "")}/.local/state"
     "$root/opencode/$name"
 }
 
@@ -285,7 +287,7 @@ priv fn listen(s: Server, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) -
 
 priv fn opencode_binary() -> str needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var_non_empty("OPENCODE_BIN") is .Some(p) { return p }
-    let home = "${std.sys.Env.var("HOME") ?? ""}/.opencode/bin/opencode"
+    let home = "${std.sys.Env.var_non_empty("HOME") ?? (std.sys.Env.var_non_empty("USERPROFILE") ?? "")}/.opencode/bin/opencode"
     if std.sys.Fs.exists(home) ?? false { home } else { "opencode" }
 }
 

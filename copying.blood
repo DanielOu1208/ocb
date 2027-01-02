@@ -19,7 +19,9 @@ pub fn put_on_clipboard(text: str) -> bool needs { std.sys.Env, std.sys.Process,
     if !program.is_empty() { return give_to(program, text) ?? false }
     // In a test without a stand-in for the clipboard, the real one stays as it is.
     let far = std.sys.Env.var_non_empty("SSH_CONNECTION").is_some() || std.sys.Env.var_non_empty(engine.STAND_IN_URL).is_some()
-    if !far && (give_to("pbcopy", text) ?? false) { return true }
+    if std.os.target() is .Windows {
+        if !far && (give_to("clip.exe", text) ?? false) { return true }
+    } else if !far && (give_to("pbcopy", text) ?? false) { return true }
     let seq = terminal.clip_seq_for(text, terminal.caps_from_env().mux)
     if seq.is_empty() { return false }
     std.sys.Stdio.write_out(seq) ?? return false

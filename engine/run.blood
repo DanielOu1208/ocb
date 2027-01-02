@@ -68,19 +68,26 @@ pub fn RunAsk.read_model(mut ask: RunAsk, text: str) fails { RunFault } {
     ask.variant = if end < text.len() { text[end + 1..].clone() } else { "" }
 }
 
+/// The person's home folder: `HOME`, or on Windows `USERPROFILE`, which is what `HOME` is there.
+pub fn home_of(env: std.sys.EnvMap) -> str {
+    let home = env.get("HOME") ?? ""
+    if !home.is_empty() { return home }
+    env.get("USERPROFILE") ?? ""
+}
+
 /// Where the engine keeps sessions and keys: `$XDG_DATA_HOME/ocb`, or `~/.local/share/ocb`.
 pub fn data_dir(env: std.sys.EnvMap) -> Option<str> {
     let base = env.get("XDG_DATA_HOME") ?? ""
-    if base.starts_with("/") { return .Some("$base/ocb") }
-    let home = env.get("HOME") ?? ""
-    if home.starts_with("/") { .Some("$home/.local/share/ocb") } else { .None }
+    if !base.is_empty() && (base.starts_with("/") || std.os.target() is .Windows) { return .Some("$base/ocb") }
+    let home = home_of(env)
+    if home.starts_with("/") || (std.os.target() is .Windows && !home.is_empty()) { .Some("$home/.local/share/ocb") } else { .None }
 }
 
 /// The engine for a command in the current folder.
 pub fn setup_here(auto: bool, only: str, move env: std.sys.EnvMap) -> Setup needs { std.sys.Fs } fails { RunFault } {
     let .Some(data) = data_dir(env) else { fail RunFault { text: "HOME is not set, so there is no place to keep the session" } }
     let root = std.sys.Fs.resolve(".") ?? fail RunFault { text: "The current directory cannot be read" }
-    Setup { place: Place { root, home: env.get("HOME") ?? "", data: data.clone() }, env, auth_file: "$data/auth.json", auto, only: only.clone() }
+    Setup { place: Place { root, home: home_of(env), data: data.clone() }, env, auth_file: "$data/auth.json", auto, only: only.clone() }
 }
 
 /// The provider that a run needs, so that no others are asked for their models. Nothing when that is not known.
@@ -96,7 +103,7 @@ priv fn RunAsk.only_provider(ask: RunAsk, env: std.sys.EnvMap) -> str needs { st
 priv fn piped(prompted: bool) -> str needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } {
     if std.sys.Stdio.is_tty(0) { return "" }
     let sure = if std.sys.Stdio.stdin_stat() is .Some(st) { (st.mode & 0o170000) is 0o010000 | 0o100000 } else { false }
-    if prompted && !sure {
+    if prompted && !sure && !(std.os.target() is .Windows) {
         let wait = std.os.poll_batch(0, std.os.POLLIN)
         if (std.os.Libc.poll(mut wait, std.ffi.CNfds.from_u64(1), PIPED_MS) ?? 1) == 0 { return "" }
     }
@@ -367,6 +374,7 @@ priv fn Runner.look_for_signals(mut r: Runner) needs { std.sys.Signals, std.sys.
 /// Whether this program was started to live through a hangup, as `nohup` does. Watching for the
 /// signal hides that here, but a child still inherits it: one that hangs up on itself then lives.
 priv fn hangup_is_ignored() -> bool needs { std.sys.Process } {
+    if std.os.target() is .Windows { return false }
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["-c", "kill -HUP $$$$; exit 0"]
     let out = std.sys.Process.run_status(cmd) ?? return false
@@ -560,6 +568,8 @@ priv fn Runner.dismiss(mut r: Runner, form: std.json.Value) needs { std.os.Libc 
 /// Whether a write of up to `PIPE_PIECE` bytes would go through at once, waiting up to `ms` for that.
 /// A reader that pauses, such as a pager or a terminal after Ctrl-S, holds a write up for good.
 priv fn is_ready(fd: i32, ms: i32) -> bool needs { std.os.Libc } {
+    // Windows has no poll() for console handles: say ready, and let the write report trouble.
+    if std.os.target() is .Windows { return true }
     let wait = std.os.poll_batch(fd, std.os.POLLOUT)
     // What cannot be polled is written to, and that reports what is wrong with it.
     (std.os.Libc.poll(mut wait, std.ffi.CNfds.from_u64(1), ms) ?? 1) != 0
@@ -567,6 +577,7 @@ priv fn is_ready(fd: i32, ms: i32) -> bool needs { std.os.Libc } {
 
 /// Whether nobody reads from a pipe any more. macOS tells that only to who asks for something.
 priv fn is_left(fd: i32) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows { return false }
     let wait = std.os.poll_batch(fd, std.os.POLLOUT)
     (std.os.Libc.poll(mut wait, std.ffi.CNfds.from_u64(1), 0) ?? 0) > 0 && (wait.items[0].revents & std.os.POLLHUP) != 0
 }

@@ -1,10 +1,18 @@
 namespace ocb
 
 test "a dropped file is recognised however its path is written" {
-    for c in [("/a/b c.png", "/a/b c.png"), ("/a/b\\ c\\'s.png ", "/a/b c's.png"), ("'/a/b c.png'", "/a/b c.png"), ("\"/a/b.png\"\n", "/a/b.png"), ("file:///a/b%20c+d.png", "/a/b c+d.png"), ("file://localhost/a.png", "/a.png")] { assert one_path(c.0) == c.1 && may_name_files(c.0) }
+    for c in [("/a/b c.png", "/a/b c.png"), ("'/a/b c.png'", "/a/b c.png"), ("\"/a/b.png\"\n", "/a/b.png"), ("file:///a/b%20c+d.png", "/a/b c+d.png"), ("file://localhost/a.png", "/a.png")] { assert one_path(c.0) == c.1 && may_name_files(c.0) }
+    // A backslash escapes a blank where a shell wrote the path; on Windows it is part of the path.
+    if std.os.target() is .Windows {
+        assert one_path("C:\\Users\\me\\pic.png") == "C:\\Users\\me\\pic.png" && may_name_files("C:\\Users\\me\\pic.png")
+        assert one_path("/a/b\\ c.png") == "/a/b\\ c.png"
+        assert one_path("file:///C:/a/b.png") == "C:/a/b.png"
+    } else {
+        assert one_path("/a/b\\ c\\'s.png ") == "/a/b c's.png" && may_name_files("/a/b\\ c\\'s.png ")
+    }
     // An address elsewhere, or with a hidden `/` in it, is only words.
     assert one_path("file://other/a.png") == "file://other/a.png" && one_path("file:///a%2Fb.png") == "file:///a%2Fb.png"
-    assert many_paths("/a/x\\ 1.png '/b/y 2.jpg'  \"/c/z\\\"3.pdf\"\n/d.gif") == ["/a/x 1.png", "/b/y 2.jpg", "/c/z\"3.pdf", "/d.gif"]
+    if !(std.os.target() is .Windows) { assert many_paths("/a/x\\ 1.png '/b/y 2.jpg'  \"/c/z\\\"3.pdf\"\n/d.gif") == ["/a/x 1.png", "/b/y 2.jpg", "/c/z\"3.pdf", "/d.gif"] }
     assert many_paths("'/a/x\\1.png' file:///b%20c.png") == ["/a/x\\1.png", "/b c.png"]
     assert many_paths("'/a.png").is_empty() && many_paths(std.text.repeat("/a.png ", 33)).is_empty() && many_paths(std.text.repeat("/a.png ", 32)).len() == 32
 }
@@ -140,14 +148,14 @@ test "pictures are looked at where they are, and kept" {
         std.sys.write_text("$dir/not.png", "words")?
         std.sys.Fs.write("$dir/heic.avif", b"\x00\x00\x00\x1cftypavif".to_vec())?
         std.sys.Fs.make_dir_all("$dir/folder.png")?
-        let v = looks(dir, "$dir/one\\ 1.png")
+        let v = looks(dir, if std.os.target() is .Windows { "$dir/one 1.png" } else { "$dir/one\\ 1.png" })
         let f = v.get("files")?.at(0)?
         assert text_at(f, "name") == "one 1.png" && text_at(f, "mime") == "image/png" && text_at(f, "path") == "$dir/one 1.png" && text_at(v, "text") == ""
         assert engine.read_blob(engine.pasted_dir("$dir/data"), text_at(f, "hash")) == .Some(TINY.to_vec())
         // Several at once, also from the project's folder, by what is in them.
         let all = looks(dir, "'$dir/one 1.png' two.jpg three.svg").get("files")?
         assert all.len() == 3 && text_at(all.at(1)?, "mime") == "image/png" && text_at(all.at(2)?, "mime") == "image/svg+xml"
-        for text in ["$dir/none.png", "$dir/one\\ 1.png $dir/none.png", "$dir/folder.png"] {
+        for text in ["$dir/none.png", if std.os.target() is .Windows { "$dir/one 1.png $dir/none.png" } else { "$dir/one\\ 1.png $dir/none.png" }, "$dir/folder.png"] {
             let none = looks(dir, text)
             assert none.get("files")?.len() == 0 && text_at(none, "text") == text && text_at(none, "note") == ""
         }
@@ -159,6 +167,8 @@ test "pictures are looked at where they are, and kept" {
 }
 
 test "the clipboard is read by a program, which a test stands in for" {
+    // The stand-ins are /bin/sh scripts; Windows has neither them nor chmod.
+    if std.os.target() is .Windows { return }
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("paste")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -183,14 +193,17 @@ test "the clipboard is read by a program, which a test stands in for" {
 }
 
 test "a test of the whole program never reads the person's clipboard" {
-    assert clipboard_program(std.sys.EnvMap.from([("OCB_TEST_PROVIDER_URL", "http://127.0.0.1:1")])?) == ""
-    assert clipboard_program(std.sys.EnvMap.from([("OCB_TEST_PROVIDER_URL", "http://127.0.0.1:1"), ("OCB_TEST_CLIPBOARD", "/t/clip")])?) == "/t/clip"
-    assert clipboard_program(std.sys.EnvMap.empty()) == (if std.os.target() is .MacOs { "/usr/bin/osascript" } else { "/bin/sh" })
+    provide { std.sys.Host } {
+        assert clipboard_program(std.sys.EnvMap.from([("OCB_TEST_PROVIDER_URL", "http://127.0.0.1:1")])?) == ""
+        assert clipboard_program(std.sys.EnvMap.from([("OCB_TEST_PROVIDER_URL", "http://127.0.0.1:1"), ("OCB_TEST_CLIPBOARD", "/t/clip")])?) == "/t/clip"
+        let got = clipboard_program(std.sys.EnvMap.empty())
+        assert got == (if std.os.target() is .MacOs { "/usr/bin/osascript" } else { "/bin/sh" }) || got.ends_with("ocb-clip.exe")
+    }
 }
 
 test "an OpenCode server is sent the picture itself" {
     provide { std.sys.Host } {
-        let t = std.r#test.TempDir.with_prefix("a paste \"x\"")?
+        let t = std.r#test.TempDir.with_prefix(if std.os.target() is .Windows { "a paste x" } else { "a paste \"x\"" })?
         defer std.r#test.TempDir.close_quiet(move t)
         let hash = engine.keep_blob(t.path(), b"abc")?
         let chips: Vec<Chip> = [Chip { at: 0, text: "[Image 1]", what: .Pasted { hash, mime: "image/png", name: "p.png", path: "" } }, Chip { at: 10, text: "@a", what: .File { uri: "file:///a", name: "a" } }]

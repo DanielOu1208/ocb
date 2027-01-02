@@ -28,15 +28,33 @@ pub struct ToolFault { pub text: str, pub metadata: str = "{}" }
 pub const KEPT_OUTPUTS: str = "tool-output"
 
 pub fn path_within(dir: str, path: str) -> bool {
-    path == dir || (path.starts_with(dir) && path.byte(dir.len()) == '/')
+    // A Windows path separates names with backslashes as often as slashes.
+    path == dir || (path.starts_with(dir) && (path.byte(dir.len()) == '/' || path.byte(dir.len()) == '\\'))
 }
 
 pub fn leaf_of(path: str) -> str {
-    let at = std.text.rfind(path, "/") ?? return path.clone()
+    let slash = (try std.text.rfind(path, "/")).ok()
+    if std.os.target() is .Windows {
+        // A Windows path separates its names with backslashes as often as slashes, mixed too.
+        let back = (try std.text.rfind(path, "\\")).ok()
+        if back is .Some(b) && (slash is .None || b > (slash ?? 0)) { return path[b + 1..].clone() }
+    }
+    let at = slash ?? return path.clone()
     path[at + 1..].clone()
 }
 
 priv fn folder_of(path: str) -> str {
+    if std.os.target() is .Windows {
+        // A Windows path separates its names with backslashes as often as slashes, mixed too.
+        let back = (try std.text.rfind(path, "\\")).ok()
+        let slash = (try std.text.rfind(path, "/")).ok()
+        let at = if back is .Some(b) && (slash is .None || b > (slash ?? 0)) { b } else { slash ?? 0 }
+        if at == 0 { return "/" }
+        let folder = path[..at].clone()
+        // The root of a drive: "C:" alone means that drive's folder as it now stands, not its root.
+        if folder.len() == 2 && folder.byte(1) == ':' && path.len() > 3 { return "$folder\\" }
+        return if folder.is_empty() { "/" } else { folder }
+    }
     let at = std.text.rfind(path, "/") ?? return "/"
     if at == 0 { "/" } else { path[..at].clone() }
 }
@@ -67,10 +85,19 @@ priv fn rest_after(path: str, len: u64) -> str { if path.len() == len { "" } els
 /// Whether `path` is `dir` or in it.
 priv fn below_folder(path: str, dir: str) -> bool needs { std.sys.Fs } { part_below(path, dir).is_some() }
 
+/// Whether a path written by a model is absolute on Windows: a drive root or a network share.
+priv fn windows_abs(path: str) -> bool {
+    if !(std.os.target() is .Windows) || path.len() < 3 { return false }
+    if path.starts_with("\\\\") { return true }
+    let first = path.byte(0)
+    let letter = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')
+    letter && path.byte(1) == ':' && (path.byte(2) == '/' || path.byte(2) == '\\')
+}
+
 /// Follows a path argument. Fails when it cannot be followed, such as through a symlink loop.
 pub fn locate_path(asked: str, place: Place) -> ToolPath needs { std.sys.Fs } fails { std.sys.IoError } {
-    let from_home = !place.home.is_empty() && (asked == "~" || asked.starts_with("~/"))
-    let full = if asked.starts_with("/") { asked.clone() } else if from_home { "${place.home}${asked[1..]}" } else { "${place.root}/$asked" }
+    let from_home = !place.home.is_empty() && (asked == "~" || asked.starts_with("~/") || (std.os.target() is .Windows && asked.starts_with("~\\")))
+    let full = if asked.starts_with("/") || windows_abs(asked) { asked.clone() } else if from_home { "${place.home}${asked[1..]}" } else { "${place.root}/$asked" }
     let real = try { std.sys.Fs.resolve(full)? } catch {
         // A folder that is missing before a `..` cannot be a symlink, so folding the text is exact.
         std.sys.IoError { kind: .NotFound, .. } => std.sys.Fs.resolve(std.path.normalize(full))?,

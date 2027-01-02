@@ -60,7 +60,7 @@ pub fn main() -> u8 {
         provide { std.Unsafe } { start_small() }
         let cwd = project_dir(dir) ?? ""
         if cwd.is_empty() { std.sys.Stdio.eprintln("ocb: no such directory: $dir"); return 2 }
-        let home = std.sys.Env.var("HOME") ?? ""
+        let home = std.sys.Env.var_non_empty("HOME") ?? (std.sys.Env.var_non_empty("USERPROFILE") ?? "")
         let a = App.new(cwd, home)
         if !session.is_empty() && !session.starts_with("ses") { std.sys.Stdio.eprintln("Error: Expected a string starting with \"ses\"\n  at [\"sessionID\"]"); return 1 }
 

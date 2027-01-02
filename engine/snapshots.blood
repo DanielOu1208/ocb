@@ -175,6 +175,7 @@ priv fn Trees.unsure_of(s: Trees, paths: Vec<str>) -> Vec<str> needs { std.sys.F
 fn Trees.older_than(s: Trees, paths: Vec<str>, time: u64) -> Set<str> needs { Io } {
     let out: Set<str> = Set.new()
     for p in paths { let _ = out.insert(p.clone()) }
+    if std.os.target() is .Windows { return out }
     let head: Vec<str> = if std.os.target() is .MacOs { ["-f", "%FB %N"] } else { ["-c", "%.9W %n"] }
     let from: u64 = 0
     while from < paths.len() {

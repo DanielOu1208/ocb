@@ -26,14 +26,14 @@ const TODO_SCHEMA: str = r#"{"type":"object","properties":{"todos":{"type":"arra
 const TODO_ABOUT: str = "Create and update a todo list for the current session. The user sees it as your working plan.\n\nUse it proactively when a task has 3 or more distinct steps, or when the user gives several tasks or asks for a todo list. Skip it for a single simple task or a purely conversational request. When in doubt, use it.\n\n- Send the full list on every call; it replaces the previous one.\n- Mark items `in_progress` when you start them and `completed` as soon as they're actually done.\n- Only call it when the list changes."
 
 /// What the tool for commands says of itself, with the name of the shell.
-pub fn shell_about(name: str) -> str { SHELL_ABOUT.replace("SHELL_USED", "${if std.os.target() is .MacOs { "on macOS" } else { "on Linux" }} using $name") }
+pub fn shell_about(name: str) -> str { SHELL_ABOUT.replace("SHELL_USED", "${if std.os.target() is .MacOs { "on macOS" } else if std.os.target() is .Windows { "on Windows" } else { "on Linux" }} using $name") }
 
 pub fn tool_specs() -> Vec<ToolSpec> {
     [
         ToolSpec { name: "read", about: READ_ABOUT, schema: READ_SCHEMA },
         ToolSpec { name: "write", about: WRITE_ABOUT, schema: WRITE_SCHEMA },
         ToolSpec { name: "edit", about: EDIT_ABOUT, schema: EDIT_SCHEMA },
-        ToolSpec { name: "shell", about: shell_about(if std.os.target() is .MacOs { "zsh" } else { "bash" }), schema: SHELL_SCHEMA },
+        ToolSpec { name: "shell", about: shell_about(if std.os.target() is .MacOs { "zsh" } else if std.os.target() is .Windows { "cmd.exe" } else { "bash" }), schema: SHELL_SCHEMA },
         ToolSpec { name: "glob", about: GLOB_ABOUT, schema: GLOB_SCHEMA },
         ToolSpec { name: "grep", about: GREP_ABOUT, schema: GREP_SCHEMA },
         ToolSpec { name: "todowrite", about: TODO_ABOUT, schema: TODO_SCHEMA },
